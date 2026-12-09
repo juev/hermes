@@ -361,6 +361,40 @@ class FastHistoryTest {
         assertThat(state.items.filterIsInstance<ChatItem.User>().map { it.text }).containsExactly("kept page")
     }
 
+    /**
+     * A page the server may hide older rows under, written before it kept times: nothing on it says
+     * how far the chat's activity reaches, so no mark can tell an answer under it from one above.
+     */
+    @Test
+    fun `a page without times that may hide older rows marks nothing read`() = runBlocking<Unit> {
+        val reads = CopyOnWriteArrayList<Pair<String, Double>>()
+        val backend = PagedChat(total = 120).apply { rows = rows.map(::untimed) }
+        val chat = open(serve(backend), onRead = { id, at, _ -> reads += id to at })
+
+        chat.settled()
+        withTimeout(10_000) { while (chat.completedLoadCycles.get() == 0L) kotlinx.coroutines.delay(5) }
+
+        assertThat(chat.state.value.hasEarlier).isTrue()
+        assertThat(reads).isEmpty()
+    }
+
+    /** The whole history without times is on the screen: nothing of it can stay unseen, so it is read. */
+    @Test
+    fun `a whole history without times is read at the chat's activity`() = runBlocking<Unit> {
+        val reads = CopyOnWriteArrayList<Pair<String, Double>>()
+        val backend = PagedChat(total = 8).apply { rows = rows.map(::untimed) }
+        val chat = open(serve(backend), onRead = { id, at, _ -> reads += id to at })
+
+        chat.settled()
+        withTimeout(10_000) { while (reads.isEmpty()) kotlinx.coroutines.delay(5) }
+
+        assertThat(chat.state.value.hasEarlier).isFalse()
+        assertThat(reads.single()).isEqualTo("s1" to 8.0)
+    }
+
+    /** A row of an older server: the same message without the time it was written. */
+    private fun untimed(row: String): String = row.substringBefore(", \"timestamp\"").trimEnd() + "}"
+
     private object PlainCipher : TokenCipher {
         override fun encrypt(plain: String) = plain
         override fun decrypt(sealed: String) = sealed

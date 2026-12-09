@@ -646,7 +646,9 @@ class MainViewModel(
     /**
      * The chat is read now: its row loses the mark, the notification of its answer goes, and the
      * phone remembers the activity it showed. The server is told too, where its route accepts a
-     * chat of its own process; a refusal leaves the phone's mark in charge.
+     * chat of its own process; a refusal leaves the phone's mark in charge. [lastActive] is the
+     * newest activity the page on the screen accounts for: a chat the sidebar knows to have gone
+     * past it keeps its mark and its notification until a page that holds that answer is shown.
      */
     private fun markRead(id: String, lastActive: Double, origin: WorkOwner, connection: Connection) {
         val profileId = origin.profileId
@@ -655,9 +657,15 @@ class MainViewModel(
         }
         val admitted = container.lifetime.publish(origin) {
             if (!wanted()) false else {
-                container.turns.read(id)
-                _sidebar.update { state -> state.copy(chats = state.chats.map { if (it.id == id) it.copy(unread = false) else it }) }
-                true
+                // The sidebar may know of an answer written after the page the screen showed: the
+                // mark names what the user saw, so newer known activity keeps the chat unread and
+                // its notification in the shade until a page that holds it is on the screen.
+                val known = _sidebar.value.chats.firstOrNull { it.id == id }
+                if (known != null && known.lastActive > lastActive) false else {
+                    container.turns.read(id)
+                    _sidebar.update { state -> state.copy(chats = state.chats.map { if (it.id == id) it.copy(unread = false) else it }) }
+                    true
+                }
             }
         } == true
         if (!admitted) return

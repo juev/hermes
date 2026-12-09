@@ -351,8 +351,10 @@ fun ChatScreen(
         if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (displayedItems.isEmpty() && state.questions.isEmpty() && !state.observationStorageError && !state.loading) {
+            if (displayedItems.isEmpty() && state.questions.isEmpty() && !state.observationStorageError && !state.loading && !state.hasEarlier) {
                 // A suggestion would replace what was shared, so the quick actions stand in for them.
+                // A page that shows nothing can still hide older rows: the target that reads them
+                // stands in the list instead, or the chat could never reach the rest of its history.
                 EmptyChat(serverName, suggestions = !quickActions) { draft.text = it }
             } else {
                 LazyColumn(

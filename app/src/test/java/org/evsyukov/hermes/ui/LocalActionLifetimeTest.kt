@@ -3584,7 +3584,7 @@ class LocalActionLifetimeTest {
         val headKey = "api/sessions/$id"
         val historyKey = cacheKey("$headKey/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false))
         val head = summary(id)
-        val history = """{"messages":[{"id":701,"role":"assistant","content":"authorized B history","timestamp":49.0}]}"""
+        val history = """{"messages":[{"id":701,"role":"assistant","content":"authorized B history","timestamp":50.0}]}"""
         alphaServer.authRequired = true
         alphaServer.chats = mapOf(id to head)
         alphaServer.messageBodies = mapOf(id to history)
