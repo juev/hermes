@@ -321,7 +321,7 @@ fun ChatScreen(
                 }
             }
         },
-        regenerate = if (controller.channelMode) null else controller::regenerate,
+        regenerate = controller::regenerate,
         edit = { editing = it },
         openFile = openFile,
         loadFile = loadFile,

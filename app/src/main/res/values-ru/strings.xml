@@ -298,15 +298,10 @@
     <string name="chat_command_stopped">Текущий ход остановлен.</string>
     <string name="chat_command_new">Открываю новый чат.</string>
     <string name="chat_command_model">Открываю выбор модели.</string>
-    <string name="chat_command_renamed">Переименовано.</string>
-    <string name="chat_command_title_usage">Использование: /title &lt;имя&gt;</string>
-    <string name="chat_command_no_approval">Нет ожидающего подтверждения.</string>
-    <string name="chat_command_unavailable">Недоступно в этом канале.</string>
     <string name="chat_command_restarting">Перезапускаю gateway (принудительный перезапуск: активные ходы прерываются)…</string>
     <string name="chat_command_restarted">Gateway перезапущен и снова в сети.</string>
     <string name="chat_command_restart_requested">Перезапуск запрошен; gateway в сети.</string>
     <string name="chat_command_restart_unconfirmed">Перезапуск запрошен, но gateway не вернулся вовремя. Проверьте сервер перед повторной попыткой; запрос автоматически не повторяется.</string>
-    <string name="chat_command_help_channel">Команды канала: /new — новый чат, /stop — остановить ход, /title &lt;имя&gt; — переименовать, /approve / /deny — ответить на подтверждение, /help — этот список. Остальные команды Hermes в этом канале недоступны.</string>
     <string name="chat_read_aloud">Прочитать вслух</string>
     <string name="chat_delivery_sending">Отправляется…</string>
     <string name="chat_delivery_unknown">Доставка не подтверждена — проверьте, прежде чем отправлять снова</string>
@@ -620,10 +615,4 @@
     <string name="settings_sign_out_cleanup_failed">Вы вышли из %1$s. Не удалось полностью очистить локальные ответы из кэша, отметки о прочтении, неотправленные черновики или копии ответов на устройстве.</string>
     <string name="chat_local_unsaved">Не удалось сохранить часть ответов на устройстве. Не закрывайте чат, пока локальное хранилище недоступно.</string>
     <string name="chat_local_refresh">Обновить сохранённую историю</string>
-    <string name="error_channel_attachments">Этот канал передаёт только текст; вложения не поддерживаются.</string>
-    <string name="error_channel_run_lost">Сервер больше не знает этот ход; ответ мог потеряться.</string>
-    <string name="setup_connection">Подключение чатов</string>
-    <string name="setup_connection_dashboard">API панели управления</string>
-    <string name="setup_connection_channel">Android-канал</string>
-    <string name="setup_connection_channel_hint">Использует встроенный API-канал сервера с входом в аккаунт. Передаются только разговоры этого канала: читаемый текст без размышлений и данных инструментов. Прежняя история панели остаётся отдельно. Автоматического возврата к общему API нет.</string>
 </resources>

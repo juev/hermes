@@ -1,17 +1,16 @@
-# Android channel implementation evidence (#155)
+# Android channel implementation evidence (#155, historical)
 
-> **Superseded (2026-11-14).** The plugin described here was removed: the channel
-> now speaks the stock `api_server` routes directly. This document is kept as the
-> historical evidence of the plugin candidate; the current contract is
-> [protocol §16](../protocol.md#16-android-channel-over-the-stock-api_server).
+> **Historical.** The plugin described here was replaced with the stock `api_server`
+> in #165. The app subsequently removed that connection mode in #191. The current
+> contract is documented in [Reaching the server](../protocol.md#2-reaching-the-server).
 
 ## Candidate and scope
 
 This change adds an opt-in Android connection plus the installable
 `server/hermes-android` 0.1.0 package. It does not replace the existing dashboard
 connection, patch Hermes core, deploy a server, publish an app release, or migrate
-old conversations. See [installation/rollback](../../server/hermes-android/README.md)
-and [protocol v1](../protocol.md#16-android-channel-plugin-v1).
+old conversations. See the historical [installation/rollback](https://github.com/juev/hermes/blob/v0.1.0-rc20/server/hermes-android/README.md)
+and [protocol v1](https://github.com/juev/hermes/blob/v0.1.0-rc20/docs/protocol.md#16-android-channel-plugin-v1).
 
 The package uses the documented dashboard router and completion/compaction hook
 seams. HTTP/WS conversation membership comes from a server-owned registry, not

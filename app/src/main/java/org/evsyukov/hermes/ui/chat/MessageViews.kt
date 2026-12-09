@@ -97,7 +97,7 @@ class MessageActions(
     val copy: (String) -> Unit,
     val share: (String) -> Unit,
     val speak: (String) -> Unit,
-    /** Null where the channel cannot redo a turn: the stock api_server has no undo. */
+
     val regenerate: (() -> Unit)?,
     val edit: (ChatItem.User) -> Unit,
     val openFile: (String) -> Unit,

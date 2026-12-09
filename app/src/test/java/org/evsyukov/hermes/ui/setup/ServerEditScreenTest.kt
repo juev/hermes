@@ -97,20 +97,13 @@ class ServerEditScreenTest {
     }
 
     @Test
-    fun `minimal channel is an explicit saved connection choice rather than silent fallback`() {
-        val existing = directProfile()
-        var saved: ServerProfile? = null
-        var checked: ServerProfile? = null
-        show(TailnetStatus(available = false), existing = existing, onSave = { saved = it }, onCheck = { checked = it; "OK" })
-        compose.onNodeWithText("Android channel").performScrollTo().performClick()
-        compose.onNodeWithText(string(R.string.setup_check)).performScrollTo().performClick()
-        compose.waitForIdle()
-        assertThat(checked?.androidChannel).isTrue()
-        compose.onNodeWithText(string(R.string.common_save)).performScrollTo().performClick()
-        compose.waitForIdle()
-        assertThat(saved?.androidChannel).isTrue()
-        assertThat(saved?.id).isEqualTo(existing.id)
-        assertThat(saved?.baseUrl).isEqualTo(existing.baseUrl)
+    fun `server settings offer network routes without an Android channel choice`() {
+        val existing = directProfile().copy(name = "Home server")
+        show(TailnetStatus(available = true), existing = existing)
+        compose.onNodeWithText("Android channel").assertDoesNotExist()
+        for (route in listOf("Direct", "HTTP", "SOCKS5", "Tailscale")) {
+            compose.onNodeWithText(route).performScrollTo().assertIsDisplayed()
+        }
     }
 
     @Test

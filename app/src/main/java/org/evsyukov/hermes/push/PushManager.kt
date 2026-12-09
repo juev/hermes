@@ -113,8 +113,6 @@ class PushManager(
         val current = session() ?: return false
         val profile = current.profile
         if (instance != null && instance != profile.id) return false
-        // A channel conversation is the stock api_server's own: its turns carry that platform.
-        if (profile.androidChannel) return message.type == "test" || message.platform == CHANNEL_PLATFORM
         return message.channel.isBlank()
     }
 
@@ -125,7 +123,7 @@ class PushManager(
      */
     suspend fun reconcile() = lock.withLock {
         val current = session()
-        val stored = data.data.first().asMap().keys.map { it.name.substringAfter(':') }.toSet()
+        val stored = data.data.first().asMap().keys.mapNotNull { key -> key.name.takeIf { it.startsWith("endpoint:") }?.removePrefix("endpoint:") }.toSet()
         // Instances of servers that are no longer active stop getting pushes.
         for (id in stored - setOfNotNull(current?.profile?.id)) takeBack(id)
         if (!enabled() || current == null) {
@@ -141,27 +139,6 @@ class PushManager(
         }
         val origin = current.owner()
         val api = PushApi(current.http, owner = origin)
-        val mode = if (current.profile.androidChannel) CHANNEL_PLATFORM else "dashboard"
-        val kept = data.data.first()
-        val oldEndpoint = kept[endpointKey(current.profile.id)]
-        val oldMode = kept[modeKey(current.profile.id)] ?: "dashboard"
-        if (oldEndpoint != null && oldMode != mode) {
-            try {
-                PushApi(current.http, owner = origin).unsubscribe(oldEndpoint)
-            } catch (e: IOException) {
-                if (e !is HermesException || e.status != 404) {
-                    _status.value = PushStatus(PushState.FAILED, installed, chosen)
-                    return@withLock
-                }
-            }
-            if (!current.holds(origin) || session()?.profile != current.profile) return@withLock
-            data.edit {
-                if (current.holds(origin) && session()?.profile == current.profile) {
-                    it.remove(endpointKey(current.profile.id))
-                    it.remove(modeKey(current.profile.id))
-                }
-            }
-        }
         val key = try {
             api.key()
         } catch (e: IOException) {
@@ -210,7 +187,7 @@ class PushManager(
             data.edit {
                 if (current.holds(origin) && session()?.profile == current.profile) {
                     it[endpointKey(instance)] = endpoint
-                    it[modeKey(instance)] = if (current.profile.androidChannel) CHANNEL_PLATFORM else "dashboard"
+                    it.remove(stringPreferencesKey("mode:$instance"))
                 }
             }
             PushState.ON
@@ -252,7 +229,6 @@ class PushManager(
     }
 
     private fun endpointKey(instance: String) = stringPreferencesKey("endpoint:$instance")
-    private fun modeKey(instance: String) = stringPreferencesKey("mode:$instance")
 
     /** ANDROID_ID: one per signing key and user of the phone, kept across reinstalls and cleared data. */
     @SuppressLint("HardwareIds")
@@ -260,8 +236,5 @@ class PushManager(
 
     private companion object {
         const val TAG = "HermesPush"
-
-        /** The platform the stock api_server records for the channel's turns. */
-        const val CHANNEL_PLATFORM = "api_server"
     }
 }

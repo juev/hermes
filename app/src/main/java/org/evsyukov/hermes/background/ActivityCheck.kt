@@ -121,7 +121,7 @@ class ActivityCheck(private val context: Context) {
                             chat.id,
                             chat.label.ifBlank { context.getString(R.string.common_new_chat) },
                             stripMedia(reply.text).take(400).ifBlank { context.getString(R.string.notify_new_message) },
-                            chat.source == ANDROID || (session.profile.androidChannel && chat.source == "api_server"),
+                            chat.source == ANDROID,
                         )
                         shown++
                     }

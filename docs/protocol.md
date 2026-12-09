@@ -75,8 +75,10 @@ fields a client reads; observed on v0.22.5 against the dashboard on loffe, 2026-
 
 ## 2. Reaching the server
 
-- Direct, the built-in Tailscale node, SOCKS5 and HTTP proxies: what each route changes in the requests,
-  and what stays the same.
+- Dashboard is the only chat backend. The app reaches it directly, through an HTTP or SOCKS5 proxy,
+  or through its built-in Tailscale node. Old saved profiles keep their address, route, and sign-in,
+  but no longer use the Android channel. If an old address only serves the API Server, edit the
+  profile to point to the Dashboard.
 - The `Host` header: the dashboard itself does not check it. Observed on v0.22.5 on 2026-10-30, a
   request straight to the process with `Host: example.test` answered `200`, so any rejection of a foreign
   `Host` belongs to whatever proxy stands in front of it and not to the contract.
@@ -117,7 +119,7 @@ Source: `../app/src/main/java/org/evsyukov/hermes/data/server/` (`HttpClients.kt
   object. `400` and `401` mean the session is over and only a new sign-in helps; `503` means the
   identity provider is unreachable, and the stored tokens stay for a later try. A client refreshes a
   minute before `expires_at`.
-- REST calls carry `Authorization: Bearer <access_token>`. A `401` is retried once after a forced
+- REST calls carry `Authorization: Bearer *** A `401` is retried once after a forced
   refresh; a second `401` ends the session.
 - The socket takes no header: `POST /api/auth/ws-ticket` with the bearer answers `{"ticket": "…"}`,
   the ticket lives 30 seconds and opens one socket (§5). A dashboard that needs no sign-in takes no
@@ -438,7 +440,7 @@ Source: `../app/src/main/java/org/evsyukov/hermes/chat/Approval.kt`,
   a path and not a sentence: a value with a line break in it, or one longer than a few hundred
   characters, is text.
 - `GET /api/files/download?path=<absolute path>` answers the bytes. Observed on v0.22.5 on 2026-10-30:
-  with `Authorization: Bearer …` it answers `200` and the file's bytes (15 609 for a Markdown file); a
+  with `Authorization: Bearer *** it answers `200` and the file's bytes (15 609 for a Markdown file); a
   path the dashboard does not have answers `404 {"detail":"Path not found"}`, and a path it cannot read
   answers `400`. A client that opens the file in a browser instead of fetching it puts the token in the
   query, `?path=…&token=…`, as the Android client does — the header is what an app should use.
@@ -585,77 +587,7 @@ retired or pre-clear writers cannot recreate their records.
 
 A bound join publishes its turn snapshot before accepting current frames; delayed history/adoption cannot replay that older turn state. The working transcript may carry folded server work context as an explicitly uncorrelated display overlay; raw fetched history and on-device evidence remain separate, and this never supplies receipt identity. Producer clear provenance is captured before enqueue/launch and inherited by continuation frames. Journal transforms construct candidate bytes only; memory acknowledgements follow successful DataStore commit. Pending work is not a storage failure, and journal IO does not precede submit admission. Recovery tests cover wrappers/controllers in one process, not durable numeric authority identity across process recreation.
 
-## 16. Android channel over the stock api_server
-
-The channel is an **opt-in connection mode** of the Android client, not a server
-extension: it speaks the stock `gateway.platforms.api_server` routes of Hermes
-(observed on v0.23.0, upstream `2bd378ed1b8d6bf2192cb26e0a55ff3091e6bd19`).
-There is no plugin of our own, no dashboard router, no tickets and no JSON-RPC
-bridge. The former `server/hermes-android` package and its wire fixtures are
-removed; this section replaces their contract.
-
-### Conversations and mutations
-
-- The channel's conversations are the sessions the API server stamps
-  `source=api_server`: `GET /api/sessions?source=api_server` lists them,
-  `POST /api/sessions` creates one. Other platforms' conversations are not
-  imported, and a claimed source label is not a routing boundary — the server
-  stamps the source itself.
-- `GET /api/sessions/{id}` wraps the session in `session`; `GET …/messages`
-  returns `data` rows with `pagination {limit, offset, order, returned}` (a full
-  page may have more). The client reads both stock and dashboard envelopes.
-- `PATCH /api/sessions/{id}` takes the client-safe flags (`title`, `pinned`,
-  `archived`, `hidden`, `unread`) directly; there is no mutation snapshot on this
-  surface. `DELETE` during an active turn is refused with `409 session_active_turn`.
-- Cache keys and recovery lineage use the plain server URL. Dashboard history,
-  pins and observations of the same server stay separate; nothing is migrated.
-
-### Turns, replay and recovery
-
-- A turn is a **detached run**: `POST /v1/runs` with `{session_id, input}` and an
-  `Idempotency-Key` admits it and returns `{run_id, status, replayed}` at once.
-  The same key and payload replay the same run; a different payload under the
-  same key is `409`. The `chat/stream` wrapper is not used: it interrupts the run
-  when the client disconnects.
-- `GET /v1/runs/{id}/events` streams the run and replays after `Last-Event-ID`
-  (the last seq the client saw). `replay.truncated` reports a lost tail; the
-  client then repairs from the raw history. The run outlives the stream: a
-  dropped connection reattaches, and a run the server no longer knows is
-  reported, never silently retried as a new turn.
-- The run vocabulary is `message.delta`, `message.interim`, `tool.started` /
-  `tool.completed`, `reasoning.available`, `approval.request` / `clarify.request`
-  and their `.settled`, and the terminal `run.completed` (the answer is its
-  `output`), `run.cancelled`, `run.failed`, `run.interrupted`. The client shows
-  readable text and one compact working state; reasoning text and tool payloads
-  are not rendered. The stock server still serializes them — omission here is a
-  client projection, not a wire guarantee.
-- The submit ack is the authority's own run projection (`GET /v1/runs/{id}`):
-  `admission_id`, `execution_generation`, `session_id`, mapped to the
-  `queued`/`started`/`terminal` status the observation book binds. Without an
-  authority projection no binding is invented and the local copy is retained.
-- The completed turn's receipt is read from the raw history: the rows after the
-  newest row id captured **before** the send, addressed by row identity, never
-  by text or time. Server-injected user rows (internal notifications) are not
-  the prompt. The ordinary receipt rules of §15 apply unchanged: a missing,
-  partial or conflicting receipt retains the local observation.
-- Approval/clarify answers go to `POST /v1/runs/{id}/approval|clarify` with the
-  exact `{request_id, execution_generation, choice|answer}` the server reported;
-  a stale generation is refused, never retried. `POST /v1/runs/{id}/stop`
-  interrupts. A cancelled clarify takes no fabricated answer.
-- The channel sends text only: attachments are refused with a visible error.
-  There is no undo on this surface, so the client hides regenerate; archive,
-  pin and rename work through the stock PATCH.
-
-### Push and background
-
-Push stays the separate `hermes-push` plugin: `/api/plugins/hermes-push/key`,
-`/subscriptions`, `/test`. Its completion hook already carries the executing
-`platform`; a channel turn is `platform: api_server`, and the client accepts
-exactly that marker for a channel profile (dashboard profiles keep the ordinary
-`channel`-less payload). Changing modes retires this phone's prior endpoint
-before registering; other clients' subscriptions are untouched.
-
-## 17. Chat commands
+## 16. Chat commands
 
 The composer recognizes a leading `/name [args]` token (names and aliases resolve
 as the server's `resolve_command` does, case-insensitively). Prose that merely
@@ -686,12 +618,3 @@ command surface and its transport feasibility is in
   `output`; an answer of type `send` or `skill` submits the `message` the server
   built through the ordinary prompt path (shown as `display`), never through
   command parsing again.
-
-### Channel mode
-
-The stock api_server has no command dispatch, so the channel offers only its
-stock equivalents: `/new` (a fresh chat), `/stop` (run stop), `/title <name>`
-(PATCH), `/approve` / `/deny` (the pending run approval), and a client-side
-`/help`. Everything else is reported as unavailable on this channel — never
-sent to the model. The administrative restart action keeps working in the
-admin screen on both modes.

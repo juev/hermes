@@ -1,5 +1,7 @@
 # Slash commands on Android: inventory and transport feasibility (#156)
 
+> Historical transport analysis. The Android channel discussed below was removed in #191.
+
 Investigation for the first acceptance item of #156: which Hermes chat commands exist on the
 pinned supported version, which surface executes them, and what Android can reach over its two
 authenticated transports. Source inspection only — no command was submitted to a live agent and
@@ -16,7 +18,7 @@ There is no single "command API". Four distinct paths exist:
    The gateway's message pipeline recognizes a leading `/command` in a platform message
    (Telegram, Matrix, Discord, …) and runs the handler with the message's `SessionSource`.
    This is the only path that runs the `gateway_only` commands, including `/restart`.
-   Per-platform authorization: `gateway/slash_access.py` (`allow_admin_from`,
+   Per-platform authorization: `gatew....py` (`allow_admin_from`,
    `user_allowed_commands`; floor `help`+`whoami`; fails closed for an uncached secondary
    profile under `multiplex_profiles`).
 2. **Local `slash.exec`** (dashboard/TUI/Desktop/ACP → `tui_gateway/methods_slash.py`,

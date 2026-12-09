@@ -136,42 +136,6 @@ class SlashCommandDispatchTest {
     }
 
     @Test
-    fun `the channel offers only its stock equivalents`() {
-        val profile = ServerProfile("channel-cmd", "Channel", server.http.url("/").toString(), androidChannel = true)
-        val cipher = object : TokenCipher {
-            override fun encrypt(plain: String) = plain
-            override fun decrypt(sealed: String) = sealed
-        }
-        val channelSession = ServerSession(profile, OkHttpClient(), resources.store(app, cipher, scope, profile), AppStrings(app.resources))
-        val channel = ChatController(channelSession, gateway, scope, AppStrings(app.resources), "s1")
-        runBlocking { withTimeout(10_000) { while (gateway.count("session.resume") < 2) delay(20) } }
-        try {
-            channel.send("/status", emptyList())
-            runBlocking {
-                withTimeout(10_000) {
-                    while (channel.state.value.items.filterIsInstance<ChatItem.Command>().lastOrNull()?.state != CommandState.REFUSED) delay(20)
-                }
-            }
-            assertThat(channel.state.value.items.filterIsInstance<ChatItem.Command>().last().output).isNotEmpty()
-            assertThat(gateway.count("slash.exec")).isEqualTo(0)
-
-            channel.send("/title Work", emptyList())
-            runBlocking { withTimeout(10_000) { while (gateway.count("session.title") == 0) delay(20) } }
-            assertThat(gateway.calls.last { it.first == "session.title" }.second.string("title")).isEqualTo("Work")
-
-            channel.send("/help", emptyList())
-            runBlocking {
-                withTimeout(10_000) {
-                    while (channel.state.value.items.filterIsInstance<ChatItem.Command>().lastOrNull()?.state != CommandState.OK) delay(20)
-                }
-            }
-            assertThat(gateway.count("prompt.submit")).isEqualTo(0)
-        } finally {
-            channel.close()
-        }
-    }
-
-    @Test
     fun `restart acknowledges, waits for the gateway and confirms once`() {
         controller.send("/restart", emptyList())
 
