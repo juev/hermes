@@ -75,14 +75,19 @@ fun SubagentCardView(card: SubagentCard, modifier: Modifier = Modifier) {
             Spacer(Modifier.size(4.dp))
             Text(card.goal, color = colors.text, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
-        val preview = card.preview
-        if (!preview.isNullOrBlank()) {
+        // The server may name the tool without a preview; the latest action is still worth one line.
+        val action = when {
+            !card.toolName.isNullOrBlank() && !card.preview.isNullOrBlank() -> "${card.toolName} · ${card.preview}"
+            !card.toolName.isNullOrBlank() -> card.toolName
+            else -> card.preview
+        }
+        if (!action.isNullOrBlank()) {
             Spacer(Modifier.size(4.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Terminal, null, tint = colors.faintText, modifier = Modifier.size(13.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(
-                    if (card.toolName.isNullOrBlank()) preview else "${card.toolName} · $preview",
+                    action,
                     color = colors.faintText, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }

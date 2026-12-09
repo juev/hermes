@@ -54,6 +54,16 @@ class SubagentCardsViewTest {
     }
 
     @Test
+    fun `a named tool without a preview is shown as the latest action`() {
+        compose.setContent {
+            HermesTheme { SubagentCardView(SubagentCard("sub-d", "Inspect the tree", status = SubagentStatus.RUNNING, toolName = "terminal", preview = null)) }
+        }
+
+        compose.onNodeWithText("terminal").assertExists()
+        compose.onNodeWithText("Inspect the tree").assertExists()
+    }
+
+    @Test
     fun `a finished card without a reported status says finished and not running`() {
         compose.setContent {
             HermesTheme { SubagentCardView(SubagentCard("sub-c", "Check the build", status = null, terminal = true)) }

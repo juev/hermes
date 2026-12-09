@@ -375,8 +375,15 @@ parameters a client sends; the shapes were observed on v0.22.5 against the dashb
   common, so the ordinary folded tool row stays as the fallback when native frames are absent.
   `subagent.text` is a child-mirror frame and is not read for a card. A card shows the goal, the
   queued/running/final status and at most the newest `subagent.tool` preview, replacing the previous
-  one; child commands, output and reasoning are not accumulated. A terminal status reported by the
-  server is kept and a late non-terminal frame does not reopen the child.
+  one; a frame that names the tool with no preview still shows that name as the latest action, and
+  child commands, output and reasoning are not accumulated. A terminal status reported by the server
+  is kept and a late non-terminal frame does not reopen the child.
+- Android anchors a card to the assistant turn that was open when the child first appeared: that
+  transcript key comes from the chat's own items, is not a tool id, and never correlates the child
+  with the ordinary `delegate_task` row. The card therefore stands under its spawning turn and keeps
+  that place as later messages and turns arrive. A card whose anchor is not in the displayed history
+  (for example after an explicit refresh replaced live keys) stands after the last message, without a
+  day of its own.
 - A child can keep reporting after the parent's `message.complete`: such frames change only its card,
   not the transcript and not the composer's busy state. Cards are the joined chat's view, not stored
   history: Android keeps them in the chat controller's memory, so an ordinary history refresh and a

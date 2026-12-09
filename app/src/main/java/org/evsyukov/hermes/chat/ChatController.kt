@@ -2054,7 +2054,10 @@ class ChatController(
         // Delegated children are application state, not part of the answer: they leave the transcript
         // and the busy flag alone, and can keep reporting after the parent's turn ended.
         if (event.type.startsWith("subagent.")) {
-            edit(flush = false) { state -> state.copy(subagents = applySubagentEvent(state.subagents, event.type, event.payload)) }
+            edit(flush = false) { state ->
+                val anchor = (state.items.lastOrNull() as? ChatItem.Assistant)?.key
+                state.copy(subagents = applySubagentEvent(state.subagents, event.type, event.payload, anchor))
+            }
             return
         }
         if (event.type in TRANSCRIPT_EVENTS || event.type in setOf("session.info", "error", "thinking.delta")) currentEventRevision++

@@ -105,6 +105,8 @@ class SubagentCardsTest {
             gateway.event("subagent.start", issues)
             state = chat.until { it.subagents.all { card -> card.status == SubagentStatus.RUNNING } }
             assertThat(state.subagents.map { it.id }).containsExactly("sub-a", "sub-b").inOrder()
+            val turnKey = (state.items.last() as ChatItem.Assistant).key
+            assertThat(state.subagents.map { it.anchor }).containsExactly(turnKey, turnKey).inOrder()
 
             gateway.event("subagent.tool", docs.with("tool_name" to "terminal", "tool_preview" to "rg --files", "text" to "rg --files"))
             state = chat.until { state -> state.subagents.first { it.id == "sub-a" }.toolName == "terminal" }
@@ -212,6 +214,23 @@ class SubagentCardsTest {
             // The gateway replays no child roster on a join; the card keeps the last status it saw.
             assertThat(chat.state.value.subagents).isEqualTo(seen)
             assertThat(chat.state.value.subagents.single().terminal).isFalse()
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a tool name without a preview still shows the latest action`() = runBlocking<Unit> {
+        val chat = liveTurn()
+        try {
+            val docs = child("sub-a", "Read the docs")
+            gateway.event("subagent.spawn_requested", docs)
+            gateway.event("subagent.start", docs)
+            gateway.event("subagent.tool", docs.with("tool_name" to "terminal"))
+
+            val card = chat.until { it.subagents.single().toolName == "terminal" }.subagents.single()
+            assertThat(card.preview).isNull()
+            assertThat(card.toolName).isEqualTo("terminal")
         } finally {
             chat.close()
         }

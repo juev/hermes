@@ -20,6 +20,12 @@ data class SubagentCard(
     val toolName: String? = null,
     /** The newest tool/command preview the server reported, one line, already sanitized by it. */
     val preview: String? = null,
+    /**
+     * The transcript key of the assistant turn that was open when the child first appeared: the card
+     * stands under that turn and keeps that place as later messages arrive. Null for an event with no
+     * open answer to attach to.
+     */
+    val anchor: String? = null,
 )
 
 /** The lifecycle of a delegated child, spliced from the server's canonical and older event names. */
@@ -32,7 +38,7 @@ enum class SubagentStatus { QUEUED, RUNNING, COMPLETED, FAILED, ERROR, TIMEOUT, 
  * delegation/task pair, then goal/task); nothing is correlated with the ordinary `delegate_task` tool
  * call, which has no shared identifier on the wire.
  */
-internal fun applySubagentEvent(cards: List<SubagentCard>, type: String, payload: JsonObject): List<SubagentCard> {
+internal fun applySubagentEvent(cards: List<SubagentCard>, type: String, payload: JsonObject, anchor: String? = null): List<SubagentCard> {
     if (!type.startsWith("subagent.")) return cards
     val kind = type.removePrefix("subagent.")
     val id = subagentIdentity(payload) ?: return cards
@@ -56,7 +62,7 @@ internal fun applySubagentEvent(cards: List<SubagentCard>, type: String, payload
         else -> return cards
     }
     // A queued frame that arrives after the child started must not put it back in the queue.
-    val keep = existing ?: SubagentCard(id, goal, status, taskIndex = payload.index("task_index"), taskCount = payload.count("task_count"))
+    val keep = existing ?: SubagentCard(id, goal, status, taskIndex = payload.index("task_index"), taskCount = payload.count("task_count"), anchor = anchor)
     val effective = if (existing != null && existing.status == SubagentStatus.RUNNING && status == SubagentStatus.QUEUED) existing.status else status
     // Only a tool frame moves the preview; progress/thinking frames carry no command and never
     // accumulate. A tool without a preview clears the previous command instead of showing a stale one.
