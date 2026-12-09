@@ -467,6 +467,18 @@ class FirstHistoryReconciliationTest {
     @Test fun `fresh remote running snapshot succeeds without intervening event`() = scenario { startupSnapshot(null) }
     @Test fun `fresh remote idle snapshot succeeds without intervening event`() = scenario { startupSnapshot(null, running = false) }
 
+    @Test fun `composer sends in an existing chat on a strict canonical gateway`() = scenario {
+        backend.canonical = true
+        val current = open()
+        check(backend.firstEntered.await(10, TimeUnit.SECONDS))
+        withTimeout(10_000) { checkNotNull(current.loadCompletion).await() }
+        current.send("hello again", emptyList(), fromComposer = true)
+        withTimeout(10_000) { checkNotNull(current.submitCompletion).join() }
+        val state = current.working
+        assertThat(state.items.filterIsInstance<ChatItem.User>().last { it.text == "hello again" }.delivery).isEqualTo(Delivery.SENT)
+        assertThat(backend.prompts.get()).isEqualTo(1)
+    }
+
     internal fun withScreenController(
         configure: (HistoryBackend) -> Unit,
         failJournalWrites: Boolean = false,
@@ -686,6 +698,7 @@ class FirstHistoryReconciliationTest {
 
 /** Synthetic external server state, populated by actual prompt RPCs before completion events. */
 internal class HistoryBackend : mockwebserver3.Dispatcher() {
+    @Volatile var canonical = false
     val firstEntered = CountDownLatch(1)
     val release = CountDownLatch(1)
     val secondEntered = CountDownLatch(1)
@@ -757,7 +770,7 @@ internal class HistoryBackend : mockwebserver3.Dispatcher() {
         "/api/ws" -> MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 socket = webSocket
-                event(webSocket, "gateway.ready", null, "{}")
+                event(webSocket, "gateway.ready", null, """{"session_authority":$canonical}""")
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, reason) }
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -767,6 +780,10 @@ internal class HistoryBackend : mockwebserver3.Dispatcher() {
                 when (frame["method"]?.jsonPrimitive?.content) {
                     "session.active_list" -> reply(webSocket, id, """{"sessions":[{"id":"live1","session_key":"s1"}]}""")
                     "session.resume" -> {
+                        if (canonical && params?.keys != setOf("session_id", "omit_messages")) {
+                            webSocket.send("""{"jsonrpc":"2.0","id":"$id","error":{"code":4001,"message":"invalid_params","data":{"reason":"invalid_params"}}}""")
+                            return
+                        }
                         resumes.incrementAndGet()
                         resumeRelease?.let { check(it.await(10, TimeUnit.SECONDS)) { "Fresh resume gate was not released" } }
                         lastResumedText = inflight

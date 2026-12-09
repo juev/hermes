@@ -172,7 +172,12 @@ Source: `../app/src/main/java/org/evsyukov/hermes/data/remote/` (`HermesHttp.kt`
   `message_count`, `started_at` and `todo_state` beside it. Observed on v0.22.5 on 2026-10-30; the
   answer's keys and the opening events are in `docs/fixtures/socket/resume.json`.
 - `running` arrives as `0` or `1`, not as a boolean. A client that reads only `true` sees every joined
-  chat as idle.
+  legacy chat as idle. The canonical Gateway returns a boolean.
+- With `gateway.ready.session_authority: true`, `session.create` uses `source: "gui"` (plus any
+  selected model/provider) and runs only when the first message is sent, since the owner persists
+  a new session immediately. `session.resume` sends `session_id` and `omit_messages: true`; it does
+  not send the legacy `close_on_disconnect` or `inline_images` options. The canonical Gateway in
+  v0.23.6 rejects those legacy fields with `4001 invalid_params` before the handler runs.
 - A prompt goes into the live session: `prompt.submit {session_id, text}`. A turn is ended with
   `session.interrupt {session_id}`, and the live session is released with `session.close {session_id}`.
 - A non-interrupting composer submit includes `queued: true` and a fresh `submission_id` for that
@@ -561,22 +566,20 @@ Without that proof, fetched history stays in its existing order and retained
 on-device observations keep the local prompt, selected file bytes, answer parts,
 semantic tool frames and outcome. A live or recently completed reply uses the
 ordinary transcript renderer, with folded tool work and no routine copy warnings.
-One collapsed recovery section above the transcript exposes the separately
-labelled copies on demand. It may overlap history; it is not asserted to be another
-historical turn. Raw semantic frame JSON is retained, not printed in the chat.
+The transcript does not render a separate on-device copies section or print raw
+semantic frame JSON. This is a presentation change, not a local data purge.
 A dedicated client DataStore
 keeps semantic checkpoints and completed copies independently of the evictable
 GET cache. Token deltas are not journaled individually. Normal controller close
 captures the current partial transcript; abrupt process loss can precede that
 checkpoint. Local write failures keep an in-memory pending copy and show a
-storage warning. Explicit refresh reads history and retries pending persistence;
-it never resubmits or treats a read as correlation proof. On success it closes
-recovery and, if no live turn is running and the transcript has not changed since
-the refresh action (including time in the load queue), shows the fetched server
-copy. Otherwise newer live content stays visible. Read failure keeps the existing
-reply/recovery selection and reports an error. Automatic reload/reconnect retains
-its existing merge policy. Collapse/reopen changes presentation only, including after
-correlation. Explicit chat clear, profile removal and sign-out clear only their
+storage warning. Refresh stored history in the chat menu reads history and retries
+pending persistence; it never resubmits or treats a read as correlation proof. On
+success, if no live turn is running and the transcript has not changed since
+the refresh action (including time in the load queue), the chat shows the fetched
+server copy. Otherwise newer live content stays visible. Read failure keeps the existing
+transcript and reports an error. Automatic reload/reconnect retains its existing
+merge policy. Explicit chat clear, profile removal and sign-out clear only their
 admitted captured targets through the existing serialized ownership boundary;
 retired or pre-clear writers cannot recreate their records.
 

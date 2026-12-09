@@ -618,16 +618,8 @@
     <string name="connect_tap_retry">Не подключилось. Нажмите, чтобы повторить</string>
     <string name="connect_directory_closed">Карточка закрыта</string>
     <string name="settings_sign_out_cleanup_failed">Вы вышли из %1$s. Не удалось полностью очистить локальные ответы из кэша, отметки о прочтении, неотправленные черновики или копии ответов на устройстве.</string>
-    <string name="chat_local_show_copies">Копии на устройстве (%1$d)</string>
-    <string name="chat_local_hide_copies">Скрыть копии на устройстве (%1$d)</string>
-    <string name="chat_local_copy">Ответ на устройстве · связь с историей не установлена</string>
     <string name="chat_local_unsaved">Не удалось сохранить часть ответов на устройстве. Не закрывайте чат, пока локальное хранилище недоступно.</string>
     <string name="chat_local_refresh">Обновить сохранённую историю</string>
-    <string name="chat_local_matched">Копия на устройстве · сопоставлена с историей</string>
-    <string name="chat_local_reopen">Открыть копию на устройстве</string>
-    <string name="chat_local_collapse">Свернуть копию на устройстве</string>
-    <string name="chat_local_file">Открыть вложение с устройства: %1$s</string>
-    <string name="chat_local_file_failed">Не удалось прочитать вложение на устройстве.</string>
     <string name="error_channel_attachments">Этот канал передаёт только текст; вложения не поддерживаются.</string>
     <string name="error_channel_run_lost">Сервер больше не знает этот ход; ответ мог потеряться.</string>
     <string name="setup_connection">Подключение чатов</string>
