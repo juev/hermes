@@ -360,6 +360,37 @@ parameters a client sends; the shapes were observed on v0.22.5 against the dashb
   failure_reason}` says how the turn ended. `status.update {text}` and `thinking.delta` are what the
   chat shows while it waits, not part of the answer. These payloads are read from the client and were
   not yet observed on a live turn.
+- Delegated children report their own lifecycle, on the parent's live session: `subagent.spawn_requested`
+  (accepted, before the child starts), `subagent.start`, `subagent.progress`, `subagent.tool`,
+  `subagent.thinking` and `subagent.complete`. The payload is `SubagentEventPayload`
+  (`tui_gateway/contracts/events.py`, built by `tui_gateway/tool_progress.py::_subagent_payload`):
+  `goal`, `task_count` and `task_index` always, plus optional `subagent_id`, `parent_id`,
+  `child_session_id`, `delegation_id`, `depth`, `model`, `tool_count`, `toolsets` and `status`
+  (`queued`, `running`, `completed`, `failed`, `error`, `timeout`, `interrupted`). On `subagent.tool`
+  the last two positional fields arrive as `tool_name` and `tool_preview`/`text`; `subagent.thinking`
+  carries the child's reasoning and is dropped when the session hides reasoning.
+- Identity is optional on the wire and older emitters omit it. The Android client keys a card on
+  `subagent_id`, else `delegation_id` plus `task_index`, else the reported goal plus task index. It
+  never correlates a child with the parent's `delegate_task` tool call: the frames carry no tool id in
+  common, so the ordinary folded tool row stays as the fallback when native frames are absent.
+  `subagent.text` is a child-mirror frame and is not read for a card. A card shows the goal, the
+  queued/running/final status and at most the newest `subagent.tool` preview, replacing the previous
+  one; a frame that names the tool with no preview still shows that name as the latest action, and
+  child commands, output and reasoning are not accumulated. A terminal status reported by the server
+  is kept and a late non-terminal frame does not reopen the child.
+- Android anchors a card to the assistant turn that was open when the child first appeared: that
+  transcript key comes from the chat's own items, is not a tool id, and never correlates the child
+  with the ordinary `delegate_task` row. The card therefore stands under its spawning turn and keeps
+  that place as later messages and turns arrive. A card whose anchor is not in the displayed history
+  (for example after an explicit refresh replaced live keys) stands after the last message, without a
+  day of its own.
+- A child can keep reporting after the parent's `message.complete`: such frames change only its card,
+  not the transcript and not the composer's busy state. Cards are the joined chat's view, not stored
+  history: Android keeps them in the chat controller's memory, so an ordinary history refresh and a
+  reconnect of that controller preserve them, while replacing the controller loses them. Android does
+  not call `subagent.list` to rebuild the roster and `session.events.since` has no card state; a join
+  that no longer reports a child leaves its card at the last status seen, and no terminal state is
+  invented when the latest status is unavailable.
 - How a tool run is identified and folded into a line, and why reasoning between two tool calls belongs
   to the group.
 - Usage and cost totals, cached input, and when they settle.

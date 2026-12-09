@@ -190,7 +190,9 @@ fun ChatScreen(
         val working = state.items.associateBy { it.key }
         storedHistory.map { working[it.key] ?: it } + state.items.filterNot { it.key in storedKeys }
     }
-    val reversed = remember(displayedItems, state.questions) { transcriptRows(displayedItems, questions = state.questions).asReversed() }
+    val reversed = remember(displayedItems, state.questions, state.subagents) {
+        transcriptRows(displayedItems, questions = state.questions, subagents = state.subagents).asReversed()
+    }
     // Only the last message of the chat can be answered again, and only the last of the user edited.
     val lastAnswer = (state.items.lastOrNull() as? ChatItem.Assistant)?.key
     val lastUser = state.items.lastOrNull { it is ChatItem.User }?.key
@@ -200,7 +202,7 @@ fun ChatScreen(
     // at the edge, so a position read after that layout is the kept row, not where the reader was.
     val atEnd: Boolean by remember(controller) { derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 } }
     val wasAtEnd = atEnd
-    val shownRows = state.items.size + state.questions.size
+    val shownRows = state.items.size + state.questions.size + state.subagents.size
     LaunchedEffect(controller, shownRows) {
         val seen = draft.shownItems
         draft.shownItems = shownRows
@@ -350,7 +352,7 @@ fun ChatScreen(
         if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (displayedItems.isEmpty() && state.questions.isEmpty() && !state.observationStorageError && !state.loading) {
+            if (displayedItems.isEmpty() && state.questions.isEmpty() && state.subagents.isEmpty() && !state.observationStorageError && !state.loading) {
                 // A suggestion would replace what was shared, so the quick actions stand in for them.
                 EmptyChat(serverName, suggestions = !quickActions) { draft.text = it }
             } else {
@@ -380,6 +382,7 @@ fun ChatScreen(
                             is TranscriptRow.Ask -> Column(Modifier.padding(horizontal = 16.dp)) {
                                 AgentQuestion(row.card, controller.answersOf(row.card), connected, questionActions)
                             }
+                            is TranscriptRow.Subagent -> SubagentCardView(row.card)
                             is TranscriptRow.Message -> Column {
                                 when (val item = row.item) {
                                 is ChatItem.User -> UserBubble(item, last = item.key == lastUser, actions = actions)
@@ -645,4 +648,5 @@ private fun rowKey(row: TranscriptRow): String = when (row) {
     is TranscriptRow.Day -> "day:${row.date}"
     is TranscriptRow.Message -> row.item.key
     is TranscriptRow.Ask -> "question:${row.card.id}"
+    is TranscriptRow.Subagent -> "subagent:${row.card.id}"
 }

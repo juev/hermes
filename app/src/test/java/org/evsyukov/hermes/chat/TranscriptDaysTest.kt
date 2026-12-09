@@ -35,6 +35,37 @@ class TranscriptDaysTest {
     }
 
     @Test
+    fun `a subagent card stands under the turn that spawned it and keeps its place as later turns arrive`() {
+        val a = ChatItem.Assistant("a", emptyList(), streaming = false, time = at(first, 9))
+        val card = SubagentCard("s1", "Read the docs", SubagentStatus.RUNNING, anchor = "a")
+        val b = user("b", at(first, 10))
+        val c = ChatItem.Assistant("c", emptyList(), streaming = false, time = at(second, 9))
+        val later = SubagentCard("s2", "Fetch the issues", SubagentStatus.QUEUED, anchor = "c")
+
+        assertThat(transcriptRows(listOf(a, b, c), zone, subagents = listOf(card, later))).containsExactly(
+            TranscriptRow.Day(first),
+            TranscriptRow.Message(a),
+            TranscriptRow.Subagent(card),
+            TranscriptRow.Message(b),
+            TranscriptRow.Day(second),
+            TranscriptRow.Message(c),
+            TranscriptRow.Subagent(later),
+        ).inOrder()
+    }
+
+    @Test
+    fun `a subagent card whose spawning turn is not in the transcript stays after the last message`() {
+        val a = user("a", at(first, 9))
+        val card = SubagentCard("s1", "Read the docs", SubagentStatus.COMPLETED, terminal = true, anchor = "gone")
+
+        assertThat(transcriptRows(listOf(a), zone, subagents = listOf(card))).containsExactly(
+            TranscriptRow.Day(first),
+            TranscriptRow.Message(a),
+            TranscriptRow.Subagent(card),
+        ).inOrder()
+    }
+
+    @Test
     fun `a question stands under the answer whose tool asked it, and one no answer holds after the last message`() {
         val run = ToolRun("t1", "clarify", "", "", done = true)
         val a = ChatItem.Assistant("a", listOf(Part.Text("Let me ask."), Part.Tool(run)), streaming = false, time = at(first, 9))
