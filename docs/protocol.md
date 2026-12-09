@@ -420,8 +420,11 @@ test `../app/src/test/java/org/evsyukov/hermes/chat/ServiceMessagesTest.kt`.
   `approval.respond {session_id, execution_generation, prompt_id, choice}`, with the live session,
   the prompt's generation and prompt id taken from the event — not from the current connection or a
   newer prompt. It answers `{status: "resolved", prompt_id}` (or `already_resolved`), and the server
-  then publishes `approval.settled {prompt_id, execution_generation}`. A prompt left open is listed
-  by `session.resume` in `prompts` (distinct from legacy `open_requests`); opening the chat again
+  then publishes `approval.settled {prompt_id, execution_generation}`. `prompts` may list several
+  approvals at once — a terminal batch publishes its commands together — so a client keeps each by
+  its own identity and retires only the one a settlement names. A prompt without a non-empty array
+  of string `choices` is malformed and is not shown. A prompt left open is listed by
+  `session.resume` in `prompts` (distinct from legacy `open_requests`); opening the chat again
   restores it, and a settlement of an older generation closes nothing newer. Verified live against
   server v0.23.6; the representative frames are `docs/fixtures/socket/approval.json`.
 - `clarify {session_id, questions: [{qid, question, choices?}]}` asks a person for words or for one of

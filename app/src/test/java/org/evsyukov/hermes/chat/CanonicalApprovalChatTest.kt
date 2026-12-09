@@ -25,6 +25,7 @@ import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import java.util.concurrent.CountDownLatch
 
 /**
  * A canonical `hermes-gateway-v1` approval comes as an `approval.request` event, not as a
@@ -66,6 +67,15 @@ class CanonicalApprovalChatTest {
         put("command", command)
         put("description", description)
         put("choices", JsonArray(choices.map(::JsonPrimitive)))
+        put("timeout_s", 120)
+    }
+
+    private fun approvalWithoutChoices(id: String = "p2", generation: Long = 8) = buildJsonObject {
+        put("kind", "approval")
+        put("prompt_id", id)
+        put("execution_generation", generation)
+        put("command", "rm -rf build")
+        put("description", "recursive delete")
         put("timeout_s", 120)
     }
 
@@ -159,8 +169,10 @@ class CanonicalApprovalChatTest {
             assertThat(restored.request.params.long("execution_generation")).isEqualTo(9)
             assertThat(gateway.listedOn.last()).contains("p1")
 
+            val old = gateway.transport.value
             gateway.drop()
             gateway.connect()
+            val fresh = gateway.transport.value
             withTimeout(5_000) { while (gateway.count("session.resume") < 2) delay(10) }
             delay(100)
 
@@ -172,7 +184,149 @@ class CanonicalApprovalChatTest {
             gateway.event("approval.settled", buildJsonObject { put("prompt_id", "p1"); put("execution_generation", 8) })
             gateway.deliver()
             assertThat(chat.state.value.prompt).isNotNull()
+
+            // The restored card must answer over the new connection, not the retired one.
+            chat.answerApproval(resumed, "once")
+            withTimeout(5_000) { while (gateway.count("approval.respond") == 0) delay(10) }
+            val params = gateway.calls.first { it.first == "approval.respond" }.second
+            assertThat(params.string("session_id")).isEqualTo("live1")
+            assertThat(params.string("prompt_id")).isEqualTo("p1")
+            assertThat(params.long("execution_generation")).isEqualTo(9)
+            assertThat(params.string("choice")).isEqualTo("once")
+            assertThat(gateway.callTransports).contains("approval.respond" to fresh)
+            assertThat(gateway.callTransports).doesNotContain("approval.respond" to old)
+            chat.until { it.prompt == null }
         } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a settlement with no open card is still a tombstone against a replayed request`() = runBlocking<Unit> {
+        val chat = opened()
+        try {
+            gateway.event("approval.settled", buildJsonObject { put("prompt_id", "p2"); put("execution_generation", 4) })
+            gateway.deliver()
+            assertThat(chat.state.value.prompt).isNull()
+
+            gateway.event("approval.request", approval(id = "p2", generation = 4))
+            gateway.deliver()
+            assertThat(chat.state.value.prompt).isNull()
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `an approval with empty or missing choices is rejected instead of inventing once and deny`() = runBlocking<Unit> {
+        val chat = opened()
+        try {
+            gateway.event("approval.request", approval(id = "empty", generation = 1, choices = emptyList()))
+            gateway.deliver()
+            assertThat(chat.state.value.prompt).isNull()
+
+            gateway.event("approval.request", approvalWithoutChoices())
+            gateway.deliver()
+            assertThat(chat.state.value.prompt).isNull()
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a stale answer completion does not clear the newer approval binding`() = runBlocking<Unit> {
+        val chat = opened()
+        try {
+            gateway.event("approval.request", approval(generation = 7))
+            chat.until { it.prompt != null }
+
+            gateway.holdApprovalResponse()
+            chat.answerApproval("once")
+            withTimeout(5_000) { while (gateway.count("approval.respond") == 0) delay(10) }
+
+            // The same prompt id moves to a newer execution generation while the old answer is in flight.
+            gateway.event("approval.request", approval(generation = 8))
+            chat.until { (it.prompt as? Prompt.Approval)?.canonical?.generation == 8L }
+
+            gateway.releaseApprovalResponse()
+            gateway.deliver()
+            delay(200)
+
+            val prompt = chat.state.value.prompt as? Prompt.Approval
+            assertThat(prompt?.canonical?.generation).isEqualTo(8)
+            assertThat(prompt?.request?.params?.long("execution_generation")).isEqualTo(8)
+        } finally {
+            gateway.releaseApprovalResponse()
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `several canonical approvals wait and settlement of the shown one displays the next`() = runBlocking<Unit> {
+        val chat = opened()
+        try {
+            gateway.event("approval.request", approval(id = "p1", generation = 1, command = "first"))
+            gateway.event("approval.request", approval(id = "p2", generation = 2, command = "second"))
+            chat.until { (it.prompt as? Prompt.Approval)?.request?.id == "p1" }
+
+            gateway.event("approval.settled", buildJsonObject { put("prompt_id", "p1"); put("execution_generation", 1) })
+            val second = chat.until { (it.prompt as? Prompt.Approval)?.request?.id == "p2" }.prompt as Prompt.Approval
+            assertThat(second.command).isEqualTo("second")
+            assertThat(second.choices).containsExactly("once", "deny").inOrder()
+
+            gateway.event("approval.settled", buildJsonObject { put("prompt_id", "p2"); put("execution_generation", 2) })
+            chat.until { it.prompt == null }
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a stale card callback cannot answer the approval shown after it`() = runBlocking<Unit> {
+        val chat = opened()
+        try {
+            gateway.event("approval.request", approval(id = "p1", generation = 1))
+            val first = chat.until { it.prompt is Prompt.Approval }.prompt as Prompt.Approval
+            gateway.event("approval.request", approval(id = "p2", generation = 2))
+            gateway.event("approval.settled", buildJsonObject { put("prompt_id", "p1"); put("execution_generation", 1) })
+            chat.until { (it.prompt as? Prompt.Approval)?.request?.id == "p2" }
+
+            // The sheet that drew p1 is gone; its delayed tap must not approve p2.
+            chat.answerApproval(first, "once")
+            chat.cancelPrompt(first)
+            gateway.deliver()
+            assertThat(gateway.count("approval.respond")).isEqualTo(0)
+            assertThat((chat.state.value.prompt as Prompt.Approval).request.id).isEqualTo("p2")
+
+            val second = chat.state.value.prompt as Prompt.Approval
+            chat.answerApproval(second, "once")
+            withTimeout(5_000) { while (gateway.count("approval.respond") == 0) delay(10) }
+            val params = gateway.calls.first { it.first == "approval.respond" }.second
+            assertThat(params.string("prompt_id")).isEqualTo("p2")
+            assertThat(params.long("execution_generation")).isEqualTo(2)
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a settlement that arrives before the resume snapshot does not open the prompt`() = runBlocking<Unit> {
+        gateway.canonicalApproval("p1", 9)
+        gateway.connect()
+        val gate = CountDownLatch(1)
+        gateway.activeListGate = gate
+        val chat = chat()
+        try {
+            gateway.awaitEventCollector()
+            chat.until { it.loading }
+            gateway.event("approval.settled", buildJsonObject { put("prompt_id", "p1"); put("execution_generation", 9) })
+            gateway.deliver()
+            gate.countDown()
+            chat.until { !it.loading }
+            delay(100)
+            assertThat(chat.state.value.prompt).isNull()
+        } finally {
+            gate.countDown()
             chat.close()
         }
     }

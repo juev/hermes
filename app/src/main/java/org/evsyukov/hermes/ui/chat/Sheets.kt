@@ -67,12 +67,12 @@ private fun choiceLabel(choice: String): String = when (choice) {
 @Composable
 fun PromptSheet(
     prompt: Prompt,
-    onApproval: (String) -> Unit,
-    onSecret: (String?) -> Unit,
-    onCancel: () -> Unit,
+    onApproval: (Prompt.Approval, String) -> Unit,
+    onSecret: (Prompt.Secret, String?) -> Unit,
+    onCancel: (Prompt) -> Unit,
 ) {
     val colors = ChatTheme.colors
-    ModalBottomSheet(onDismissRequest = onCancel, containerColor = colors.background) {
+    ModalBottomSheet(onDismissRequest = { onCancel(prompt) }, containerColor = colors.background) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).navigationBarsPadding().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             when (prompt) {
                 is Prompt.Approval -> {
@@ -98,14 +98,14 @@ fun PromptSheet(
                     prompt.choices.filter { it != "deny" }.forEachIndexed { index, choice ->
                         if (index == 0) {
                             Button(
-                                onClick = { onApproval(choice) }, modifier = Modifier.fillMaxWidth(),
+                                onClick = { onApproval(prompt, choice) }, modifier = Modifier.fillMaxWidth(),
                                 colors = ButtonDefaults.buttonColors(containerColor = colors.contrast, contentColor = colors.onContrast),
                             ) { Text(choiceLabel(choice)) }
                         } else {
-                            OutlinedButton(onClick = { onApproval(choice) }, modifier = Modifier.fillMaxWidth()) { Text(choiceLabel(choice), color = colors.text) }
+                            OutlinedButton(onClick = { onApproval(prompt, choice) }, modifier = Modifier.fillMaxWidth()) { Text(choiceLabel(choice), color = colors.text) }
                         }
                     }
-                    TextButton(onClick = { onApproval("deny") }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.chat_choice_deny), color = colors.dangerText) }
+                    TextButton(onClick = { onApproval(prompt, "deny") }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.chat_choice_deny), color = colors.dangerText) }
                 }
                 is Prompt.Secret -> {
                     var value by remember { mutableStateOf("") }
@@ -113,10 +113,10 @@ fun PromptSheet(
                     Text(prompt.title, color = colors.secondaryText)
                     OutlinedTextField(value, { value = it }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
                     Button(
-                        onClick = { onSecret(value) }, enabled = value.isNotEmpty(), modifier = Modifier.fillMaxWidth(),
+                        onClick = { onSecret(prompt, value) }, enabled = value.isNotEmpty(), modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.contrast, contentColor = colors.onContrast),
                     ) { Text(stringResource(R.string.chat_submit)) }
-                    TextButton(onClick = { onSecret(null) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.chat_refuse)) }
+                    TextButton(onClick = { onSecret(prompt, null) }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.chat_refuse)) }
                 }
             }
         }

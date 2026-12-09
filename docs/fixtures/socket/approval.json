@@ -57,6 +57,15 @@
       "description": "write to a protected instruction file",
       "choices": ["once", "deny"],
       "timeout_s": 120
+    },
+    {
+      "kind": "approval",
+      "prompt_id": "<second prompt id>",
+      "execution_generation": "<execution generation>",
+      "command": "printf '<placeholder>' > <another protected instruction file>",
+      "description": "second command of the same terminal batch",
+      "choices": ["once", "deny"],
+      "timeout_s": 120
     }
   ],
   "scope": {

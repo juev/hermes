@@ -481,9 +481,9 @@ fun ChatScreen(
     state.prompt?.let { prompt ->
         PromptSheet(
             prompt,
-            onApproval = controller::answerApproval,
-            onSecret = controller::answerSecret,
-            onCancel = controller::cancelPrompt,
+            onApproval = { approval, choice -> controller.answerApproval(approval, choice) },
+            onSecret = { secret, value -> controller.answerSecret(secret, value) },
+            onCancel = { rendered -> controller.cancelPrompt(rendered) },
         )
     }
     if (models) {

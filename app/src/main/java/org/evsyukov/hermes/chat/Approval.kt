@@ -64,7 +64,9 @@ fun approvalOf(request: ServerRequest): Prompt.Approval {
 fun canonicalApprovalOf(sessionId: String, payload: JsonObject, transport: Long): Prompt.Approval? {
     val promptId = payload.string("prompt_id") ?: return null
     val generation = payload.long("execution_generation") ?: return null
-    val choices = (payload["choices"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content } ?: listOf("once", "deny")
+    val offered = payload["choices"] as? JsonArray ?: return null
+    val choices = offered.mapNotNull { (it as? JsonPrimitive)?.takeIf { primitive -> primitive.isString }?.content }
+    if (choices.isEmpty() || choices.size != offered.size) return null
     val params = JsonObject(payload + ("session_id" to JsonPrimitive(sessionId)))
     return Prompt.Approval(
         ServerRequest(promptId, "approval", params, transport = transport),

@@ -41,6 +41,7 @@ import org.evsyukov.hermes.data.remote.string
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.server.ServerSession
 import org.evsyukov.hermes.data.server.ServerStore
+import org.evsyukov.hermes.data.server.WorkOwner
 import java.io.IOException
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -90,7 +91,25 @@ internal class LiveGateway : GatewayChannel {
     /** Every call the chat made, in order. */
     val calls = ConcurrentLinkedQueue<Pair<String, JsonObject>>()
 
+    /** The transport each `callOn` used, in order: a canonical approval must go over its current join. */
+    val callTransports = ConcurrentLinkedQueue<Pair<String, Long>>()
+
     fun count(method: String) = calls.count { it.first == method }
+
+    private var approvalGate: CompletableDeferred<Unit>? = null
+
+    /** Holds the next `approval.respond` until [releaseApprovalResponse]. */
+    fun holdApprovalResponse() {
+        approvalGate = CompletableDeferred()
+    }
+
+    fun releaseApprovalResponse() {
+        approvalGate?.complete(Unit)
+    }
+
+    private suspend fun awaitApprovalResponse() {
+        approvalGate?.await()
+    }
 
     private var createGate: CompletableDeferred<Unit>? = null
 
@@ -443,6 +462,7 @@ internal class LiveGateway : GatewayChannel {
                 slashAnswer ?: JsonObject(emptyMap())
             }
             "approval.respond" -> {
+                awaitApprovalResponse()
                 val id = params.string("prompt_id")
                 synchronized(lock) { if (id != null) prompts.remove(id) }
                 buildJsonObject { put("status", "resolved"); id?.let { put("prompt_id", it) } }
@@ -485,6 +505,12 @@ internal class LiveGateway : GatewayChannel {
 
     private fun openRequests() = buildJsonArray {
         open.values.forEach { r -> add(buildJsonObject { put("id", r.id); put("method", r.method); put("params", r.params) }) }
+    }
+
+    override suspend fun callOn(owner: WorkOwner, transport: Long, method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
+        check(transport != 0L && this.transport.value == transport) { "Retired socket transport" }
+        callTransports += method to transport
+        return call(method, params, timeoutMillis)
     }
 
     override fun respond(id: String, result: JsonElement?, error: String?) {
