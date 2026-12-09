@@ -1,0 +1,67 @@
+{
+  "captured": "2026-12-10",
+  "server_version": "0.23.6",
+  "note": "A protected-file write paused on the canonical hermes-gateway-v1 socket. IDs are placeholders; command and description are representative because the live command named a protected instruction file. The approval is a notification (no JSON-RPC id), answered by a separate approval.respond call, then settled by a second notification.",
+  "open": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "type": "approval.request",
+      "session_id": "<live session id>",
+      "seq": "<event seq>",
+      "payload": {
+        "kind": "approval",
+        "prompt_id": "<prompt id>",
+        "execution_generation": "<execution generation>",
+        "command": "printf '<placeholder>' > <protected instruction file>",
+        "description": "write to a protected instruction file",
+        "choices": ["once", "deny"],
+        "timeout_s": 120
+      }
+    }
+  },
+  "respond": {
+    "jsonrpc": "2.0",
+    "id": "<client request id>",
+    "method": "approval.respond",
+    "params": {
+      "session_id": "<live session id>",
+      "execution_generation": "<execution generation>",
+      "prompt_id": "<prompt id>",
+      "choice": "once"
+    }
+  },
+  "respond_result": {
+    "status": "resolved",
+    "prompt_id": "<prompt id>"
+  },
+  "settled": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "type": "approval.settled",
+      "session_id": "<live session id>",
+      "seq": "<event seq>",
+      "payload": {
+        "prompt_id": "<prompt id>",
+        "execution_generation": "<execution generation>"
+      }
+    }
+  },
+  "resume_prompts": [
+    {
+      "kind": "approval",
+      "prompt_id": "<prompt id>",
+      "execution_generation": "<execution generation>",
+      "command": "printf '<placeholder>' > <protected instruction file>",
+      "description": "write to a protected instruction file",
+      "choices": ["once", "deny"],
+      "timeout_s": 120
+    }
+  ],
+  "scope": {
+    "answer_stale_generation": "refused by the server, so a client must send the generation from the prompt it shows",
+    "settlement": "prompt_id plus execution_generation identifies the prompt that ended",
+    "disposable_file_created": false
+  }
+}

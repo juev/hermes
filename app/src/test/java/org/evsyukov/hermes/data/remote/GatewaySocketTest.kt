@@ -315,7 +315,32 @@ class GatewaySocketTest {
     }
 
     @Test
-    fun `a stopped socket stays closed when a late owner starts it`() = runBlocking {
+    fun `a canonical approval request arrives as an event, not as a server request`() = runBlocking<Unit> {
+        repeat(2) { server.enqueue(upgrade()) }
+        val socket = socket()
+        settled(socket)
+        val on = socket.transport.value
+        val requests = CopyOnWriteArrayList<ServerRequest>()
+        val events = CopyOnWriteArrayList<GatewayEvent>()
+        val listening = listOf(scope.launch { socket.requests.collect { requests += it } }, scope.launch { socket.events.collect { events += it } })
+        delay(200)
+
+        // Canonical hermes-gateway-v1 frame, ids placeholder: no JSON-RPC id, the prompt is in payload.
+        val frame = """{"jsonrpc":"2.0","method":"event","params":{"type":"approval.request","session_id":"live1","seq":9,"payload":{"kind":"approval","prompt_id":"p1","execution_generation":7,"command":"rm -rf build","description":"recursive delete","choices":["once","deny"],"timeout_s":120}}}"""
+        socket.receive(frame, on)
+        withTimeout(5_000) { until { events.any { it.type == "approval.request" } } }
+        listening.forEach { it.cancel() }
+
+        assertThat(requests).isEmpty()
+        val event = events.single { it.type == "approval.request" }
+        assertThat(event.sessionId).isEqualTo("live1")
+        assertThat(event.transport).isEqualTo(on)
+        assertThat(event.payload.string("prompt_id")).isEqualTo("p1")
+        assertThat(event.payload.long("execution_generation")).isEqualTo(7)
+    }
+
+    @Test
+    fun `a stopped socket stays closed when a late owner starts it`() = runBlocking<Unit> {
         repeat(2) { server.enqueue(upgrade()) }
         val socket = socket(firstPause = 50)
         settled(socket)

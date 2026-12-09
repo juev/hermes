@@ -213,7 +213,9 @@ Source: `../app/src/main/java/org/evsyukov/hermes/data/remote/` (`HermesHttp.kt`
   `session.activate` and `session.events.since` carry `open_requests`, the unanswered server→client
   requests as `{id, method, params}` — with `answers` when a batched choice already has some locked —
   so a client that was disconnected when one was asked still shows it instead of leaving the agent
-  parked on an approval nobody can see. The key is absent when nothing waits.
+  parked on an approval nobody can see. The key is absent when nothing waits. On the canonical
+  `hermes-gateway-v1` gateway an approval is instead a generation-bound prompt: `session.resume` also
+  carries `prompts` (see §9), and the same prompt may be projected into `open_requests` by an adapter.
 - Reading the history again after a reconnect is a client's own choice and covers the same text: the
   dashboard writes the answer down after each round of tools, so the stored history plus `inflight`
   resumes a turn without the ring. The ring is what covers a client that does not re-read, and the
@@ -408,6 +410,20 @@ test `../app/src/test/java/org/evsyukov/hermes/chat/ServiceMessagesTest.kt`.
   name is in `tool_name` or written into `command` as `<name> (plugin approval rule)`; anything else is
   a command the dashboard flagged as dangerous. `choices` lists what the dashboard offers, `["once",
   "deny"]` when it does not. The answer is `{"choice": "once"}` — one of the offered values.
+- The canonical `hermes-gateway-v1` gateway does not ask for an approval as a server-to-client
+  request. It sends a **notification**: outer `method: "event"`, `params.type: "approval.request"`,
+  `params.session_id` the live session, and `params.payload` a generation-bound prompt —
+  `{kind: "approval", prompt_id, execution_generation, command, description, choices, timeout_s?}`.
+  There is no JSON-RPC `id` to answer. `choices` are the server's own (`["once", "deny"]` for a
+  protected file write) and a client must show exactly those: no implicit always/session choice and
+  no choice the server did not offer. The answer is a separate call,
+  `approval.respond {session_id, execution_generation, prompt_id, choice}`, with the live session,
+  the prompt's generation and prompt id taken from the event — not from the current connection or a
+  newer prompt. It answers `{status: "resolved", prompt_id}` (or `already_resolved`), and the server
+  then publishes `approval.settled {prompt_id, execution_generation}`. A prompt left open is listed
+  by `session.resume` in `prompts` (distinct from legacy `open_requests`); opening the chat again
+  restores it, and a settlement of an older generation closes nothing newer. Verified live against
+  server v0.23.6; the representative frames are `docs/fixtures/socket/approval.json`.
 - `clarify {session_id, questions: [{qid, question, choices?}]}` asks a person for words or for one of
   some choices. The answer is `{"answers": {qid: "…" | null}, "outcome": "submitted"}`, or
   `{"outcome": "cancelled"}` when the person gives up.
