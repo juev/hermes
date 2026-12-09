@@ -631,10 +631,13 @@ class MainViewModel(
         }
         val current = _chat.value
         val alreadyOpen = current != null && current.state.value.storedId == id && draftOf(current, connection) === draft
-        markRead(id, owner = owner, expectedConnection = connection)
         if (!alreadyOpen) {
             current?.close()
             _chat.value = controller(connection, id, draft, owner)
+        } else {
+            // Opened again explicitly (a tap, a notification): catch up in the controller that is
+            // already there, keeping its draft, its live binding and the place the reader was at.
+            current.reload()
         }
         if (clearScreens) stack.clear()
         return true
@@ -645,45 +648,26 @@ class MainViewModel(
      * phone remembers the activity it showed. The server is told too, where its route accepts a
      * chat of its own process; a refusal leaves the phone's mark in charge.
      */
-    private fun markRead(id: String, lastActive: Double? = null, owner: WorkOwner? = null, expectedConnection: Connection? = null) {
-        val connection = expectedConnection ?: container.connection.value ?: return
-        // A callback carries the profile and generation its load started in; a mark made right here
-        // is current work and takes both from now. A callback of the old generation changes nothing:
-        // not the sidebar, not the watcher, not the phone's mark, and it does not tell the server.
-        val profileId = owner?.profileId ?: connection.session.profile.id
-        val generation = owner?.generation ?: container.lifetime.current(profileId)
+    private fun markRead(id: String, lastActive: Double, origin: WorkOwner, connection: Connection) {
+        val profileId = origin.profileId
         val wanted = {
-            container.connection.value === connection &&
-                container.lifetime.holds(profileId, generation)
+            container.connection.value === connection && container.lifetime.holds(profileId, origin.generation)
         }
-        val origin = WorkOwner(profileId, generation)
-        var activity: Double? = null
         val admitted = container.lifetime.publish(origin) {
             if (!wanted()) false else {
                 container.turns.read(id)
                 _sidebar.update { state -> state.copy(chats = state.chats.map { if (it.id == id) it.copy(unread = false) else it }) }
-                activity = lastActive ?: _sidebar.value.chats.firstOrNull { it.id == id }?.lastActive
                 true
             }
         } == true
         if (!admitted) return
-        val at = activity ?: return
         val write = viewModelScope.launch {
-            container.lifetime.withOwner(origin) { container.reads.markRead(profileId, id, at, wanted) }
+            container.lifetime.withOwner(origin) { container.reads.markRead(profileId, id, lastActive, wanted) }
             if (!wanted()) return@launch
             runCatching { connection.session.chatFor(origin).mutate(id, unread = false) }
                 .onFailure { e -> if (e is CancellationException) throw e else Log.d(TAG, "Read state of $id not sent", e) }
         }
         observedreadProducers?.add(write)
-    }
-
-    /**
-     * The app came back to the front: the chat on the screen is read, and its notification goes. A
-     * chat under another screen is not on the screen, and stays as it was.
-     */
-    fun appForeground() {
-        if (!chatOnScreen) return
-        _chat.value?.state?.value?.storedId?.let { markRead(it) }
     }
 
     /**

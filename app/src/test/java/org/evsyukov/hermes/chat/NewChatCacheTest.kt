@@ -55,7 +55,8 @@ class NewChatCacheTest {
     private val cache = ResponseCache(db.responses(), scope, { Long.MAX_VALUE })
     private val strings = AppStrings(context.resources)
 
-    private val messagesKey = cacheKey("api/sessions/s1/messages", mapOf("limit" to 500, "order" to "oldest", "inline_images" to false))
+    /** The bounded newest page an open reads, which is what a first turn keeps on the phone. */
+    private val messagesKey = cacheKey("api/sessions/s1/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false))
 
     @After
     fun tearDown() {

@@ -276,8 +276,13 @@ a reconnect whose previous join answer never arrived.
   `cache_read_tokens`, `cache_write_tokens`, `actual_cost_usd`, `estimated_cost_usd` and `cost_status`
   (`included` when the plan bills by subscription, `estimated` when the dashboard priced it itself, and
   a price of zero means it knows no price).
-- `GET /api/sessions/{id}/messages?limit=&order=oldest|latest&inline_images=false` answers
-  `{session_id, profile, pagination, messages}`; see §7 for a row.
+- `GET /api/sessions/{id}/messages?limit=&offset=&order=oldest|latest&inline_images=false` answers
+  `{session_id, profile, pagination, messages}`; see §7 for a row. With `order=latest` the offset is
+  counted back from the newest row, but the response is chronological. Opening a chat reads the
+  newest 50 rows independently of live attachment and keeps that page for offline use. The reader
+  can ask for earlier pages; a one-row overlap verifies the boundary by stored row ID and rejects
+  pages from a changed transcript instead of stitching across a gap. An offset is not a cursor:
+  if the boundary disappears, refresh the chat before paging again.
 - `GET /api/sessions/search?q=&limit=` answers `{results: [...]}` — no `total`, so a client asks for a
   limit and shows what came back. A hit repeats the session fields beside the match, under both `id`
   and `session_id`, and adds `snippet` — the text around the match as it was, newlines included — and

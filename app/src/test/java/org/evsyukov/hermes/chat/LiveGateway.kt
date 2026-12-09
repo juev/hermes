@@ -495,6 +495,10 @@ internal class LiveServer(private val gateway: LiveGateway) {
     @Volatile
     var summary: String? = null
 
+    /** The body `GET /api/sessions` answers; null serves an empty list. */
+    @Volatile
+    var sessions: String? = null
+
     /** Holds a DELETE of `s1` after the request arrives; [releaseDelete] lets it answer. */
     @Volatile
     var deleteGate: java.util.concurrent.CountDownLatch? = null
@@ -589,7 +593,7 @@ internal class LiveServer(private val gateway: LiveGateway) {
                 }
                 "/api/sessions" -> {
                     lists.incrementAndGet()
-                    json("""{"sessions":[],"total":0}""")
+                    json(sessions ?: """{"sessions":[],"total":0}""")
                 }
                 "/api/sessions/s1" -> {
                     if (request.method == "DELETE") {
