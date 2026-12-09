@@ -42,6 +42,12 @@ class ReadyFixtureProtocolCompletionTest {
                     val driver = async { fixture.fixtureRunProtocolReady(actualControl) }
                     var cancellationRequested = false
                     try {
+                        withTimeout(10_000) {
+                            actualControl.prefixReached.await()
+                            assertThat(fixture.fixtureProtocolSentinel(actualControl).returned).isNull()
+                            assertThat(checkNotNull(fixture.fixtureProtocolCurrent).socket.transport.value).isEqualTo(0L)
+                        }
+                        actualControl.readyRelease.countDown()
                         val (entry, prefix) = withTimeout(10_000) {
                             actualControl.protocolEntered.await() to actualControl.prefix.await()
                         }
@@ -106,8 +112,8 @@ class ReadyFixtureProtocolCompletionTest {
                         record(error)
                         println("READY protocol captured body: oracleAttempted=$oracleAttempted type=${error.javaClass.name}")
                     } finally {
-                        // Both gates FIRST, before cancellation, joining, or fixture dependency closure.
-                        actualControl.releaseBoth()
+                        // Release gates before cancellation, joining, or fixture dependency closure.
+                        actualControl.release()
                         if (!driver.isCompleted) { cancellationRequested = true; driver.cancel() }
                         try {
                             withTimeout(10_000) { driver.join() }
@@ -127,7 +133,7 @@ class ReadyFixtureProtocolCompletionTest {
                 }
             }
         } catch (error: Throwable) { record(error) } finally {
-            control?.releaseBoth()
+            control?.release()
             fun safety(action: () -> Unit) { try { action() } catch (error: Throwable) { record(error) } }
             if (control == null || driverJoined) {
                 if (setupCompleted) safety { fixture.tearDown() }
