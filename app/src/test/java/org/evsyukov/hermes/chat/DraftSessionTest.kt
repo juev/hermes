@@ -97,6 +97,21 @@ class DraftSessionTest {
     }
 
     @Test
+    fun `first composer message reaches a strict canonical gateway`() = runBlocking<Unit> {
+        gateway.canonical = true
+        val chat = newChat()
+        socket.start()
+        chat.send("hello", emptyList(), fromComposer = true)
+        val settled = withTimeout(5_000) {
+            chat.state.first { state -> state.items.filterIsInstance<ChatItem.User>().any { it.delivery != Delivery.SENDING } }
+        }
+        assertThat(settled.items.filterIsInstance<ChatItem.User>().single().delivery).isEqualTo(Delivery.SENT)
+        assertThat(next("prompt.submit").string("submission_id")).isNotEmpty()
+        assertThat(gateway.created.get()).isEqualTo(1)
+        chat.close()
+    }
+
+    @Test
     fun `leaving an empty new chat closes its session`() = runBlocking<Unit> {
         val chat = newChat()
         socket.start()
@@ -145,17 +160,23 @@ class DraftSessionTest {
 private class RecordingGateway : WebSocketListener() {
     val calls = Channel<Pair<String, JsonObject>>(Channel.UNLIMITED)
     val created = AtomicInteger()
+    @Volatile var canonical = false
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, reason) }
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
-        webSocket.send("""{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}""")
+        webSocket.send("""{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"session_authority":$canonical}}}""")
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
         val frame = HermesJson.parseToJsonElement(text).jsonObject
         val id = frame["id"]?.jsonPrimitive?.content ?: return
         val method = frame["method"]?.jsonPrimitive?.content ?: return
+        val params = frame["params"]?.jsonObject ?: JsonObject(emptyMap())
+        if (canonical && method == "session.create" && (params.string("source") != "gui" || "close_on_disconnect" in params)) {
+            webSocket.send("""{"jsonrpc":"2.0","id":"$id","error":{"code":4001,"message":"invalid_params","data":{"reason":"invalid_params"}}}""")
+            return
+        }
         val result = if (method == "session.create") {
             val n = created.incrementAndGet()
             """{"session_id":"live$n","stored_session_id":"s$n"}"""
@@ -163,6 +184,6 @@ private class RecordingGateway : WebSocketListener() {
             "{}"
         }
         webSocket.send("""{"jsonrpc":"2.0","id":"$id","result":$result}""")
-        calls.trySend(method to (frame["params"]?.jsonObject ?: JsonObject(emptyMap())))
+        calls.trySend(method to params)
     }
 }

@@ -184,8 +184,6 @@ fun ChatScreen(
     }
     val atBottom by remember { derivedStateOf { !listState.canScrollBackward } }
     // The rows are reversed with their day separators, so a separator stays above the messages of its day.
-    var showCopies by remember(controller) { mutableStateOf(false) }
-    LaunchedEffect(controller, state.historyRefresh) { showCopies = false }
     val storedHistory = state.storedHistory
     val displayedItems = if (storedHistory == null) state.items else {
         val storedKeys = storedHistory.mapTo(HashSet()) { it.key }
@@ -340,6 +338,7 @@ fun ChatScreen(
             onNewChat = onNewChat,
             onModels = { models = true },
             onRename = { renaming = true },
+            onRefreshHistory = controller::refreshHistory,
         )
         if (!connected) {
             Text(
@@ -351,7 +350,7 @@ fun ChatScreen(
         if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (displayedItems.isEmpty() && state.observations.isEmpty() && state.questions.isEmpty() && !state.loading) {
+            if (displayedItems.isEmpty() && state.questions.isEmpty() && !state.observationStorageError && !state.loading) {
                 // A suggestion would replace what was shared, so the quick actions stand in for them.
                 EmptyChat(serverName, suggestions = !quickActions) { draft.text = it }
             } else {
@@ -391,24 +390,6 @@ fun ChatScreen(
                                     connections = cardsOf[item.key].orEmpty(), connectionActions = connectionActions,
                                 )
                                 }
-                            }
-                        }
-                    }
-                    // Recovery is opt-in, above the transcript, never a replacement for each reply.
-                    if (showCopies) state.observations.asReversed().forEach { observation ->
-                        item(key = "observation:${observation.id}") {
-                            ObservationPanel(observation, actions, { controller.reviewObservation(observation.id, it) }, openLocal)
-                        }
-                    }
-                    if (showCopies && state.observations.any { !it.reconciled }) {
-                        item(key = "local-copies-refresh") {
-                            TextButton(onClick = controller::refreshHistory) { Text(stringResource(R.string.chat_local_refresh)) }
-                        }
-                    }
-                    if (state.observations.isNotEmpty()) {
-                        item(key = "local-copies") {
-                            TextButton(onClick = { showCopies = !showCopies }, modifier = Modifier.testTag("local-copies")) {
-                                Text(stringResource(if (showCopies) R.string.chat_local_hide_copies else R.string.chat_local_show_copies, state.observations.size))
                             }
                         }
                     }
@@ -551,6 +532,7 @@ internal fun ChatHeader(
     onNewChat: () -> Unit,
     onModels: () -> Unit,
     onRename: () -> Unit,
+    onRefreshHistory: (() -> Unit)? = null,
 ) {
     val colors = ChatTheme.colors
     val density = LocalDensity.current
@@ -615,6 +597,10 @@ internal fun ChatHeader(
                             leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) },
                             onClick = { chatMenu = false; onRename() },
                             modifier = Modifier.testTag("chat-rename").semantics { role = Role.Button },
+                        )
+                        if (onRefreshHistory != null) DropdownMenuItem(
+                            text = { Text(stringResource(R.string.chat_local_refresh)) },
+                            onClick = { chatMenu = false; onRefreshHistory() },
                         )
                     }
                 }

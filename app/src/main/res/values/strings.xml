@@ -608,16 +608,8 @@
     <string name="connect_tap_retry">Couldn\'t connect. Tap to retry</string>
     <string name="connect_directory_closed">The card is closed</string>
     <string name="settings_sign_out_cleanup_failed">Signed out of %1$s. Some local cached responses, read marks, unsent drafts or on-device reply copies could not be cleared.</string>
-    <string name="chat_local_show_copies">On-device copies (%1$d)</string>
-    <string name="chat_local_hide_copies">Hide on-device copies (%1$d)</string>
-    <string name="chat_local_copy">On-device reply · not matched to stored history</string>
     <string name="chat_local_unsaved">Some on-device replies could not be saved. Keep this chat open until local storage is available.</string>
     <string name="chat_local_refresh">Refresh stored history</string>
-    <string name="chat_local_matched">On-device copy · matched to stored history</string>
-    <string name="chat_local_reopen">Reopen on-device copy</string>
-    <string name="chat_local_collapse">Collapse on-device copy</string>
-    <string name="chat_local_file">Open on-device attachment: %1$s</string>
-    <string name="chat_local_file_failed">This on-device attachment could not be read.</string>
     <string name="error_channel_attachments">This channel sends text only; attachments are not supported.</string>
     <string name="error_channel_run_lost">The server no longer knows this turn; its answer may be lost.</string>
     <string name="setup_connection">Chat connection</string>

@@ -617,7 +617,8 @@ class ChatController(
                     runCatching { socket.callOn(oldWork.owner, oldWork.transport.get(), "session.close", buildJsonObject { put("session_id", live) }) }
                 }
             }
-            if (closed || !ready || liveId != null || _state.value.storedId != null) return@withLock
+            // The canonical owner persists creates immediately; do not create empty server drafts.
+            if (closed || !ready || canonicalGateway || liveId != null || _state.value.storedId != null) return@withLock
             draft = try {
                 onTransport { create() }.let { (answer, on) -> answer.also { draftOn = on; draftWork = origin } }
             } catch (e: Exception) {
@@ -640,11 +641,15 @@ class ChatController(
         return answer to if (before != 0L && socket.transport.value == before) before else 0L
     }
 
+    private val canonicalGateway: Boolean
+        get() = (socket as? org.evsyukov.hermes.data.remote.GatewaySocket)?.sessionAuthority == true
+
     private suspend fun create() = rpc(
         "session.create",
         buildJsonObject {
-            put("source", "android")
-            put("close_on_disconnect", false)
+            val canonical = canonicalGateway
+            put("source", if (canonical) "gui" else "android")
+            if (!canonical) put("close_on_disconnect", false)
             draftModel?.let { (provider, model) ->
                 put("provider", provider)
                 put("model", model)
@@ -945,9 +950,11 @@ class ChatController(
                 "session.resume",
                 buildJsonObject {
                     put("session_id", stored)
-                    put("close_on_disconnect", false)
                     put("omit_messages", true)
-                    put("inline_images", false)
+                    if (!canonicalGateway) {
+                        put("close_on_disconnect", false)
+                        put("inline_images", false)
+                    }
                 },
                 timeoutMillis = 120_000,
             ) as JsonObject
