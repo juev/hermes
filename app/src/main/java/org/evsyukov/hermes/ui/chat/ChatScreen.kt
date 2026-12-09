@@ -200,7 +200,7 @@ fun ChatScreen(
     // at the edge, so a position read after that layout is the kept row, not where the reader was.
     val atEnd: Boolean by remember(controller) { derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 } }
     val wasAtEnd = atEnd
-    val shownRows = state.items.size + state.questions.size
+    val shownRows = state.items.size + state.questions.size + state.subagents.size
     LaunchedEffect(controller, shownRows) {
         val seen = draft.shownItems
         draft.shownItems = shownRows
@@ -350,7 +350,7 @@ fun ChatScreen(
         if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (displayedItems.isEmpty() && state.questions.isEmpty() && !state.observationStorageError && !state.loading) {
+            if (displayedItems.isEmpty() && state.questions.isEmpty() && state.subagents.isEmpty() && !state.observationStorageError && !state.loading) {
                 // A suggestion would replace what was shared, so the quick actions stand in for them.
                 EmptyChat(serverName, suggestions = !quickActions) { draft.text = it }
             } else {
@@ -368,6 +368,11 @@ fun ChatScreen(
                     // The turn runs without an open answer, e.g. while the socket connects or the agent starts.
                     if (state.awaitingAnswer) {
                         item(key = "pending") { PendingReply(if (state.connecting) stringResource(R.string.chat_connecting) else state.status) }
+                    }
+                    // Each delegated child keeps one card next to the end of the chat, above the
+                    // typing indicator; a later event of the same child replaces it in place.
+                    state.subagents.asReversed().forEach { card ->
+                        item(key = "subagent:${card.id}") { SubagentCardView(card) }
                     }
                     cardsOf[null]?.asReversed()?.forEach { connection ->
                         item(key = "connection:${connection.opId}") {

@@ -107,6 +107,8 @@ data class ChatState(
     val connections: List<ConnectionOp> = emptyList(),
     /** The questions the agent asked in this chat, oldest first; an answered or closed one stays as its outcome. */
     val questions: List<QuestionCard> = emptyList(),
+    /** Delegated children seen live in this chat, oldest first; their latest known state only. */
+    val subagents: List<SubagentCard> = emptyList(),
 ) {
     /** A turn runs, and no open answer shows it yet: the chat says it is waiting under the last message. */
     val awaitingAnswer: Boolean get() = running && (items.lastOrNull() as? ChatItem.Assistant)?.streaming != true
@@ -2049,6 +2051,12 @@ class ChatController(
             return
         }
         if (live == null || event.sessionId != live) return
+        // Delegated children are application state, not part of the answer: they leave the transcript
+        // and the busy flag alone, and can keep reporting after the parent's turn ended.
+        if (event.type.startsWith("subagent.")) {
+            edit(flush = false) { state -> state.copy(subagents = applySubagentEvent(state.subagents, event.type, event.payload)) }
+            return
+        }
         if (event.type in TRANSCRIPT_EVENTS || event.type in setOf("session.info", "error", "thinking.delta")) currentEventRevision++
         val sent = sentAt
         if (sent != 0L) {
