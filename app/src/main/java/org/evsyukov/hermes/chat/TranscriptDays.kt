@@ -6,7 +6,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-/** A row of the transcript as the chat lays it out: a day that opens, a message under it, or a question of the agent. */
+/** A row of the transcript as the chat lays it out: a day that opens, a message under it, or a question or subagent of the agent. */
 internal sealed interface TranscriptRow {
     data class Day(val date: LocalDate) : TranscriptRow
     data class Message(val item: ChatItem) : TranscriptRow
@@ -16,6 +16,13 @@ internal sealed interface TranscriptRow {
      * answer is not in the transcript, or no longer holds the tool, stands where it was asked by its time.
      */
     data class Ask(val card: QuestionCard) : TranscriptRow
+
+    /**
+     * A delegated child: under the answer of the turn that was open when it appeared, so later messages
+     * and turns move it no further. One whose spawning answer is not in the transcript stands after the
+     * last message, where it was before the history carried its turn.
+     */
+    data class Subagent(val card: SubagentCard) : TranscriptRow
 }
 
 /**
@@ -25,12 +32,20 @@ internal sealed interface TranscriptRow {
  * clock of the phone, which may be behind the server's around midnight, and a day shown twice would
  * also give the list two rows under one key.
  */
-internal fun transcriptRows(items: List<ChatItem>, zone: ZoneId = ZoneId.systemDefault(), questions: List<QuestionCard> = emptyList()): List<TranscriptRow> {
+internal fun transcriptRows(
+    items: List<ChatItem>,
+    zone: ZoneId = ZoneId.systemDefault(),
+    questions: List<QuestionCard> = emptyList(),
+    subagents: List<SubagentCard> = emptyList(),
+): List<TranscriptRow> {
     val owners = items.filterIsInstance<ChatItem.Assistant>().flatMap { item ->
         item.parts.filterIsInstance<Part.Tool>().map { it.run.id to item.key }
     }.toMap()
     val (owned, loose) = questions.partition { card -> card.toolCallId?.let(owners::containsKey) == true }
     val under = owned.groupBy { owners.getValue(it.toolCallId!!) }
+    val answers = items.filterIsInstance<ChatItem.Assistant>().mapTo(HashSet()) { it.key }
+    val attached = subagents.filter { it.anchor != null && it.anchor in answers }.groupBy { it.anchor!! }
+    val detached = subagents.filter { it.anchor == null || it.anchor !in answers }
     // A stable sort: questions of one moment keep the order they came in, and one with no time goes last.
     val waiting = ArrayDeque(loose.sortedBy { it.time ?: Double.MAX_VALUE })
     val rows = mutableListOf<TranscriptRow>()
@@ -49,8 +64,11 @@ internal fun transcriptRows(items: List<ChatItem>, zone: ZoneId = ZoneId.systemD
         open(at)
         rows += TranscriptRow.Message(item)
         under[item.key]?.forEach { rows += TranscriptRow.Ask(it) }
+        attached[item.key]?.forEach { rows += TranscriptRow.Subagent(it) }
     }
     waiting.forEach(::ask)
+    // No answer to hold it: the card stays at the end, where the live chat showed it, without a day of its own.
+    detached.forEach { rows += TranscriptRow.Subagent(it) }
     return rows
 }
 

@@ -292,6 +292,36 @@ class QuestionCardTest {
     }
 
     @Test
+    fun `a subagent card in the transcript does not shift the question the chat scrolls to`() {
+        val chat = open(history = 12)
+        runBlocking {
+            repeat(12) { index ->
+                gateway.event(
+                    "subagent.spawn_requested",
+                    buildJsonObject {
+                        put("subagent_id", "s$index")
+                        put("goal", "Read the docs $index")
+                        put("task_index", index)
+                        put("task_count", 12)
+                    },
+                )
+            }
+            withTimeout(5_000) { chat.state.first { it.subagents.size == 12 && it.subagents.all { card -> card.anchor != null } } }
+        }
+        compose.onNodeWithTag("transcript").performScrollToNode(hasText("Answer 0", substring = true))
+        compose.onNodeWithText("Answer 0", substring = true).assertIsDisplayed()
+
+        runBlocking { gateway.ask("r1", "clarify", clarify("Which branch?" to emptyList())) }
+        waitFor(hasTestTag("question-waiting"))
+        compose.onNodeWithTag("question-waiting").performClick()
+
+        compose.waitUntil(5_000) { compose.onAllNodes(hasTestTag("question-waiting")).fetchSemanticsNodes().isEmpty() }
+        // Twelve card rows stand in the transcript of their spawning turn, not before the list: the
+        // index of the question the affordance scrolls to is the one the transcript actually has.
+        compose.onNodeWithTag("question:r1").assertIsDisplayed()
+    }
+
+    @Test
     fun `a long question with long choices fits a narrow screen and keeps every control reachable`() {
         open()
         val long = "Before I change the deployment, which of the environments listed in the runbook should I treat as " +

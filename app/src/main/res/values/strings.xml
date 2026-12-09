@@ -328,6 +328,13 @@
     <string name="chat_tool_skills">Skills</string>
     <string name="chat_tool_todo">To-do list</string>
     <string name="chat_tool_delegate">Subagent</string>
+    <string name="chat_subagent_queued">Queued</string>
+    <string name="chat_subagent_running">Running</string>
+    <string name="chat_subagent_completed">Completed</string>
+    <string name="chat_subagent_failed">Failed</string>
+    <string name="chat_subagent_timed_out">Timed out</string>
+    <string name="chat_subagent_interrupted">Stopped</string>
+    <string name="chat_subagent_finished">Finished</string>
     <string name="chat_tool_vision">Image analysis</string>
     <string name="common_all">All</string>
     <string name="common_hide">Hide</string>
