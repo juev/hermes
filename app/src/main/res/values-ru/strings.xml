@@ -332,6 +332,13 @@
     <string name="chat_tool_skills">Навыки</string>
     <string name="chat_tool_todo">Список задач</string>
     <string name="chat_tool_delegate">Субагент</string>
+    <string name="chat_subagent_queued">В очереди</string>
+    <string name="chat_subagent_running">Работает</string>
+    <string name="chat_subagent_completed">Готово</string>
+    <string name="chat_subagent_failed">Ошибка</string>
+    <string name="chat_subagent_timed_out">Тайм-аут</string>
+    <string name="chat_subagent_interrupted">Остановлен</string>
+    <string name="chat_subagent_finished">Завершён</string>
     <string name="chat_tool_vision">Анализ изображения</string>
     <string name="common_all">Все</string>
     <string name="common_hide">Скрыть</string>
