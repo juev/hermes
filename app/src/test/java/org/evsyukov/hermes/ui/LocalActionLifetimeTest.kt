@@ -190,7 +190,7 @@ class LocalActionLifetimeTest {
         fixtureCleanup.finish(
             owners,
             beforeJoin = listOf(
-                "release protocol controls" to { protocolControls.forEach { it.releaseBoth() } },
+                "release protocol controls" to { protocolControls.forEach { it.release() } },
                 "release DAO gates" to { if (::dao.isInitialized) dao.releaseGates() },
                 "release gates" to { gates.forEach { it.release.countDown() } },
                 "stop socket" to {
@@ -329,6 +329,8 @@ class LocalActionLifetimeTest {
     )
     internal data class ReadyProtocolSentinel(val returned: ReadyProtocolPrefix?, val thread: Long)
     internal class ReadyProtocolControl {
+        val readyRelease = CountDownLatch(1)
+        val prefixReached = kotlinx.coroutines.CompletableDeferred<Unit>()
         val protocolEntered = kotlinx.coroutines.CompletableDeferred<ReadyProtocolEntry>()
         val protocolRelease = CountDownLatch(1)
         val callbackAfterReply = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -341,7 +343,7 @@ class LocalActionLifetimeTest {
         val driverEntered = AtomicReference<Job?>()
         val driverExited = kotlinx.coroutines.CompletableDeferred<Long>()
         val remainderCompleted = AtomicBoolean()
-        fun releaseBoth() { protocolRelease.countDown(); postReturn.complete(Unit) }
+        fun release() { readyRelease.countDown(); protocolRelease.countDown(); postReturn.complete(Unit) }
     }
 
     internal fun fixtureProtocolControl(): ReadyProtocolControl = ReadyProtocolControl().also {
@@ -628,6 +630,9 @@ class LocalActionLifetimeTest {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 wires += PermanentWire(webSocket)
                 activeSocket.set(webSocket)
+                nextCapabilities.get()?.let {
+                    check(it.readyRelease.await(10, TimeUnit.SECONDS)) { "Initial gateway.ready hold safety expired" }
+                }
                 webSocket.send(
                     """{"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{"heartbeat":false}}}""",
                 )
@@ -819,11 +824,14 @@ class LocalActionLifetimeTest {
             if (readyReplacementInitial) {
                 val initial = checkNotNull(container.connection.value)
                 protocolControl?.let { control ->
+                    control.prefixReached.complete(Unit)
+                    // HTTP startup can finish before the socket has admitted its capabilities RPC.
+                    control.protocolEntered.await()
                     control.prefix.complete(ReadyProtocolPrefix(
-                    initial, checkNotNull(initial.session.owner()), initial.socket.transport.value,
-                    initial.socket.connections.value, checkNotNull(vm.accessProducer), checkNotNull(vm.listProducer),
-                    cache.producers.toList(), kotlinx.coroutines.currentCoroutineContext().job,
-                    vm.viewModelScope.coroutineContext.job, Thread.currentThread().id,
+                        initial, checkNotNull(initial.session.owner()), initial.socket.transport.value,
+                        initial.socket.connections.value, checkNotNull(vm.accessProducer), checkNotNull(vm.listProducer),
+                        cache.producers.toList(), kotlinx.coroutines.currentCoroutineContext().job,
+                        vm.viewModelScope.coroutineContext.job, Thread.currentThread().id,
                     ))
                 }
                 initial.socket.connections.first { it > 0 }
@@ -1907,17 +1915,21 @@ class LocalActionLifetimeTest {
         makeContainer()
         seed(alpha, beta)
         startViewModel(alpha)
+        val origin = checkNotNull(container.connection.value)
+        // The stale REST result must be rejected even with a live socket available.
+        val transport = withTimeout(10_000) { origin.socket.transport.first { it > 0L } }
         val hold = alphaServer.holdNextDelete().also { it.response = MockResponse.Builder().code(404).body("{}").build() }
         val deletion = withContext(mainDispatcher) { vm.deleteChat("shared"); vm.mutationProducer!! }
         try {
             assertThat(hold.entered.await(10, TimeUnit.SECONDS)).isTrue()
-            val transport = container.connection.value!!.socket.transport.value
-            assertThat(transport).isGreaterThan(0L)
+            assertThat(container.connection.value).isSameInstanceAs(origin)
+            assertThat(origin.socket.transport.value).isEqualTo(transport)
             container.servers.setTokens(alpha.id, Tokens("replacement-access"))
             hold.release.countDown()
             withTimeout(10_000) { deletion.join() }
             assertThat(alphaServer.rpcCalls.filter { it["method"]?.jsonPrimitive?.content == "session.delete" }).isEmpty()
-            assertThat(container.connection.value!!.socket.transport.value).isEqualTo(transport)
+            assertThat(container.connection.value).isSameInstanceAs(origin)
+            assertThat(origin.socket.transport.value).isEqualTo(transport)
         } finally {
             hold.release.countDown()
             deletion.cancel()
@@ -2272,10 +2284,11 @@ class LocalActionLifetimeTest {
         }
         val hold = alphaServer.holdNextResume()
         val socket = container.connection.value!!.socket
-        val oldTransport = socket.transport.value
         val mutation = withContext(mainDispatcher) { vm.renameChat("shared", "transport-bound title"); vm.mutationProducer!! }
         try {
             assertThat(hold.entered.await(10, TimeUnit.SECONDS)).isTrue()
+            val oldTransport = socket.transport.value
+            assertThat(oldTransport).isGreaterThan(0L)
             alphaServer.dropSocket()
             withTimeout(10_000) { while (socket.transport.value == oldTransport) delay(5) }
             hold.release.countDown()
