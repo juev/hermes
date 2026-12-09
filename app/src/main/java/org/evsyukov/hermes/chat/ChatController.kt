@@ -180,8 +180,6 @@ class ChatController(
     private val initialWork = captureWork(initialOwner)
     internal val initialWorkOwner: WorkOwner get() = initialWork.owner
 
-    /** The stock api_server channel: text turns without undo, served by ApiServerGateway. */
-    val channelMode: Boolean get() = session.profile.androidChannel
 
     /** The screen acts on the commands that are UI actions on this surface ("new", "models"). */
     var commandUi: ((String) -> Unit)? = null
@@ -757,15 +755,11 @@ class ChatController(
                 // chat would open on its history alone and the tools and answer of the running turn
                 // would never arrive.
                 val since = heardLive.get()
-                // The plugin's registry is already the channel boundary. Canonical
-                // read-only resume can mount an ended chat without restarting it;
-                // the global active list intentionally excludes native tool sources.
-                val ownedChannel = session.profile.androidChannel
-                val lookup = if (ownedChannel || summary?.active == true) null else liveSession(id)
+                val lookup = if (summary?.active == true) null else liveSession(id)
                 val live = lookup?.getOrNull()
                 // Live nowhere the gateway knows: none of the chat's questions can still wait for an answer.
                 if (summary != null && lookup?.isSuccess == true && live == null) closeUnlisted(emptySet(), since)
-                val joined = if (ownedChannel || summary?.active == true || live != null) {
+                val joined = if (summary?.active == true || live != null) {
                     runCatching {
                         joining.withLock {
                             // A join over the connection the socket is on now needs no other; one over a
@@ -1366,13 +1360,12 @@ class ChatController(
     }
 
     private suspend fun submitPromptRpc(live: String, prompt: String, fromComposer: Boolean): JsonElement {
-        val useDashboardQueue = fromComposer && !channelMode
         val params = buildJsonObject {
             put("session_id", live)
             put("text", prompt)
-            if (useDashboardQueue) put("queued", true)
+            if (fromComposer) put("queued", true)
         }
-        if (!useDashboardQueue) return rpc("prompt.submit", params)
+        if (!fromComposer) return rpc("prompt.submit", params)
 
         val withId = JsonObject(params + ("submission_id" to JsonPrimitive(UUID.randomUUID().toString())))
         return try {
@@ -1396,7 +1389,7 @@ class ChatController(
         edit { it.copy(items = it.items + ChatItem.Command(key, input.name, input.arg, "", CommandState.PENDING, nowSeconds()), error = null) }
         launchOwned(origin) {
             try {
-                when (SlashCommands.route(input, channelMode)) {
+                when (SlashCommands.route(input)) {
                     CommandRoute.RESTART -> restartGateway(key)
                     CommandRoute.STOP -> {
                         val live = liveId
@@ -1411,30 +1404,6 @@ class ChatController(
                         commandResult(key, CommandState.OK, strings.get(R.string.chat_command_model))
                         commandUi?.invoke("models")
                     }
-                    CommandRoute.RENAME -> {
-                        if (input.arg.isBlank()) {
-                            commandResult(key, CommandState.REFUSED, strings.get(R.string.chat_command_title_usage))
-                        } else {
-                            val live = liveId ?: ensureLive()
-                            rpc("session.title", buildJsonObject { put("session_id", live); put("title", input.arg) })
-                            commandResult(key, CommandState.OK, strings.get(R.string.chat_command_renamed))
-                        }
-                    }
-                    CommandRoute.APPROVAL -> {
-                        if (_state.value.prompt !is Prompt.Approval) {
-                            commandResult(key, CommandState.REFUSED, strings.get(R.string.chat_command_no_approval))
-                        } else {
-                            val choice = when {
-                                input.name == "deny" -> "deny"
-                                input.arg.equals("always", ignoreCase = true) -> "always"
-                                else -> "once"
-                            }
-                            answerApproval(choice)
-                            commandResult(key, CommandState.OK, "")
-                        }
-                    }
-                    CommandRoute.HELP -> commandResult(key, CommandState.OK, strings.get(R.string.chat_command_help_channel))
-                    CommandRoute.UNAVAILABLE -> commandResult(key, CommandState.REFUSED, strings.get(R.string.chat_command_unavailable))
                     CommandRoute.SERVER_EXEC -> serverCommand(key, input)
                 }
             } catch (cancel: CancellationException) {
@@ -2167,7 +2136,7 @@ class ChatController(
             if (event.type == "message.complete" || event.type == "error") {
                 observationBook.terminal(ReceiptOrigin(origin.profileId, origin.generation, event.sessionId.orEmpty(), event.transport, liveRemoteProfile), event.payload, _state.value.items, _state.value.error, admissionId = event.admissionId)
                 syncObservations()
-                if (event.type == "message.complete" || (channelMode && event.payload.bool("terminal") == true)) {
+                if (event.type == "message.complete") {
                     queueIdleOn = event.transport
                     wakeFollowUps(origin)
                 }

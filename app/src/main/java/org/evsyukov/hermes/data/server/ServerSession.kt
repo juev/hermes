@@ -64,7 +64,7 @@ class ServerSession(
         saveTokensAt = { tokens, at -> authority.commitRefresh(store, profile.id, at, tokens) },
         credentialsAt = { at -> authority.credentials(profile.id, at) },
         holdsAt = { at -> authority.holds(profile.id, at) },
-        androidChannel = profile.androidChannel,
+
     )
     /** False once the server left the phone or was signed out, so a late answer is not kept again. */
     @Volatile

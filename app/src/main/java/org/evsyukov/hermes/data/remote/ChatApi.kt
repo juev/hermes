@@ -108,7 +108,6 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
 
     suspend fun get(id: String): ChatSummary? {
         val root = reads.kept("api/sessions/$id") as? JsonObject ?: return null
-        // The stock api_server wraps the session; the dashboard serves it flat.
         return summary((root["session"] as? JsonObject) ?: root)
     }
 
@@ -149,40 +148,26 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
 
     /** Renames, pins, archives or marks read; the dashboard takes such a change only with the revision it was made on. */
     suspend fun mutate(id: String, title: String? = null, pinned: Boolean? = null, archived: Boolean? = null, unread: Boolean? = null) {
-        // The stock api_server has no mutation snapshot: its PATCH takes the client-safe flags directly.
-        val body = if (http.androidChannel) {
-            buildJsonObject {
-                title?.let { put("title", it) }
-                pinned?.let { put("pinned", it) }
-                archived?.let { put("archived", it) }
-                unread?.let { put("unread", it) }
-            }
-        } else {
-            val fence = fence(id)
-            buildJsonObject {
-                put("request_id", fence.requestId)
-                fence.revision?.let { put("expected_revision", it) }
-                fence.generation?.let { put("expected_generation", it) }
-                title?.let { put("title", it) }
-                pinned?.let { put("pinned", it) }
-                archived?.let { put("archived", it) }
-                unread?.let { put("unread", it) }
-            }
+        val fence = fence(id)
+        val body = buildJsonObject {
+            put("request_id", fence.requestId)
+            fence.revision?.let { put("expected_revision", it) }
+            fence.generation?.let { put("expected_generation", it) }
+            title?.let { put("title", it) }
+            pinned?.let { put("pinned", it) }
+            archived?.let { put("archived", it) }
+            unread?.let { put("unread", it) }
         }
         val path = "api/sessions/$id"
         if (owner == null) http.patchJson(path, body) else http.patchJson(owner, path, body)
     }
 
     suspend fun delete(id: String) {
-        val path = if (http.androidChannel) {
-            "api/sessions/$id"
-        } else {
-            val fence = fence(id)
-            buildString {
-                append("api/sessions/$id?request_id=${fence.requestId}")
-                fence.revision?.let { append("&expected_revision=$it") }
-                fence.generation?.let { append("&expected_generation=$it") }
-            }
+        val fence = fence(id)
+        val path = buildString {
+            append("api/sessions/$id?request_id=${fence.requestId}")
+            fence.revision?.let { append("&expected_revision=$it") }
+            fence.generation?.let { append("&expected_generation=$it") }
         }
         if (owner == null) http.delete(path) else http.delete(owner, path)
     }

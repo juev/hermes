@@ -296,15 +296,10 @@
     <string name="chat_command_stopped">Stopped the running turn.</string>
     <string name="chat_command_new">Opening a new chat.</string>
     <string name="chat_command_model">Opening the model picker.</string>
-    <string name="chat_command_renamed">Renamed.</string>
-    <string name="chat_command_title_usage">Usage: /title &lt;name&gt;</string>
-    <string name="chat_command_no_approval">No pending approval to answer.</string>
-    <string name="chat_command_unavailable">Not available on this channel.</string>
     <string name="chat_command_restarting">Restarting the gateway (force restart: active runs are interrupted)…</string>
     <string name="chat_command_restarted">Gateway restarted and back online.</string>
     <string name="chat_command_restart_requested">Restart requested; the gateway is online.</string>
     <string name="chat_command_restart_unconfirmed">Restart requested, but the gateway did not come back in time. Check the server before trying again; the request is not repeated automatically.</string>
-    <string name="chat_command_help_channel">Channel commands: /new — new chat, /stop — stop the turn, /title &lt;name&gt; — rename, /approve / /deny — answer a pending approval, /help — this list. Other Hermes commands are not available on this channel.</string>
     <string name="chat_read_aloud">Read aloud</string>
     <string name="chat_delivery_sending">Sending…</string>
     <string name="chat_delivery_unknown">Delivery not confirmed — check before sending again</string>
@@ -610,10 +605,4 @@
     <string name="settings_sign_out_cleanup_failed">Signed out of %1$s. Some local cached responses, read marks, unsent drafts or on-device reply copies could not be cleared.</string>
     <string name="chat_local_unsaved">Some on-device replies could not be saved. Keep this chat open until local storage is available.</string>
     <string name="chat_local_refresh">Refresh stored history</string>
-    <string name="error_channel_attachments">This channel sends text only; attachments are not supported.</string>
-    <string name="error_channel_run_lost">The server no longer knows this turn; its answer may be lost.</string>
-    <string name="setup_connection">Chat connection</string>
-    <string name="setup_connection_dashboard">Dashboard API</string>
-    <string name="setup_connection_channel">Android channel</string>
-    <string name="setup_connection_channel_hint">Uses the server\'s built-in API channel with native sign-in. Only this channel\'s conversations are delivered, as readable text without reasoning or tool payloads. Existing dashboard history stays separate. No automatic fallback.</string>
 </resources>

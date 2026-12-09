@@ -8,7 +8,7 @@ package org.evsyukov.hermes.chat
  */
 data class SlashInput(val name: String, val arg: String, val typed: String)
 
-/** Where a recognized command goes on a connection mode; the server still decides permission. */
+/** Where a recognized Dashboard command goes; the server still decides permission. */
 enum class CommandRoute {
     /** The gateway restart: dashboard admin route with the force semantics, recovery and no blind retry. */
     RESTART,
@@ -24,18 +24,6 @@ enum class CommandRoute {
 
     /** The dashboard's reviewed slash.exec path; the server answers exec/send/skill or refuses. */
     SERVER_EXEC,
-
-    /** Rename this chat through the connection's title route (channel). */
-    RENAME,
-
-    /** Answer the pending approval (channel): /approve and /deny. */
-    APPROVAL,
-
-    /** The client's own command catalog (channel). */
-    HELP,
-
-    /** No supported path on this transport; reported, never sent to the model. */
-    UNAVAILABLE,
 }
 
 object SlashCommands {
@@ -61,22 +49,14 @@ object SlashCommands {
     }
 
     /**
-     * The route of a parsed command on a connection mode. Discovery is not permission: a routed
+     * The route of a parsed command. Discovery is not permission: a routed
      * command still meets the server's authorization and busy policy, and a refusal is shown.
      */
-    fun route(input: SlashInput, channelMode: Boolean): CommandRoute = when {
-        channelMode -> when (input.name) {
-            "new" -> CommandRoute.NEW_CHAT
-            "stop" -> CommandRoute.STOP
-            "title" -> CommandRoute.RENAME
-            "approve", "deny" -> CommandRoute.APPROVAL
-            "help" -> CommandRoute.HELP
-            else -> CommandRoute.UNAVAILABLE
-        }
-        input.name == "restart" -> CommandRoute.RESTART
-        input.name == "stop" -> CommandRoute.STOP
-        input.name == "new" -> CommandRoute.NEW_CHAT
-        input.name == "model" -> CommandRoute.MODEL_PICKER
+    fun route(input: SlashInput): CommandRoute = when (input.name) {
+        "restart" -> CommandRoute.RESTART
+        "stop" -> CommandRoute.STOP
+        "new" -> CommandRoute.NEW_CHAT
+        "model" -> CommandRoute.MODEL_PICKER
         else -> CommandRoute.SERVER_EXEC
     }
 }

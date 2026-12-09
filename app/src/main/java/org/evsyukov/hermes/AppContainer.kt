@@ -40,8 +40,6 @@ import org.evsyukov.hermes.data.auth.TokenCipher
 import org.evsyukov.hermes.data.cache.CacheDatabase
 import org.evsyukov.hermes.data.cache.ResponseCache
 import org.evsyukov.hermes.data.files.AttachmentCache
-import org.evsyukov.hermes.data.remote.ApiServerChannel
-import org.evsyukov.hermes.data.remote.ApiServerGateway
 import org.evsyukov.hermes.data.remote.GatewayChannel
 import org.evsyukov.hermes.data.remote.GatewaySocket
 import org.evsyukov.hermes.data.remote.SocketState
@@ -138,12 +136,7 @@ class AppContainer(
             if (!ready || profile?.url == null) return@runningFold null
             val client = clientFor(http, profile.proxy, tailnetProxy)
             val session = ServerSession(profile, client, servers, strings, responses)
-            val socket: GatewayChannel = if (profile.androidChannel) {
-                ApiServerGateway(ApiServerChannel(session.http), { session.owner() }, scope, strings)
-            } else {
-                GatewaySocket(session.http, scope, strings)
-            }
-            Connection(session, socket).also { connection ->
+            Connection(session, GatewaySocket(session.http, scope, strings)).also { connection ->
                 connectionConstructionObserver?.invoke(connection, profile, incarnation)
             }
         }

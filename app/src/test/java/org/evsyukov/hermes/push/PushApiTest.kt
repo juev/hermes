@@ -35,11 +35,11 @@ class PushApiTest {
     }
 
     @Test
-    fun `channel push uses the stock hermes-push key and subscription endpoints`() = runBlocking<Unit> {
+    fun `push uses the dashboard hermes-push key and subscription endpoints`() = runBlocking<Unit> {
         server.enqueue(MockResponse.Builder().body("""{"key":"fixture-vapid"}""").build())
         server.enqueue(MockResponse.Builder().body("""{"ok":true}""").build())
         val strings = AppStrings(ApplicationProvider.getApplicationContext<Application>().resources)
-        val http = HermesHttp(server.url("/"), OkHttpClient(), tokens = { null }, strings = strings, androidChannel = true)
+        val http = HermesHttp(server.url("/"), OkHttpClient(), tokens = { null }, strings = strings)
         val api = PushApi(http)
         assertThat(api.key()).isEqualTo("fixture-vapid")
         assertThat(server.takeRequest().url.encodedPath).isEqualTo("/api/plugins/hermes-push/key")

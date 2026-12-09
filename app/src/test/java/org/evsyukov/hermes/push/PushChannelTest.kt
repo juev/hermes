@@ -25,24 +25,26 @@ import java.io.File
 @Config(sdk = [36], application = Application::class)
 class PushChannelTest {
     @Test
-    fun `selecting the channel retires only this phones old global subscription before registration`() = runBlocking<Unit> {
+    fun `an obsolete mode marker does not retire a valid push endpoint`() = runBlocking<Unit> {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val resources = ChatTestResources()
         val server = MockWebServer()
         val file = File.createTempFile("push-retirement-", ".preferences_pb", app.cacheDir)
         val backing = PreferenceDataStoreFactory.create(scope = scope, produceFile = { file })
-        val owner = "a".repeat(64)
         server.dispatcher = object : mockwebserver3.Dispatcher() {
             override fun dispatch(request: mockwebserver3.RecordedRequest): MockResponse = MockResponse.Builder().body(
-                if (request.url.encodedPath.endsWith("/key")) """{"key":"fixture-vapid","channel":"android-minimal-v1","channel_owner":"$owner"}"""
+                if (request.url.encodedPath.endsWith("/key")) """{"key":"fixture-vapid"}"""
                 else """{"ok":true}"""
             ).build()
         }
         server.start()
         try {
-            val profile = ServerProfile("push-retirement", "Channel", server.url("/").toString(), androidChannel = true)
-            backing.edit { it[stringPreferencesKey("endpoint:${profile.id}")] = "https://push.example/old-phone" }
+            val profile = ServerProfile("push-retirement", "Dashboard", server.url("/").toString())
+            backing.edit {
+                it[stringPreferencesKey("endpoint:${profile.id}")] = "https://push.example/old-phone"
+                it[stringPreferencesKey("mode:${profile.id}")] = "api_server"
+            }
             val cipher = object : TokenCipher {
                 override fun encrypt(plain: String) = plain
                 override fun decrypt(sealed: String) = sealed
@@ -58,14 +60,10 @@ class PushChannelTest {
             }
             val manager = PushManager(app, distributor, { session }, { true }, backing)
             manager.reconcile()
-            manager.onNewEndpoint(profile.id, "https://push.example/new-phone", "fixture-public", "fixture-auth")
-            val retired = server.takeRequest()
-            assertThat(retired.method).isEqualTo("DELETE")
-            assertThat(retired.url.encodedPath).isEqualTo("/api/plugins/hermes-push/subscriptions")
-            assertThat(retired.body!!.utf8()).contains("https://push.example/old-phone")
+            manager.onNewEndpoint(profile.id, "https://push.example/old-phone", "fixture-public", "fixture-auth")
             assertThat(server.takeRequest().url.encodedPath).isEqualTo("/api/plugins/hermes-push/key")
             assertThat(server.takeRequest().url.encodedPath).isEqualTo("/api/plugins/hermes-push/subscriptions")
-            assertThat(server.requestCount).isEqualTo(3)
+            assertThat(server.requestCount).isEqualTo(2)
             assertThat(manager.status.value.state).isEqualTo(PushState.ON)
         } finally {
             resources.finish(scope.coroutineContext.job, listOf("close server" to { server.close() }, "delete push preferences" to { check(!file.exists() || file.delete()) }))
@@ -73,7 +71,7 @@ class PushChannelTest {
     }
 
     @Test
-    fun `channel pushes are the stock api_server turns of the signed-in profile`() = runBlocking<Unit> {
+    fun `dashboard push rejects scoped payloads and inactive profiles`() = runBlocking<Unit> {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val resources = ChatTestResources()
@@ -83,7 +81,7 @@ class PushChannelTest {
         server.start()
         try {
             server.enqueue(MockResponse.Builder().body("""{"key":"fixture-vapid"}""").build())
-            val profile = ServerProfile("push-channel", "Channel", server.url("/").toString(), androidChannel = true)
+            val profile = ServerProfile("push-channel", "Dashboard", server.url("/").toString())
             val cipher = object : TokenCipher {
                 override fun encrypt(plain: String) = plain
                 override fun decrypt(sealed: String) = sealed
@@ -100,9 +98,8 @@ class PushChannelTest {
             var current: ServerSession? = session
             val manager = PushManager(app, distributor, { current }, { true }, backing)
             manager.reconcile()
-            val owned = PushMessage("turn", "own-chat", "api_server", preview = "Readable")
-            assertThat(manager.accepts(PushMessage("turn", "foreign-chat", "telegram", preview = "PRIVATE"), profile.id)).isFalse()
-            assertThat(manager.accepts(PushMessage("turn", "dashboard-chat", "android", preview = "ELSEWHERE"), profile.id)).isFalse()
+            val owned = PushMessage("turn", "dashboard-chat", "android", preview = "Readable")
+            assertThat(manager.accepts(owned.copy(channel = "android-minimal-v1"), profile.id)).isFalse()
             assertThat(manager.accepts(owned, "another-profile")).isFalse()
             assertThat(manager.accepts(owned, profile.id)).isTrue()
             assertThat(session.signOut(profile.id)).isInstanceOf(org.evsyukov.hermes.data.server.NativeResult.Applied::class.java)

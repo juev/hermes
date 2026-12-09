@@ -44,7 +44,7 @@ class SlashCommandsTest {
 
     @Test
     fun `the dashboard routes the canonical verbs and sends the rest to the server`() {
-        fun route(text: String) = SlashCommands.route(SlashCommands.parse(text)!!, channelMode = false)
+        fun route(text: String) = SlashCommands.route(SlashCommands.parse(text)!!)
         assertThat(route("/restart")).isEqualTo(CommandRoute.RESTART)
         assertThat(route("/stop")).isEqualTo(CommandRoute.STOP)
         assertThat(route("/new")).isEqualTo(CommandRoute.NEW_CHAT)
@@ -54,20 +54,5 @@ class SlashCommandsTest {
         assertThat(route("/status")).isEqualTo(CommandRoute.SERVER_EXEC)
         assertThat(route("/compress")).isEqualTo(CommandRoute.SERVER_EXEC)
         assertThat(route("/whoami")).isEqualTo(CommandRoute.SERVER_EXEC)
-    }
-
-    @Test
-    fun `the channel offers only its stock equivalents`() {
-        fun route(text: String) = SlashCommands.route(SlashCommands.parse(text)!!, channelMode = true)
-        assertThat(route("/new")).isEqualTo(CommandRoute.NEW_CHAT)
-        assertThat(route("/stop")).isEqualTo(CommandRoute.STOP)
-        assertThat(route("/title Work")).isEqualTo(CommandRoute.RENAME)
-        assertThat(route("/approve")).isEqualTo(CommandRoute.APPROVAL)
-        assertThat(route("/deny")).isEqualTo(CommandRoute.APPROVAL)
-        assertThat(route("/help")).isEqualTo(CommandRoute.HELP)
-        assertThat(route("/restart")).isEqualTo(CommandRoute.UNAVAILABLE)
-        assertThat(route("/status")).isEqualTo(CommandRoute.UNAVAILABLE)
-        assertThat(route("/model")).isEqualTo(CommandRoute.UNAVAILABLE)
-        assertThat(route("/compress")).isEqualTo(CommandRoute.UNAVAILABLE)
     }
 }
