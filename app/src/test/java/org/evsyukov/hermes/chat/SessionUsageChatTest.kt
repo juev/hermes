@@ -87,7 +87,7 @@ class SessionUsageChatTest {
                     """{"id":"s1","title":"Plans","input_tokens":300,"cache_read_tokens":2000,"output_tokens":40,"estimated_cost_usd":0.05,"cost_status":"estimated"}"""
                 },
             )
-            "/api/sessions/s1/messages" -> json(observations.history.incrementAndGet().let { """{"messages":[{"id":1,"role":"user","content":"hello"},{"id":2,"role":"assistant","content":"hi"}]}""" })
+            "/api/sessions/s1/messages" -> json(observations.history.incrementAndGet().let { """{"messages":[{"id":1,"role":"user","content":"hello","timestamp":1.0},{"id":2,"role":"assistant","content":"hi","timestamp":2.0}]}""" })
             else -> MockResponse.Builder().code(404).build()
         }
     }
@@ -261,7 +261,7 @@ class SessionUsageChatTest {
             override fun dispatch(request: RecordedRequest): MockResponse =
                 if (changed.get() && request.url.encodedPath.endsWith("/messages")) {
                     refreshedRequest.set(true)
-                    json("""{"messages":[{"id":9,"role":"assistant","content":"refreshed"}]}""")
+                    json("""{"messages":[{"id":9,"role":"assistant","content":"refreshed","timestamp":50.0}]}""")
                 } else base.dispatch(request)
         }
         val session = ServerSession(ServerProfile("home", "Home", server.url("/").toString()), OkHttpClient(), resources.store(context, PlainCipher, scope, ServerProfile("home", "Home", server.url("/").toString())), strings, ResponseCache(db.responses(), scope, { Long.MAX_VALUE }))

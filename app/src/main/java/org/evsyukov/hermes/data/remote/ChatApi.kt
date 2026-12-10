@@ -11,6 +11,7 @@ import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 /** A chat as the list in the sidebar shows it; [id] is the stored id the REST routes take. */
@@ -52,7 +53,14 @@ data class ChatSummary(
  */
 data class SessionUsage(val input: Long, val output: Long, val costUsd: Double?, val included: Boolean)
 
-data class HistoryPage(val rows: List<StoredMessage>, val session: String?, val profile: String?, val receiptRows: List<StoredMessage> = rows)
+data class HistoryPage(
+    val rows: List<StoredMessage>,
+    val session: String?,
+    val profile: String?,
+    val receiptRows: List<StoredMessage> = rows,
+    /** Whether the server may hold rows older than [rows]. */
+    val hasEarlier: Boolean = false,
+)
 
 /** A hit of the full-text search with the matching piece of text. */
 data class SearchHit(val chat: ChatSummary, val snippet: String, val role: String?)
@@ -78,6 +86,8 @@ class ChatPage(val chats: List<ChatSummary>, val total: Int)
 /** The chat routes of the dashboard that work over plain HTTP; the live chat goes through [GatewaySocket]. */
 class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, null, ""), cachedReads: Reads? = null, private val owner: org.evsyukov.hermes.data.server.WorkOwner? = null) {
     private val rawReads = reads
+    /** Whether the answers of this API are the network's, so their rows may serve as receipts. */
+    private val networkReceipts = rawReads !is CachedReads
     private val reads = object : Reads {
         override suspend fun kept(path: String, query: Map<String, Any?>): JsonElement = rawReads.kept(path, query)
         override suspend fun fresh(path: String, query: Map<String, Any?>): JsonElement = rawReads.fresh(path, query)
@@ -130,6 +140,67 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
     }
 
     /**
+     * The newest [HISTORY_PAGE] rows of the chat, oldest first, read through the kept route so an
+     * open can show them offline. On the network API the rows also double as
+     * [HistoryPage.receiptRows]; a page read from the phone's cache carries none.
+     */
+    suspend fun recentHistory(id: String): HistoryPage {
+        val root = reads.kept(
+            "api/sessions/$id/messages",
+            mapOf("limit" to HISTORY_PAGE, "order" to "latest", "inline_images" to false),
+        ).jsonObject
+        val rows = parseRows(root)
+        return HistoryPage(
+            rows, root.string("session_id"), root.string("profile"),
+            if (networkReceipts) rows else emptyList(),
+            hasEarlier = rows.size >= HISTORY_PAGE,
+        )
+    }
+
+    /**
+     * The rows just before [current], oldest first. The request starts one row inside [current] and
+     * carries that oldest row as an anchor, so rows added above the page since it was read do not
+     * shift it: only rows answered before the anchor are appended, never a duplicate. A page whose
+     * session, profile or anchor no longer matches [current] throws instead of joining another
+     * lineage, and the rows of this fresh answer alone join [current]'s receipts.
+     */
+    suspend fun earlierHistory(id: String, current: HistoryPage): HistoryPage {
+        if (!current.hasEarlier) return current
+        val anchor = current.rows.firstOrNull() ?: return current.copy(hasEarlier = false)
+        if (anchor.rowId <= 0) throw IOException("History of $id cannot page: the oldest row has no stable id")
+        val limit = HISTORY_PAGE + EARLIER_OVERLAP
+        val offset = (current.rows.size - EARLIER_OVERLAP).coerceAtLeast(0)
+        val root = reads.fresh(
+            "api/sessions/$id/messages",
+            mapOf("limit" to limit, "offset" to offset, "order" to "latest", "inline_images" to false),
+        ).jsonObject
+        val page = HistoryPage(parseRows(root), root.string("session_id"), root.string("profile"))
+        if (!sameLineage(current, page)) throw IOException("History of $id changed while paging")
+        val at = page.rows.indexOfFirst { it.rowId == anchor.rowId }
+        if (at < 0) throw IOException("History of $id moved while paging: row ${anchor.rowId} is not in the previous page")
+        if (at == 0) {
+            // Nothing older than the anchor came back. A short answer means the backend reached
+            // the start of the history; a full one means new rows outran the window.
+            if (page.rows.size < limit) return current.copy(hasEarlier = false)
+            throw IOException("History of $id moved while paging: no row older than ${anchor.rowId}")
+        }
+        val older = page.rows.subList(0, at)
+        return HistoryPage(
+            rows = older + current.rows,
+            session = current.session,
+            profile = current.profile,
+            receiptRows = older + current.receiptRows,
+            hasEarlier = page.rows.size == limit,
+        )
+    }
+
+    private fun parseRows(root: JsonObject): List<StoredMessage> =
+        (root["messages"] as? JsonArray ?: root["data"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::message) }.orEmpty()
+
+    private fun sameLineage(current: HistoryPage, page: HistoryPage): Boolean =
+        current.session == page.session && current.profile == page.profile
+
+    /**
      * The newest answer of the chat written after [after]: text the assistant showed, not its reasoning,
      * its tool calls or the user's words. The history is read back page by page as far as [after],
      * however many tool runs came since; null when no answer is newer.
@@ -140,7 +211,7 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
             val root = reads.fresh("api/sessions/$id/messages", mapOf("limit" to REPLY_PAGE, "offset" to offset, "order" to "latest", "inline_images" to false)).jsonObject
             val page = (root["messages"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::message) }.orEmpty()
             val newer = page.filter { it.timestamp > after }
-            newer.filter { it.role == "assistant" && it.text.isNotBlank() && !it.hidden }.maxByOrNull { it.timestamp }?.let { return it }
+            newer.filter { it.readAnswer() }.maxByOrNull { it.timestamp }?.let { return it }
             if (page.isEmpty() || newer.size < page.size) return null
             offset += REPLY_PAGE
         }
@@ -211,6 +282,12 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
     }
 
     companion object {
+        /** Rows of one history page: the recent open and each earlier page. */
+        private const val HISTORY_PAGE = 50
+
+        /** The one row of the page already shown that an earlier page asks again, to anchor it. */
+        private const val EARLIER_OVERLAP = 1
+
         /** Rows of the history read at a time when looking for the newest answer. */
         private const val REPLY_PAGE = 50
 
@@ -309,5 +386,12 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
 }
 
 data class UploadedFile(val path: String, val name: String, val mime: String?)
+
+/**
+ * A stored row the transcript draws as an answer: the assistant's own words, never its reasoning,
+ * tool calls or a row the server hid. It is the only evidence a read watermark may take a time from,
+ * and the same row [ChatApi.lastReply] looks for after a mark.
+ */
+internal fun StoredMessage.readAnswer(): Boolean = role == "assistant" && text.isNotBlank() && !hidden
 
 internal fun JsonElement.objectOrNull(): JsonObject? = this as? JsonObject

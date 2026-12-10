@@ -12,7 +12,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.asContextElement
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,12 +40,15 @@ import org.evsyukov.hermes.TIMING_TAG
 import org.evsyukov.hermes.background.TurnHold
 import org.evsyukov.hermes.data.remote.GatewayEvent
 import org.evsyukov.hermes.data.remote.GatewayChannel
+import org.evsyukov.hermes.data.remote.HistoryPage
+import org.evsyukov.hermes.data.remote.NotCachedException
 import org.evsyukov.hermes.data.remote.RpcException
 import org.evsyukov.hermes.data.remote.ServerRequest
 import org.evsyukov.hermes.data.remote.SessionUsage
 import org.evsyukov.hermes.data.remote.SocketState
 import org.evsyukov.hermes.data.remote.bool
 import org.evsyukov.hermes.data.remote.long
+import org.evsyukov.hermes.data.remote.readAnswer
 import org.evsyukov.hermes.data.remote.string
 import org.evsyukov.hermes.data.server.ServerSession
 import org.evsyukov.hermes.data.server.WorkOwner
@@ -89,6 +94,12 @@ data class ChatState(
     val observationStorageError: Boolean = false,
     /** Successful explicit history reads, including when a newer live turn prevented replacement. */
     val historyRefresh: Long = 0,
+    /** The server may hold rows older than the ones shown; the screen offers them, at the top. */
+    val hasEarlier: Boolean = false,
+    /** An earlier page is on its way; a second ask waits for it instead of starting another. */
+    val earlierLoading: Boolean = false,
+    /** The last earlier page could not be read; what the chat shows is unchanged and can be retried. */
+    val earlierError: String? = null,
     val loading: Boolean = false,
     val running: Boolean = false,
     val prompt: Prompt? = null,
@@ -143,11 +154,14 @@ class ChatController(
      */
     private val onTurnStart: () -> TurnHold = { TurnHold.NONE },
     /**
-     * The messages of the chat are on the screen up to the server's `last_active`; tells the read
-     * mark. [owner] is the profile and authorization the load started in, so a callback that comes
-     * after a sign-out is not taken as work of the newer authorization.
+     * The chat is on the screen up to [readAnswerAt], the exact write time of the newest stored answer
+     * the page displays; null when the page shows no answer of its own. Tells the read mark, which
+     * names only what was shown: an answer written after it stays unread, and activity that is not an
+     * answer (reasoning, tools, the user's words) never raises it. [owner] is the profile and
+     * authorization the load started in, so a callback that comes after a sign-out is not taken as
+     * work of the newer authorization.
      */
-    private val onRead: (storedId: String, lastActive: Double, owner: WorkOwner) -> Unit = { _, _, _ -> },
+    private val onRead: (storedId: String, readAnswerAt: Double, owner: WorkOwner) -> Unit = { _, _, _ -> },
     /** Whether the chat starts on the screen; the screen tells it afterwards with [setVisible]. */
     visible: Boolean = true,
     /** The questions of the chats of this connection, which outlive this chat being open. */
@@ -354,16 +368,16 @@ class ChatController(
     }
 
     /** Tells the read mark, or keeps it for when the chat is on the screen: a hidden chat is not read. */
-    private fun tellRead(id: String, lastActive: Double, owner: WorkOwner) {
+    private fun tellRead(id: String, readAnswerAt: Double, owner: WorkOwner) {
         publish(owner) {
             val now = synchronized(lock) {
                 if (visible) true else {
                     val pending = pendingRead?.takeIf { holds(it.second) }
-                    if (pending == null || pending.second != owner || lastActive > pending.first) pendingRead = lastActive to owner
+                    if (pending == null || pending.second != owner || readAnswerAt > pending.first) pendingRead = readAnswerAt to owner
                     false
                 }
             }
-            if (now) onRead(id, lastActive, owner)
+            if (now) onRead(id, readAnswerAt, owner)
         }
     }
 
@@ -413,10 +427,28 @@ class ChatController(
     private val keys = AtomicLong()
     private val localNamespace = java.util.UUID.randomUUID().toString()
     private val observationBook = ObservationBook()
-    private var observedHistory: org.evsyukov.hermes.data.remote.HistoryPage? = null
+    private var observedHistory: HistoryPage? = null
+
+    /**
+     * The newest page the chat shows, the one an earlier page is asked from. Guarded by [lock]; null
+     * until a stored history was read. An earlier page grows it upwards, so the next one continues
+     * from there instead of from rows the reader may have scrolled past.
+     */
+    private var visiblePage: HistoryPage? = null
+
+    /**
+     * Numbers each read of an earlier page, and each load that replaces the page it was asked from:
+     * an answer that belongs to an older number, owner or page is dropped, so a slow page cannot
+     * land in a transcript another load has since replaced.
+     */
+    private val earlierEpoch = AtomicLong()
+
+    /** One earlier read at a time; guarded by [lock]. */
+    private var earlierInFlight = false
     private var liveRemoteProfile: String? = null
     private data class ObservationWrite(val owner: WorkOwner, val ticket: ObservationTicket)
-    private var currentEventRevision = 0L
+    /** Bumped by every event that changes the transcript; read from the load to tell what came after it. */
+    @Volatile private var currentEventRevision = 0L
     @Volatile private var liveObservationTicket = observationRecoveryTicket
     private val observationWrites = java.util.concurrent.ConcurrentHashMap<String, ObservationWrite>()
     private val scheduledObservationRevision = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -639,10 +671,14 @@ class ChatController(
         synchronized(lock) { early.clear(); stopPending = false; stoppedAnswerKey = null }
         // Keep what the chat shows on the phone: opening it again puts that on the screen at once
         // and refreshes it under the surface, rather than waiting for the server with an empty chat.
+        // The same bounded page an open reads is kept, never the whole history: leaving a chat is
+        // no reason to pull its oldest rows over the wire.
         val origin = lastLoadOwner ?: liveOwner
+        synchronized(lock) { earlierInFlight = false }
+        earlierEpoch.incrementAndGet()
         _state.value.storedId?.let { id -> if (origin != null) recordContinuation(scope.launch {
             beforeCloseWarm?.invoke()
-            if (holds(origin)) runCatching { session.chatFor(origin).messages(id) }
+            if (holds(origin)) runCatching { session.chatFor(origin).recentHistory(id) }
         }) }
         val cleanup = draftWork ?: lastWork ?: initialWork
         launchOwned(cleanup, allowClosed = true) { renewDraft() }
@@ -777,17 +813,38 @@ class ChatController(
         lastWork = origin
         if (liveOwner != null && liveOwner != owner) forgetLive(owner)
         val chat = session.chatFor(owner)
-        publish(owner) { edit { it.copy(loading = true, error = null) } }
+        publish(owner) {
+            synchronized(lock) {
+                earlierInFlight = false
+                earlierEpoch.incrementAndGet()
+                edit { it.copy(loading = true, error = null, earlierLoading = false, earlierError = null) }
+            }
+        }
         if (current.items.isEmpty()) showCached(id, owner)
         try {
             coroutineScope {
                 val head = async { runCatching { chat.get(id) } }
                 // A history response must not replace live transcript changes made while it travelled.
-                val beforeHistory = synchronized(lock) {
+                // The revision is taken with the rows: nothing that comes over the live lane after
+                // this point can be in the page asked for below.
+                val before = synchronized(lock) {
                     flushStreamed()
-                    _state.value.items to historyShown
+                    Triple(_state.value.items, historyShown, currentEventRevision)
                 }
-                val history = async { runCatching { chat.history(id) } }
+                val beforeHistory = before.first to before.second
+                val pageRevision = before.third
+
+                // The newest page alone: rows older than it are asked for when the reader asks.
+                val history = async { runCatching { chat.recentHistory(id) } }
+                // What the chat was opened for is the transcript, so it goes on the screen as soon as
+                // HTTP answers it. The detail, the live lookup and the resume below may all be
+                // delayed, and none of them says anything the stored rows need to be read.
+                // An explicit refresh keeps its one application after the join: it is not an open.
+                val shownEarly = if (origin.historyItemsAtAction == null) async {
+                    val read = history.await()
+                    (read.exceptionOrNull() as? CancellationException)?.let { throw it }
+                    read.getOrNull()?.let { showRecent(owner, it, beforeHistory, pageRevision) }
+                } else null
                 val summary = head.await().getOrElse { if (it is CancellationException) throw it; null }
                 if (!holds(owner)) return@coroutineScope
                 summary?.let { read ->
@@ -834,18 +891,29 @@ class ChatController(
                 } else {
                     null
                 }
+                // The early publication is complete before this one: the join reconciles the transcript
+                // already on the screen instead of racing it.
+                shownEarly?.await()
                 val read = history.await()
                 (read.exceptionOrNull() as? CancellationException)?.let { throw it }
                 if (!holds(owner)) return@coroutineScope
                 if (read.isSuccess) {
+                    val page = read.getOrThrow()
                     publish(owner) { synchronized(lock) {
-                        observedHistory = read.getOrThrow()
-                        val historyItems = transcriptOf(read.getOrThrow().rows)
+                        observedHistory = page
+                        visiblePage = page
+                        val historyItems = transcriptOf(page.rows)
                         flushStreamed()
                         // Bind replacement to the click, not dequeue time: a queued refresh must
                         // not hide a send or live event observed after that action.
                         val replaceLocal = origin.historyItemsAtAction != null && !_state.value.running && _state.value.items === origin.historyItemsAtAction
-                        showHistory(historyItems, beforeHistory, joined?.getOrNull()?.first)
+                        showHistory(
+                            historyItems, beforeHistory, joined?.getOrNull()?.first, hasEarlier = page.hasEarlier,
+                            // Nothing came over the live lane since the page was asked for: the rows
+                            // of that lane are what the page holds, not a second copy of it.
+                            pageCoversLive = currentEventRevision == pageRevision,
+                            retireLive = if (currentEventRevision == pageRevision) provenLiveKeys(page) else emptySet(),
+                        )
                         if (origin.historyItemsAtAction != null) edit { state ->
                             if (replaceLocal) state.copy(items = historyItems, currentObservationId = null, historyRefresh = state.historyRefresh + 1)
                             else state.copy(historyRefresh = state.historyRefresh + 1)
@@ -853,8 +921,9 @@ class ChatController(
                         syncObservations()
                     } }
                     // What is on the screen now is read: a mark in the sidebar clears, and a new
-                    // answer after this will mark it again.
-                    summary?.let { tellRead(id, it.lastActive, owner) }
+                    // answer after this will mark it again. The mark names the newest answer the page
+                    // holds, so an answer above it or not in the page stays unread.
+                    displayedReadAt(page)?.let { at -> tellRead(id, at, owner) }
                 } else {
                     publish(owner) { edit { it.copy(loading = false, error = read.exceptionOrNull()?.message) } }
                 }
@@ -873,13 +942,34 @@ class ChatController(
      * sent while the history was on its way must not vanish from under them. An answer that streams
      * stays live until an authoritative join or terminal event ends it; a join is applied after this.
      */
-    private fun showHistory(history: List<ChatItem>, before: Pair<List<ChatItem>, Boolean>, join: JoinAnswer?) {
+    private fun showHistory(
+        history: List<ChatItem>,
+        before: Pair<List<ChatItem>, Boolean>,
+        join: JoinAnswer?,
+        keepLiveRows: Boolean = join?.boundRevision != null,
+        /** Whether the server may hold older rows, put on the screen with this page in one change. */
+        hasEarlier: Boolean? = null,
+        /** The load is not over after this page: it still waits for its join, and says so. */
+        keepLoading: Boolean = false,
+        /**
+         * Nothing came over the live lane since this page was asked for. Only an exact stored-row
+         * receipt can displace a settled remote bubble; words and parts never identify a turn.
+         */
+        pageCoversLive: Boolean = false,
+        /** Remote live bubbles a terminal receipt proves this page replaced; see [provenLiveKeys]. */
+        retireLive: Set<String> = emptySet(),
+    ) {
         edit { state ->
+            fun ChatState.withEarlier(): ChatState = if (hasEarlier == null) this else copy(hasEarlier = hasEarlier, earlierLoading = false, earlierError = null)
+            fun ChatState.finished(): ChatState = copy(loading = if (keepLoading) loading else false)
             // A stored read cannot end a live answer merely because no delta arrived during it.
             // A fresh idle join newer than the local send may still restore authoritative history.
             val keepStreaming = state.running && state.items.any { it is ChatItem.Assistant && it.streaming } &&
                 (join == null || sends.protects(join.activity) || state.items !== join.boundItems)
-            if (before.second && (state.items !== (join?.boundItems ?: before.first) || keepStreaming)) return@edit state.copy(storedHistory = history, loading = false)
+            val stored = if (pageCoversLive) retireLive else emptySet()
+            if (before.second && (state.items !== (join?.boundItems ?: before.first) || keepStreaming)) {
+                return@edit state.copy(items = if (stored.isEmpty()) state.items else state.items.filterNot { it.key in stored }, storedHistory = history).finished().withEarlier()
+            }
             historyShown = true
             // The working reducer retains the legacy folded remote work context. This is a
             // display overlay, never correlation: canonical rows remain separately visible and
@@ -890,7 +980,7 @@ class ChatController(
             if (!before.second && join?.boundRevision != null && !localPrompt && liveTail != null && storedTail != null && liveTail.key.startsWith("live")) {
                 val currentTools = liveTail.parts.filterIsInstance<Part.Tool>().mapTo(HashSet()) { it.run.id }
                 val context = storedTail.parts.filter { it !is Part.Text && (it !is Part.Tool || it.run.id !in currentTools) }
-                return@edit state.copy(items = history.dropLast(1) + liveTail.copy(parts = context + liveTail.parts), storedHistory = history, loading = false)
+                return@edit state.copy(items = history.dropLast(1) + liveTail.copy(parts = context + liveTail.parts), storedHistory = history).finished().withEarlier()
             }
             val known = history.mapTo(HashSet()) { it.key }
             // The first history can arrive after a public early send, including its completed reply.
@@ -898,20 +988,204 @@ class ChatController(
             val localStart = if (!before.second) state.items.indexOfFirst { it is ChatItem.User && it.rowId == null } else -1
             val local = state.items.filterIndexed { index, item ->
                 item.key !in known && (item is ChatItem.Command || item is ChatItem.User && item.rowId == null ||
-                    join?.boundRevision != null && item.key.startsWith("live") ||
+                    (keepLiveRows || join == null) && item.key.startsWith("live") && item.key !in stored ||
                     localStart >= 0 && index >= localStart &&
                         (item !is ChatItem.Assistant || !item.streaming || keepStreaming) || keepStreaming && item is ChatItem.Assistant && item.streaming)
             }
-            state.copy(items = if (local.isEmpty()) history else history + local, storedHistory = history, loading = false)
+            state.copy(items = if (local.isEmpty()) history else history + local, storedHistory = history).finished().withEarlier()
         }
+    }
+
+    /**
+     * A terminal receipt of a remote live bubble: the committed rows its turn became, from
+     * `message.complete.persisted_turn`. It is the only evidence that a stored page may replace that
+     * bubble; equal words, a shared anchor or arrival order are never identity. Guarded by [lock].
+     */
+    private data class LiveProof(
+        val owner: WorkOwner,
+        val live: String,
+        val transport: Long,
+        val remoteProfile: String?,
+        val key: String,
+        val rows: List<Long>,
+        val finalRow: Long,
+        val text: String,
+    )
+
+    /** Terminal receipts by the live bubble they settled; guarded by [lock]. */
+    private val liveProofs = mutableMapOf<String, LiveProof>()
+
+    /**
+     * The remote live bubbles this freshly read page replaces, by exact receipt: every committed row
+     * is in the page's own receipt rows, the final answer row is drawn under its own key with the
+     * receipt's body, and the live bubble is the settled one the receipt named. A legacy terminal
+     * without row ids, a row outside the page, a folded turn or any mismatch keeps the bubble: a
+     * duplicate is preferred to losing an answer the user saw. Called with [lock] held.
+     */
+    private fun provenLiveKeys(page: HistoryPage): Set<String> {
+        if (page.receiptRows.isEmpty() || liveProofs.isEmpty()) return emptySet()
+        val owner = liveOwner ?: return emptySet()
+        val live = liveId ?: return emptySet()
+        val transport = joinedOn
+        val storedId = _state.value.storedId ?: return emptySet()
+        if (transport == 0L) return emptySet()
+        val byId = page.receiptRows.associateBy { it.rowId }
+        val projection = transcriptOf(page.rows).filterIsInstance<ChatItem.Assistant>().associateBy { it.key }
+        val shown = _state.value.items
+        val proven = liveProofs.values.filter { proof ->
+            val bubble = shown.firstOrNull { it.key == proof.key } as? ChatItem.Assistant
+            val text = proof.text.trim()
+            text.isNotBlank() && proof.owner == owner && proof.live == live && proof.transport == transport &&
+                proof.remoteProfile != null && page.profile == proof.remoteProfile &&
+                page.session == storedId && !observationBook.held(proof.key) &&
+                bubble != null && !bubble.streaming && bubble.text == text &&
+                proof.rows.all { it in byId } &&
+                byId[proof.finalRow]?.let { row -> row.role == "assistant" && !row.hidden && row.text == text } == true &&
+                projection["a${proof.finalRow}"]?.text == text
+        }.mapTo(HashSet()) { it.key }
+        if (proven.isNotEmpty()) liveProofs.keys.removeAll(proven)
+        return proven
+    }
+
+    /**
+     * A terminal carrying committed row ids addresses the settled remote bubble it closed. A local
+     * send's copy is left to [ObservationBook], whose submit ACK and receipt are the only proof it
+     * may retire on. Called with [lock] held, from the terminal frame itself.
+     */
+    private fun captureLiveProof(origin: WorkOwner, event: GatewayEvent) {
+        val tail = _state.value.items.lastOrNull() as? ChatItem.Assistant ?: return
+        if (!tail.key.startsWith("live") || tail.streaming || observationBook.held(tail.key)) return
+        val live = liveId ?: return
+        val remote = liveRemoteProfile ?: return
+        if (event.transport == 0L || event.sessionId != live || event.transport != joinedOn) return
+        val proof = ObservationBook.parseProof(ReceiptOrigin(origin.profileId, origin.generation, live, event.transport, remote), event.payload) ?: return
+        val finalRow = proof.finalRow ?: return
+        val text = proof.text ?: return
+        if (!proof.valid) return
+        liveProofs[tail.key] = LiveProof(origin, live, event.transport, remote, tail.key, proof.rows, finalRow, text)
+    }
+
+    /**
+     * The write time of the newest stored answer the page displays, or null when the page shows no
+     * answer of its own. Only the assistant's own text is an answer: reasoning, tool rows, hidden
+     * rows and the user's words name activity, not a reply the user could have read, and the folded
+     * turn's `time` is its first row's, so the exact epoch comes from the answer row itself. A page
+     * without a timed answer (empty, untimed, or only tool work) marks nothing: an answer the page
+     * does not hold must stay unread, however short the page is.
+     */
+    private fun displayedReadAt(page: HistoryPage): Double? =
+        page.rows.asSequence().filter { it.readAnswer() }.mapNotNull { it.timestamp.takeIf { at -> at > 0.0 } }.maxOrNull()
+
+    /**
+     * Puts the newest page HTTP just answered with on the screen, before anything that may be
+     * delayed: the detail of the chat, the lookup of a live session, or its resume. The join, when it
+     * comes, then reconciles what is already there rather than replacing it.
+     */
+    private fun showRecent(owner: WorkOwner, page: HistoryPage, before: Pair<List<ChatItem>, Boolean>, pageRevision: Long) =
+        publish(owner) {
+            synchronized(lock) {
+                if (closed) return@synchronized
+                visiblePage = page
+                // The join is not here yet, so the rows of the live lane stay as they are: the join
+                // merges them with the stored tail when it comes, and nothing that streamed is lost.
+                // The transcript no longer waits for the load, but the load is not over: the chat
+                // still says it is opening until its join lands.
+                val coversLive = currentEventRevision == pageRevision
+                showHistory(
+                    transcriptOf(page.rows), before, null, keepLiveRows = true, hasEarlier = page.hasEarlier,
+                    keepLoading = true, pageCoversLive = coversLive,
+                    retireLive = if (coversLive) provenLiveKeys(page) else emptySet(),
+                )
+            }
+        }
+
+    /**
+     * Reads the messages just before the ones on the screen and puts them above them. Ordinary
+     * opening never asks for them: a chat shows its newest page alone until the reader asks for more,
+     * and a chat that could be read before the newest page arrived keeps that order.
+     */
+    fun loadEarlier() = withRoot { origin -> readEarlier(origin) }
+
+    private fun readEarlier(origin: Work) {
+        val id = origin.chat ?: return
+        val (page, epoch) = synchronized(lock) {
+            val page = visiblePage ?: return
+            if (closed || _state.value.loading || !page.hasEarlier || earlierInFlight) return
+            earlierInFlight = true
+            editNow(flush = false) { it.copy(earlierLoading = true, earlierError = null) }
+            page to earlierEpoch.incrementAndGet()
+        }
+        recordContinuation(scope.launch(workContext.asContextElement(origin)) {
+            val chat = session.chatFor(origin.owner)
+            val answer = try {
+                Result.success(chat.earlierHistory(id, page))
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                Result.failure(error)
+            }
+            var readAt: Double? = null
+            publish(origin.owner) {
+                synchronized(lock) {
+                    // A load, another owner or a close since the ask: this page belongs to a
+                    // transcript that is no longer on the screen, and nothing of it is applied.
+                    if (closed || !holds(origin.owner) || earlierEpoch.get() != epoch || visiblePage !== page) {
+                        if (earlierEpoch.get() == epoch) earlierInFlight = false
+                        return@synchronized
+                    }
+                    earlierInFlight = false
+                    answer.fold(
+                        onSuccess = { combined ->
+                            visiblePage = combined
+                            observedHistory = combined
+                            prependEarlier(combined, page)
+                            edit(flush = false) { it.copy(hasEarlier = combined.hasEarlier, earlierLoading = false, earlierError = null) }
+                            syncObservations()
+                            // An answer the newest page did not hold is on the screen now: the mark
+                            // names it too, never less than what the reader has scrolled through.
+                            readAt = displayedReadAt(combined)
+                        },
+                        onFailure = { error ->
+                            edit(flush = false) {
+                                it.copy(earlierLoading = false, earlierError = error.message ?: strings.get(R.string.chat_earlier_failed))
+                            }
+                        },
+                    )
+                }
+            }
+            readAt?.let { at -> tellRead(id, at, origin.owner) }
+        })
+    }
+
+    /**
+     * Puts the rows of [page] that [shown] did not have above what the chat shows. Only older rows are
+     * added: nothing on the screen is replaced or repeated, and a message that arrived while the page
+     * travelled keeps its place under them.
+     */
+    private fun prependEarlier(page: HistoryPage, shown: HistoryPage) = edit {
+        // Re-project both sides of the boundary: an assistant turn or tool call can span two pages.
+        val storedKeys = (it.storedHistory ?: transcriptOf(shown.rows)).mapTo(HashSet()) { item -> item.key }
+        val stored = transcriptOf(page.rows)
+        stored.mapTo(storedKeys) { item -> item.key }
+        it.copy(items = stored + it.items.filterNot { item -> item.key in storedKeys }, storedHistory = stored)
     }
 
     private suspend fun showCached(id: String, owner: WorkOwner) {
         val cached = session.chatFor(owner).cached ?: return
         try {
-            val history = transcriptOf(cached.messages(id))
+            // The page an open reads is what the cache keeps since this version; the phone of an
+            // earlier version kept the whole read under the old query, which is still shown when the
+            // newer one is not there yet.
+            val page = try { cached.recentHistory(id) } catch (_: NotCachedException) { cached.history(id) }
+            val history = transcriptOf(page.rows)
             val summary = runCatching { cached.get(id) }.getOrNull()
-            publish(owner) { edit { if (it.items.isEmpty()) { historyShown = true; it.copy(items = history, title = summary?.title.orEmpty(), model = summary?.model, usage = summary?.usage) } else it } }
+            publish(owner) { edit {
+                if (it.items.isEmpty()) {
+                    visiblePage = page
+                    historyShown = true
+                    it.copy(items = history, title = summary?.title.orEmpty(), model = summary?.model, usage = summary?.usage, hasEarlier = page.hasEarlier)
+                } else it
+            } }
             // Cached content has no auth-generation provenance; only the admitted live load reports activity.
         } catch (e: CancellationException) {
             throw e
@@ -974,13 +1248,27 @@ class ChatController(
      * moment to come up; a chat opened offline waits for its history, not for the live list.
      */
     private suspend fun liveSession(id: String): Result<JsonObject?> {
-        val ready = socket.state.value == SocketState.READY || withTimeoutOrNull(3_000) { awaitSocket(); true } == true
+        // A socket that is not ready yet is given a moment, and a transport the chat may no longer use
+        // is a failure of this lookup alone: the history on its way is not the live list's to cancel.
+        val ready = socket.state.value == SocketState.READY || try {
+            withTimeoutOrNull(3_000) { awaitSocket(); true } == true
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            false
+        }
         if (!ready) return Result.failure(IOException("no connection"))
-        return runCatching {
+        return try {
             val answer = rpc("session.active_list", buildJsonObject { put("current_session_id", id) }, timeoutMillis = 10_000) as? JsonObject
-            (answer?.get("sessions") as? JsonArray)?.mapNotNull { it as? JsonObject }?.firstOrNull {
+            Result.success((answer?.get("sessions") as? JsonArray)?.mapNotNull { it as? JsonObject }?.firstOrNull {
                 it.string("session_key") == id || it.string("id") == id
-            }
+            })
+        } catch (cancel: CancellationException) {
+            // The lookup's own deadline is local to it; a cancelled parent is not.
+            currentCoroutineContext().ensureActive()
+            Result.failure(IOException("live list timed out", cancel))
+        } catch (error: Exception) {
+            Result.failure(error)
         }
     }
 
@@ -2297,6 +2585,7 @@ class ChatController(
                 observationBook.terminal(ReceiptOrigin(origin.profileId, origin.generation, event.sessionId.orEmpty(), event.transport, liveRemoteProfile), event.payload, _state.value.items, _state.value.error, admissionId = event.admissionId)
                 syncObservations()
                 if (event.type == "message.complete") {
+                    captureLiveProof(origin, event)
                     queueIdleOn = event.transport
                     wakeFollowUps(origin)
                 }
@@ -2388,31 +2677,28 @@ class ChatController(
 
     /**
      * Reads the stored history into the phone's cache. A failure leaves the cache as it was; the
-     * next finished turn or [close] tries again.
+     * next finished turn or [close] tries again. The page kept is the bounded newest one an open
+     * shows, not the whole history: a first turn is no reason to pull every old row.
      */
     private fun warmHistory(owner: WorkOwner) {
         val id = _state.value.storedId ?: return
         val chat = session.chatFor(owner)
         recordContinuation(scope.launch {
-            if (holds(owner)) runCatching { chat.messages(id) }.onSuccess { publish(owner) { warmed = true } }
+            if (holds(owner)) runCatching { chat.recentHistory(id) }.onSuccess { publish(owner) { warmed = true } }
         })
     }
 
     /**
      * The server totals tokens and cost in the stored chat when a turn ends; the socket reports tokens
-     * alone, counted only since the session was joined.
+     * alone, counted only since the session was joined. The detail's `last_active` is activity, not an
+     * answer: it does not stamp a read mark, which only a displayed stored answer may raise.
      */
     private fun refreshUsage(owner: WorkOwner) {
         val id = _state.value.storedId ?: return
         val chat = session.chatFor(owner)
         recordContinuation(scope.launch {
             try {
-                chat.get(id)?.let { read ->
-                    read.usage?.let { usage -> publish(owner) { edit { it.copy(usage = usage) } } }
-                    // The turn that just ended is on the screen: its answer is read, in the
-                    // authorization the read started in.
-                    tellRead(id, read.lastActive, owner)
-                }
+                chat.get(id)?.usage?.let { usage -> publish(owner) { edit { it.copy(usage = usage) } } }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

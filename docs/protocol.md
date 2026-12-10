@@ -278,8 +278,13 @@ a reconnect whose previous join answer never arrived.
   `cache_read_tokens`, `cache_write_tokens`, `actual_cost_usd`, `estimated_cost_usd` and `cost_status`
   (`included` when the plan bills by subscription, `estimated` when the dashboard priced it itself, and
   a price of zero means it knows no price).
-- `GET /api/sessions/{id}/messages?limit=&order=oldest|latest&inline_images=false` answers
-  `{session_id, profile, pagination, messages}`; see §7 for a row.
+- `GET /api/sessions/{id}/messages?limit=&offset=&order=oldest|latest&inline_images=false` answers
+  `{session_id, profile, pagination, messages}`; see §7 for a row. With `order=latest` the offset is
+  counted back from the newest row, but the response is chronological. Opening a chat reads the
+  newest 50 rows independently of live attachment and keeps that page for offline use. The reader
+  can ask for earlier pages; a one-row overlap verifies the boundary by stored row ID and rejects
+  pages from a changed transcript instead of stitching across a gap. An offset is not a cursor:
+  if the boundary disappears, refresh the chat before paging again.
 - `GET /api/sessions/search?q=&limit=` answers `{results: [...]}` — no `total`, so a client asks for a
   limit and shows what came back. A hit repeats the session fields beside the match, under both `id`
   and `session_id`, and adds `snippet` — the text around the match as it was, newlines included — and
@@ -636,6 +641,35 @@ admitted captured targets through the existing serialized ownership boundary;
 retired or pre-clear writers cannot recreate their records.
 
 A bound join publishes its turn snapshot before accepting current frames; delayed history/adoption cannot replay that older turn state. The working transcript may carry folded server work context as an explicitly uncorrelated display overlay; raw fetched history and on-device evidence remain separate, and this never supplies receipt identity. Producer clear provenance is captured before enqueue/launch and inherited by continuation frames. Journal transforms construct candidate bytes only; memory acknowledgements follow successful DataStore commit. Pending work is not a storage failure, and journal IO does not precede submit admission. Recovery tests cover wrappers/controllers in one process, not durable numeric authority identity across process recreation.
+
+### Read marks and remote live bubbles
+
+The read mark of an open names only what the screen showed: the exact write time
+of the newest stored **answer** row on the page — the assistant's own text, not
+its reasoning, tool rows, hidden rows, the user's words or the folded turn's
+first-row time. A page with no timed answer (empty, untimed, or tool work alone)
+marks nothing, so a later answer can never hide under an untimed watermark; an
+earlier page that reveals the answer raises the mark when it is shown. The
+detail's `last_active` is activity, not an answer, and never raises the mark. The
+phone records the shown cut first, even when a newer answer is known, so a later
+page can raise it; the sidebar mark and notification clear only when no known
+answer is newer, falling back to the chat's activity when no answer time is known.
+The phone does not send `PATCH /api/sessions/{id}` with `unread: false` for an
+ordinary open: that route stamps the mutation's own time, not the answer the user
+saw, and could hide an answer written while the request travelled. An explicit
+mark-unread mutation is unrelated and stays.
+
+A settled remote live bubble is replaced by a fetched page only when an exact
+receipt proves it: the terminal's `persisted_turn` committed `row_ids` (and final
+answer row) map to the one live item it closed, with the join's
+session/profile/owner/transport provenance, and the page's own fresh receipt rows
+contain every committed id with the final answer drawn under its own canonical
+row key and body. A legacy terminal without row ids, a row outside the page, a
+folded turn or any mismatch keeps the live bubble: a duplicate is preferred to
+losing an answer the user saw, and an unmatched legacy bubble is never cleaned up
+implicitly. Equal words, a shared anchor or arrival order are never identity. A
+local send's copy still retires only through the existing ObservationBook exact
+submit-ACK and receipt proof.
 
 ## 16. Chat commands
 

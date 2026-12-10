@@ -612,4 +612,8 @@
     <string name="settings_sign_out_cleanup_failed">Signed out of %1$s. Some local cached responses, read marks, unsent drafts or on-device reply copies could not be cleared.</string>
     <string name="chat_local_unsaved">Some on-device replies could not be saved. Keep this chat open until local storage is available.</string>
     <string name="chat_local_refresh">Refresh stored history</string>
+    <string name="chat_load_earlier">Load earlier messages</string>
+    <string name="chat_loading_earlier">Loading earlier messages…</string>
+    <string name="chat_earlier_failed">Earlier messages didn\'t load</string>
+    <string name="chat_earlier_retry">Try again</string>
 </resources>

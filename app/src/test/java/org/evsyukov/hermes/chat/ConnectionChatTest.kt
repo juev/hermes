@@ -106,7 +106,7 @@ class ConnectionChatTest {
                         json("""{"id":"s1","title":"Mail","model":"stored-model","last_active":123.0,"input_tokens":100,"output_tokens":10}""")
                     }
                     "/api/sessions/s2" -> json("""{"id":"s2","title":"Other","model":"other-stored","input_tokens":7,"output_tokens":3,"is_active":true}""")
-                    "/api/sessions/s2/messages" -> json("""{"messages":[{"id":10,"role":"user","content":"hello"}]}""")
+                    "/api/sessions/s2/messages" -> json("""{"messages":[{"id":10,"role":"user","content":"hello","timestamp":10.0},{"id":11,"role":"assistant","content":"hi","timestamp":11.0}]}""")
 
                     "/api/sessions/s1/messages" -> when {
                         historyFails -> MockResponse.Builder().code(500).build()
@@ -397,15 +397,15 @@ class ConnectionChatTest {
     }
 
     @Test
-    fun `opening a chat tells the read mark the activity it shows`() = runBlocking<Unit> {
-        val seen = kotlinx.coroutines.CompletableDeferred<Pair<String, Double>>()
+    fun `opening a chat marks the displayed answer at its write time`() = runBlocking<Unit> {
+        val seen = CompletableDeferred<Pair<String, Double>>()
 
-        val chat = openChat { id, at, _ -> seen.complete(id to at) }
+        val chat = openChatFor("s2", onRead = { id, at, _ -> seen.complete(id to at) })
         val (id, at) = withTimeout(5_000) { seen.await() }
         chat.close()
 
-        assertThat(id).isEqualTo("s1")
-        assertThat(at).isEqualTo(123.0)
+        assertThat(id).isEqualTo("s2")
+        assertThat(at).isEqualTo(11.0)
     }
 
     @Test

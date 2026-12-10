@@ -622,4 +622,8 @@
     <string name="settings_sign_out_cleanup_failed">Вы вышли из %1$s. Не удалось полностью очистить локальные ответы из кэша, отметки о прочтении, неотправленные черновики или копии ответов на устройстве.</string>
     <string name="chat_local_unsaved">Не удалось сохранить часть ответов на устройстве. Не закрывайте чат, пока локальное хранилище недоступно.</string>
     <string name="chat_local_refresh">Обновить сохранённую историю</string>
+    <string name="chat_load_earlier">Загрузить более ранние сообщения</string>
+    <string name="chat_loading_earlier">Загружаем более ранние сообщения…</string>
+    <string name="chat_earlier_failed">Не удалось загрузить более ранние сообщения</string>
+    <string name="chat_earlier_retry">Повторить</string>
 </resources>

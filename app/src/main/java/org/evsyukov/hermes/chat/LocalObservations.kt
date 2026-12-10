@@ -120,6 +120,8 @@ internal class ObservationBook {
         groups.firstOrNull { it.id == id }?.let { replace(it.copy(session = session)) }
     }
     @Synchronized fun collapse(id: String, collapsed: Boolean) { groups.firstOrNull { it.id == id }?.let { replace(it.copy(collapsed = collapsed)) } }
+    /** Whether a local send's copy of [key] still waits for its exact receipt. */
+    @Synchronized fun held(key: String): Boolean = groups.any { group -> group.keys.isNotEmpty() && group.items.any { it.key == key } }
     @Synchronized fun reconcile(rows: List<StoredMessage>, session: String?, remoteProfile: String?, generation: Long): List<LocalObservation> {
         groups.toList().forEach { group -> replace(group.copy(reconciled = group.generation == generation && proven(group, rows, session, remoteProfile))) }
         return groups.toList()

@@ -43,6 +43,7 @@ import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -352,8 +353,11 @@ fun ChatScreen(
         if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (displayedItems.isEmpty() && state.questions.isEmpty() && state.subagents.isEmpty() && !state.observationStorageError && !state.loading) {
+            if (displayedItems.isEmpty() && state.questions.isEmpty() && state.subagents.isEmpty() &&
+                !state.observationStorageError && !state.loading && !state.hasEarlier) {
                 // A suggestion would replace what was shared, so the quick actions stand in for them.
+                // A page that shows nothing can still hide older rows: the target that reads them
+                // stands in the list instead, or the chat could never reach the rest of its history.
                 EmptyChat(serverName, suggestions = !quickActions) { draft.text = it }
             } else {
                 LazyColumn(
@@ -394,6 +398,17 @@ fun ChatScreen(
                                 )
                                 }
                             }
+                        }
+                    }
+                    // The list lays out from the bottom, so the oldest row is last: earlier messages
+                    // are offered above it, where the reader who scrolled up is looking.
+                    if (!state.loading && state.hasEarlier) {
+                        item(key = "earlier-messages") {
+                            EarlierMessages(
+                                loading = state.earlierLoading,
+                                failed = state.earlierError != null,
+                                onLoad = controller::loadEarlier,
+                            )
                         }
                     }
                 }
@@ -619,6 +634,45 @@ internal fun ChatHeader(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("header-usage"),
             )
+        }
+    }
+}
+
+/**
+ * The way to the messages before the ones on the screen: one labelled target above the oldest row,
+ * with the room Compose needs for a finger. A page that could not be read leaves the transcript as it
+ * is and offers the target again, saying what failed.
+ */
+@Composable
+internal fun EarlierMessages(loading: Boolean, failed: Boolean, onLoad: () -> Unit) {
+    val colors = ChatTheme.colors
+    val label = stringResource(if (loading) R.string.chat_loading_earlier else if (failed) R.string.chat_earlier_retry else R.string.chat_load_earlier)
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        if (failed) {
+            Text(
+                stringResource(R.string.chat_earlier_failed),
+                color = colors.secondaryText, fontSize = 13.sp, textAlign = TextAlign.Center,
+                modifier = Modifier.padding(bottom = 6.dp).testTag("load-earlier-failed"),
+            )
+        }
+        Row(
+            Modifier.heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .border(1.dp, colors.composerBorder, RoundedCornerShape(16.dp))
+                .clickable(enabled = !loading, role = Role.Button, onClickLabel = label, onClick = onLoad)
+                .semantics(mergeDescendants = true) { role = Role.Button }
+                .testTag("load-earlier")
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (loading) {
+                CircularProgressIndicator(Modifier.size(16.dp), color = colors.secondaryText, strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(label, color = if (loading) colors.secondaryText else colors.text, fontSize = 14.sp)
         }
     }
 }
