@@ -178,3 +178,4 @@ class LiveTailReconciliationTest {
             .containsExactly("stored answer", "same words", "same words", "same words").inOrder()
         assertThat(liveKeys(state)).hasSize(1)
     }
+}

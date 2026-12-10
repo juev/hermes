@@ -387,8 +387,8 @@ internal class LiveGateway : GatewayChannel {
             put("complete", true)
             put("user_row_id", user)
             put("final_assistant_row_id", final)
-            put("row_ids", buildJsonArray { turnRows.forEach { add(it) } })
-            put("user_row_ids", buildJsonArray { add(user) })
+            put("row_ids", buildJsonArray { turnRows.forEach { add(JsonPrimitive(it)) } })
+            put("user_row_ids", buildJsonArray { add(JsonPrimitive(user)) })
         }
     }
 
