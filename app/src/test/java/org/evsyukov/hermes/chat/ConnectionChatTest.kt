@@ -397,15 +397,15 @@ class ConnectionChatTest {
     }
 
     @Test
-    fun `opening a chat tells the read mark the activity it shows`() = runBlocking<Unit> {
-        val seen = kotlinx.coroutines.CompletableDeferred<Pair<String, Double>>()
+    fun `opening a chat marks the displayed answer at its write time`() = runBlocking<Unit> {
+        val seen = CompletableDeferred<Pair<String, Double>>()
 
-        val chat = openChat { id, at, _ -> seen.complete(id to at) }
+        val chat = openChatFor("s2", onRead = { id, at, _ -> seen.complete(id to at) })
         val (id, at) = withTimeout(5_000) { seen.await() }
         chat.close()
 
-        assertThat(id).isEqualTo("s1")
-        assertThat(at).isEqualTo(123.0)
+        assertThat(id).isEqualTo("s2")
+        assertThat(at).isEqualTo(11.0)
     }
 
     @Test
