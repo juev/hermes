@@ -43,6 +43,7 @@ import org.evsyukov.hermes.data.remote.ServerRequest
 import org.evsyukov.hermes.data.remote.SessionUsage
 import org.evsyukov.hermes.data.remote.SocketState
 import org.evsyukov.hermes.data.remote.bool
+import org.evsyukov.hermes.data.remote.long
 import org.evsyukov.hermes.data.remote.string
 import org.evsyukov.hermes.data.server.ServerSession
 import org.evsyukov.hermes.data.server.WorkOwner
@@ -71,6 +72,8 @@ sealed interface Prompt {
         val command: String,
         val description: String,
         val choices: List<String>,
+        /** Set for a canonical `approval.request` event, whose answer is `approval.respond`. */
+        val canonical: CanonicalApproval? = null,
     ) : Prompt
     data class Secret(override val request: ServerRequest, val title: String, val sudo: Boolean) : Prompt
 }
@@ -487,6 +490,56 @@ class ChatController(
 
     /** When each request was last heard live, by [heardLive]; guarded by [lock]. */
     private val seenLive = HashMap<String, Long>()
+
+    /**
+     * The newest canonical approval generation opened for `session:prompt`; a replay or settlement of
+     * an older generation changes nothing. Bounded, since tombstones outlive the card. Guarded by [lock].
+     */
+    private val approvalGenerations = LinkedHashMap<String, Long>()
+
+    /** The newest settled generation per `session:prompt`, so a replay cannot reopen a settled prompt. */
+    private val settledApprovals = LinkedHashMap<String, Long>()
+
+    /** Canonical approvals whose `approval.respond` is on its way, by generation and connection. */
+    private val answeringApprovals = HashMap<String, Pair<Long, Long>>()
+
+    /** Canonical approvals the server still holds open, in arrival order; only the first is shown. */
+    private val canonicalApprovals = LinkedHashMap<String, Prompt.Approval>()
+
+    private fun approvalKey(sessionId: String?, promptId: String) = "${sessionId.orEmpty()}:$promptId"
+
+    private fun rememberApproval(generations: LinkedHashMap<String, Long>, key: String, generation: Long) {
+        val known = generations[key]
+        if (known == null || generation > known) generations[key] = generation
+        while (generations.size > APPROVAL_HISTORY) generations.remove(generations.keys.first())
+    }
+
+    private fun rememberOpenApproval(key: String, generation: Long) = rememberApproval(approvalGenerations, key, generation)
+
+    private fun rememberSettledApproval(key: String, generation: Long) = rememberApproval(settledApprovals, key, generation)
+
+    /** Keeps a legacy prompt on screen; otherwise shows the first canonical approval still open. */
+    private fun ChatState.afterApprovalChange(): ChatState {
+        val current = prompt
+        if (current is Prompt.Secret) return this
+        if (current is Prompt.Approval && current.canonical == null) return this
+        return copy(prompt = canonicalApprovals.values.firstOrNull())
+    }
+
+    /** A prompt went away: show the next canonical approval, or nothing. */
+    private fun ChatState.afterPromptCleared(): ChatState =
+        copy(prompt = canonicalApprovals.values.firstOrNull())
+
+    /** The rendered prompt is still the one this chat would answer, on this very connection. */
+    private fun samePrompt(current: Prompt?, rendered: Prompt): Boolean = when (rendered) {
+        is Prompt.Approval -> {
+            val live = current as? Prompt.Approval
+            live != null && live.request.id == rendered.request.id &&
+                live.request.transport == rendered.request.transport && live.canonical == rendered.canonical
+        }
+        is Prompt.Secret -> current is Prompt.Secret &&
+            current.request.id == rendered.request.id && current.request.transport == rendered.request.transport
+    }
 
     /**
      * The connection, by [GatewayChannel.transport], that the answer of the chat's current join came
@@ -1023,7 +1076,14 @@ class ChatController(
     }
 
     private fun takeWithdrawal(event: GatewayEvent, ordinal: Long = 0L) =
-        observe(event, event.transport, event.sessionId, ordinal) { withdraw(event) }
+        observe(event, event.transport, event.sessionId, ordinal) { applyObserved(event) }
+
+    /** A withdrawal, a canonical approval request or its settlement, once it belongs to this chat. */
+    private fun applyObserved(event: GatewayEvent) = when (event.type) {
+        "approval.request" -> showApproval(event)
+        "approval.settled" -> settleApproval(event)
+        else -> withdraw(event)
+    }
 
     private fun takeQuestion(request: ServerRequest, generation: Int, ordinal: Long = 0L, listed: Boolean = false) =
         observe(request, request.transport, request.params.string("session_id"), ordinal, listed) { heard -> showQuestion(request, generation, listed, heard) }
@@ -1189,13 +1249,24 @@ class ChatController(
         edit { state -> state.copy(connections = state.connections.map { if (it.settled || it.opId == pending?.opId) it else it.copy(settled = true) }) }
         pending?.let(::showConnection)
         if (current && stillCurrent) {
-            val listed = HashSet<String>()
+            // Canonical prompts ride in `prompts`, beside the legacy `open_requests`; the same prompt
+            // can appear in both when a canonical adapter projects it into `open_requests`.
+            val canonical = (result["prompts"] as? JsonArray)?.mapNotNull { it as? JsonObject }.orEmpty()
+            val canonicalApprovals = canonical.filter { it.string("kind") == "approval" && it.string("prompt_id") != null }
+            val canonicalIds = canonicalApprovals.mapNotNull { it.string("prompt_id") }.toSet()
+            val listed = HashSet<String>(canonicalIds)
             (result["open_requests"] as? JsonArray)?.forEach { request ->
                 val obj = request as? JsonObject ?: return@forEach
                 val id = obj.string("id") ?: return@forEach
+                // The canonical prompt below opens this one; a second synthetic legacy request would
+                // take the wrong answer path.
+                if (id in canonicalIds) return@forEach
                 listed += id
                 // Listed by this join's answer: it came over the connection of that answer.
                 onRequest(ServerRequest(id, obj.string("method").orEmpty(), obj["params"] as? JsonObject ?: JsonObject(emptyMap()), joinAnswer.transport), generation, listed = true)
+            }
+            canonicalApprovals.forEach { row ->
+                showApproval(GatewayEvent("approval.request", live, null, row, transport = joinAnswer.transport))
             }
             closeUnlisted(listed, joinAnswer.asked)
             withdrawPrompt(listed, joinAnswer.transport)
@@ -1693,7 +1764,72 @@ class ChatController(
 
     fun dismissModelConfirm() = edit { it.copy(modelConfirm = null) }
 
-    fun answerApproval(choice: String) = answer { buildJsonObject { put("choice", choice) } }
+    /**
+     * Answers the approval the user actually tapped. [rendered] is the Prompt the sheet drew: a tap
+     * whose card was replaced (another prompt, a newer generation, or a rejoin) sends nothing. A
+     * legacy request takes the JSON-RPC answer with the same id; a canonical `approval.request`
+     * takes `approval.respond` with exactly its session, execution generation and prompt id, over
+     * the connection that carries its join. The card stays until the server answers that call.
+     */
+    fun answerApproval(choice: String) {
+        (_state.value.prompt as? Prompt.Approval)?.let { answerApproval(it, choice) }
+    }
+
+    fun answerApproval(rendered: Prompt.Approval, choice: String) = withRoot(liveOwner ?: lastLoadOwner ?: initialWork.owner) { origin ->
+        val prompt = _state.value.prompt as? Prompt.Approval ?: return@withRoot
+        if (!samePrompt(prompt, rendered)) return@withRoot
+        val canonical = rendered.canonical
+        if (canonical == null) {
+            respond(origin, rendered.request.id, buildJsonObject { put("choice", choice) })
+            edit { if (samePrompt(it.prompt, rendered)) it.afterPromptCleared() else it }
+            return@withRoot
+        }
+        if (choice !in rendered.choices) return@withRoot
+        val on = rendered.request.transport
+        if (on == 0L || on != socket.transport.value || validJoin() != on) {
+            edit(flush = false) { it.copy(error = strings.get(R.string.chat_question_offline)) }
+            return@withRoot
+        }
+        val key = approvalKey(canonical.sessionId, canonical.promptId)
+        val attempt = canonical.generation to on
+        val accepted = synchronized(lock) {
+            if (!samePrompt(_state.value.prompt, rendered) || answeringApprovals[key] == attempt) false
+            else { answeringApprovals[key] = attempt; true }
+        }
+        if (!accepted) return@withRoot
+        launchOwned(origin) {
+            try {
+                rpc(
+                    "approval.respond",
+                    buildJsonObject {
+                        put("session_id", canonical.sessionId)
+                        put("execution_generation", canonical.generation)
+                        put("prompt_id", canonical.promptId)
+                        put("choice", choice)
+                    },
+                    timeoutMillis = 30_000,
+                )
+                synchronized(lock) {
+                    if (answeringApprovals[key] == attempt) answeringApprovals.remove(key)
+                    rememberSettledApproval(key, canonical.generation)
+                    val queued = canonicalApprovals[key]
+                    if (queued?.canonical?.generation == canonical.generation) canonicalApprovals.remove(key)
+                    editNow(flush = false) { state ->
+                        if (samePrompt(state.prompt, rendered)) state.afterPromptCleared() else state
+                    }
+                }
+            } catch (e: CancellationException) {
+                synchronized(lock) { if (answeringApprovals[key] == attempt) answeringApprovals.remove(key) }
+                throw e
+            } catch (e: Exception) {
+                val stillShown = synchronized(lock) {
+                    if (answeringApprovals[key] == attempt) answeringApprovals.remove(key)
+                    samePrompt(_state.value.prompt, rendered)
+                }
+                if (stillShown) edit { it.copy(error = e.message ?: strings.get(R.string.error_failed)) }
+            }
+        }
+    }
 
     /**
      * Answers question [id], once and only while its card is pending: a second tap, or a card the
@@ -1800,31 +1936,50 @@ class ChatController(
     }
 
     /**
-     * Closes the approval or secret sheet a join does not list, when its request came over a
-     * connection the chat has left: the server withdrew it while the socket was down, and the
-     * sheet would otherwise cover the chat, taking answers that reach nobody.
+     * Closes the approval, secret or canonical approval a join does not list, when its request came
+     * over a connection the chat has left: the server withdrew it while the socket was down, and the
+     * sheet would otherwise cover the chat, taking answers that reach nobody. A canonical prompt that
+     * is still open stays queued and shows next when the present one goes.
      */
     private fun withdrawPrompt(listed: Set<String>, transport: Long) = edit(flush = false) { state ->
+        canonicalApprovals.entries
+            .filter { (_, prompt) -> prompt.request.id !in listed && prompt.request.transport != transport }
+            .forEach { (key, prompt) ->
+                prompt.canonical?.let { canonical ->
+                    rememberSettledApproval(key, canonical.generation)
+                    if (approvalGenerations[key] == canonical.generation) approvalGenerations.remove(key)
+                }
+                canonicalApprovals.remove(key)
+            }
         val prompt = state.prompt
-        if (prompt == null || prompt.request.id in listed || prompt.request.transport == transport) state
-        else state.copy(prompt = null)
+        val gone = prompt != null && prompt.request.id !in listed && prompt.request.transport != transport
+        if (!gone) state else state.copy(prompt = canonicalApprovals.values.firstOrNull())
     }
 
-    fun answerSecret(value: String?) = withRoot(liveOwner ?: lastLoadOwner ?: initialWork.owner) { origin ->
-        val prompt = _state.value.prompt ?: return@withRoot
+    fun answerSecret(value: String?) {
+        (_state.value.prompt as? Prompt.Secret)?.let { answerSecret(it, value) }
+    }
+
+    fun answerSecret(rendered: Prompt.Secret, value: String?) = withRoot(liveOwner ?: lastLoadOwner ?: initialWork.owner) { origin ->
+        if (!samePrompt(_state.value.prompt, rendered)) return@withRoot
         if (value == null) {
-            respond(origin, prompt.request.id, null, error = "cancelled")
-            edit { it.copy(prompt = null) }
+            respond(origin, rendered.request.id, null, error = "cancelled")
+            edit { if (samePrompt(it.prompt, rendered)) it.afterPromptCleared() else it }
         } else {
-            answer { buildJsonObject { put("value", value) } }
+            respond(origin, rendered.request.id, buildJsonObject { put("value", value) })
+            edit { if (samePrompt(it.prompt, rendered)) it.afterPromptCleared() else it }
         }
     }
 
-    fun cancelPrompt() = withRoot(liveOwner ?: lastLoadOwner ?: initialWork.owner) { origin ->
-        val prompt = _state.value.prompt ?: return@withRoot
-        when (prompt) {
-            is Prompt.Approval -> answerApproval("deny")
-            is Prompt.Secret -> answerSecret(null)
+    fun cancelPrompt() {
+        _state.value.prompt?.let(::cancelPrompt)
+    }
+
+    /** Cancels the rendered prompt only: a stale sheet closes nothing else. */
+    fun cancelPrompt(rendered: Prompt) {
+        when (rendered) {
+            is Prompt.Approval -> answerApproval(rendered, "deny")
+            is Prompt.Secret -> answerSecret(rendered, null)
         }
     }
 
@@ -2005,12 +2160,6 @@ class ChatController(
         return@withContext (result?.get("targets") as? JsonArray)?.firstNotNullOfOrNull { (it as? JsonObject)?.string("connect_url")?.takeIf { url -> url.startsWith("https://") } }
     }
 
-    private fun answer(result: () -> JsonElement) = withRoot(liveOwner ?: lastLoadOwner ?: initialWork.owner) { origin ->
-        val prompt = _state.value.prompt ?: return@withRoot
-        respond(origin, prompt.request.id, result())
-        edit { it.copy(prompt = null) }
-    }
-
     /** Incoming frames inherit an admitted socket or in-flight join, never current credentials. */
     private fun incomingWork(transport: Long): Work? {
         if (transport == 0L || transport != socket.transport.value) return null
@@ -2031,9 +2180,12 @@ class ChatController(
         val origin = incomingWork(event.transport) ?: return
         if (event.owner != null && event.owner != origin.owner) return
         withWork(origin) {
-            // Withdrawals can precede the resume answer that identifies their live session.
-            if (event.type == "request.cancel") takeWithdrawal(event)
-            else if (event.transport == joinedOn && liveOwner == origin.owner) applyEvent(event, origin.owner)
+            when (event.type) {
+                // Withdrawals and canonical approvals can precede the resume answer that identifies
+                // their live session: they wait for the join over their connection, then apply.
+                "request.cancel", "approval.request", "approval.settled" -> takeWithdrawal(event)
+                else -> if (event.transport == joinedOn && liveOwner == origin.owner) applyEvent(event, origin.owner)
+            }
         }
     }
 
@@ -2046,11 +2198,8 @@ class ChatController(
                 edit { it.copy(title = event.payload.string("title").orEmpty()) }
             }
         }
-        if (event.type == "request.cancel") {
-            takeWithdrawal(event)
-            return
-        }
         if (live == null || event.sessionId != live) return
+        if (event.type == "request.cancel") return
         // Delegated children are application state, not part of the answer: they leave the transcript
         // and the busy flag alone, and can keep reporting after the parent's turn ended.
         if (event.type.startsWith("subagent.")) {
@@ -2274,6 +2423,52 @@ class ChatController(
     }
 
     /**
+     * Opens or rebinds the canonical approval card of an `approval.request` event, or of a prompt a
+     * resume answered. Several approvals can wait at once: they stay in arrival order, and only the
+     * first is shown. The event may come again with every join while a prompt waits; an equal
+     * generation moves the card to the new connection, a newer one replaces it, and an older one,
+     * a settled one, or a malformed one changes nothing.
+     */
+    private fun showApproval(event: GatewayEvent) = edit(flush = false) { state ->
+        val session = event.sessionId ?: return@edit state
+        val payload = event.payload
+        val promptId = payload.string("prompt_id") ?: return@edit state
+        val generation = payload.long("execution_generation") ?: return@edit state
+        val key = approvalKey(session, promptId)
+        val settled = settledApprovals[key]
+        if (settled != null && generation <= settled) return@edit state
+        val open = approvalGenerations[key]
+        if (open != null && generation < open) return@edit state
+        val approval = canonicalApprovalOf(session, payload, event.transport) ?: return@edit state
+        val answering = answeringApprovals[key]
+        if (answering != null && (answering.first < generation || answering.second != event.transport)) {
+            answeringApprovals.remove(key)
+        }
+        rememberOpenApproval(key, generation)
+        canonicalApprovals[key] = approval
+        state.afterApprovalChange()
+    }
+
+    /**
+     * `approval.settled` ends only the prompt it names: another client answered it, it timed out, or
+     * the turn ended. The settlement is remembered even when no card is shown, so a replay cannot
+     * reopen it; another canonical approval still waiting stays in the queue and is shown next.
+     */
+    private fun settleApproval(event: GatewayEvent) = edit(flush = false) { state ->
+        val session = event.sessionId ?: return@edit state
+        val promptId = event.payload.string("prompt_id") ?: return@edit state
+        val generation = event.payload.long("execution_generation") ?: return@edit state
+        val key = approvalKey(session, promptId)
+        rememberSettledApproval(key, generation)
+        val waiting = canonicalApprovals[key]
+        if (waiting?.canonical != null && generation >= waiting.canonical.generation) canonicalApprovals.remove(key)
+        if (approvalGenerations[key]?.let { it <= generation } == true) approvalGenerations.remove(key)
+        val answering = answeringApprovals[key]
+        if (answering != null && answering.first <= generation) answeringApprovals.remove(key)
+        state.afterApprovalChange()
+    }
+
+    /**
      * The server stopped waiting for a request: at its deadline, or because the turn or the session
      * ended or another client answered. A card the user settled keeps its outcome. Remembered even for
      * a request the chat has not shown yet: a join answered before the withdrawal may still list it,
@@ -2283,8 +2478,15 @@ class ChatController(
         val id = event.payload.string("id")
         val ended = if (event.payload.string("reason") == "timeout") QuestionState.EXPIRED else QuestionState.CLOSED
         if (id != null && questionMemory.ended(state.storedId.orEmpty(), id) == null) questionMemory.end(state.storedId.orEmpty(), id, ended)
+        if (id != null) canonicalApprovals.entries.firstOrNull { it.value.request.id == id }?.let { (key, prompt) ->
+            prompt.canonical?.let { canonical ->
+                rememberSettledApproval(key, canonical.generation)
+                if (approvalGenerations[key] == canonical.generation) approvalGenerations.remove(key)
+            }
+            canonicalApprovals.remove(key)
+        }
         state.copy(
-            prompt = if (state.prompt?.request?.id == id) null else state.prompt,
+            prompt = if (state.prompt?.request?.id == id) canonicalApprovals.values.firstOrNull() else state.prompt,
             questions = state.questions.map { if (it.id == id && it.state == QuestionState.PENDING) it.copy(state = ended) else it },
         )
     }
@@ -2328,6 +2530,9 @@ class ChatController(
 
     private companion object {
         const val TAG = "HermesChat"
+
+        /** How many approval identities keep a replay/tombstone record; enough for one long turn. */
+        const val APPROVAL_HISTORY = 64
 
         /** The events [reduce] builds the transcript from. */
         val TRANSCRIPT_EVENTS = setOf(

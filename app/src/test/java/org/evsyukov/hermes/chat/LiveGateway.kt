@@ -36,9 +36,12 @@ import org.evsyukov.hermes.data.remote.GatewayEvent
 import org.evsyukov.hermes.data.remote.HermesJson
 import org.evsyukov.hermes.data.remote.ServerRequest
 import org.evsyukov.hermes.data.remote.SocketState
+import org.evsyukov.hermes.data.remote.long
+import org.evsyukov.hermes.data.remote.string
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.server.ServerSession
 import org.evsyukov.hermes.data.server.ServerStore
+import org.evsyukov.hermes.data.server.WorkOwner
 import java.io.IOException
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -79,7 +82,7 @@ internal class LiveGateway : GatewayChannel {
     /** The connection each `session.create` went over, as [transport] numbered it. */
     val createdOn = ConcurrentLinkedQueue<Long>()
 
-    /** The ids each `session.resume` listed in `open_requests`, in order. */
+    /** The ids each `session.resume` listed in `open_requests` and `prompts`, in order. */
     val listedOn = ConcurrentLinkedQueue<List<String>>()
 
     /** The connection each `session.resume` went over, as [connections] counted it then. */
@@ -88,7 +91,25 @@ internal class LiveGateway : GatewayChannel {
     /** Every call the chat made, in order. */
     val calls = ConcurrentLinkedQueue<Pair<String, JsonObject>>()
 
+    /** The transport each `callOn` used, in order: a canonical approval must go over its current join. */
+    val callTransports = ConcurrentLinkedQueue<Pair<String, Long>>()
+
     fun count(method: String) = calls.count { it.first == method }
+
+    private var approvalGate: CompletableDeferred<Unit>? = null
+
+    /** Holds the next `approval.respond` until [releaseApprovalResponse]. */
+    fun holdApprovalResponse() {
+        approvalGate = CompletableDeferred()
+    }
+
+    fun releaseApprovalResponse() {
+        approvalGate?.complete(Unit)
+    }
+
+    private suspend fun awaitApprovalResponse() {
+        approvalGate?.await()
+    }
 
     private var createGate: CompletableDeferred<Unit>? = null
 
@@ -131,6 +152,9 @@ internal class LiveGateway : GatewayChannel {
     private var turnStartedAt: Double? = null
     private val stored = mutableListOf<String>()
     private val open = LinkedHashMap<String, ServerRequest>()
+
+    /** Canonical prompts still open, as `session.resume.prompts` lists them. */
+    private val prompts = LinkedHashMap<String, JsonObject>()
     private val rows = AtomicInteger()
 
     /** Bumped with every stored row, as `last_active`. */
@@ -164,6 +188,11 @@ internal class LiveGateway : GatewayChannel {
     /** Emitting to a SharedFlow without subscribers silently drops the synthetic request. */
     suspend fun awaitRequestCollector() {
         _requests.subscriptionCount.first { it > 0 }
+    }
+
+    /** Emitting to a SharedFlow without subscribers silently drops the synthetic event. */
+    suspend fun awaitEventCollector() {
+        _events.subscriptionCount.first { it > 0 }
     }
 
     /** Returns once the chat has taken every question sent before: a question of another session follows them. */
@@ -350,6 +379,31 @@ internal class LiveGateway : GatewayChannel {
     }
 
     /**
+     * A canonical approval waits on the server and is listed by every `session.resume` in `prompts`.
+     * It stays open until an `approval.respond` arrives or [settlePrompt] is called.
+     */
+    fun canonicalApproval(
+        id: String,
+        generation: Long,
+        command: String = "rm -rf build",
+        description: String = "recursive delete",
+        choices: List<String> = listOf("once", "deny"),
+    ): JsonObject = buildJsonObject {
+        put("kind", "approval")
+        put("prompt_id", id)
+        put("execution_generation", generation)
+        put("command", command)
+        put("description", description)
+        put("choices", JsonArray(choices.map(::JsonPrimitive)))
+        put("timeout_s", 120)
+    }.also { prompt -> synchronized(lock) { prompts[id] = prompt } }
+
+    /** The server settled [id] while no connection could tell the chat, e.g. another client answered. */
+    fun settlePrompt(id: String) {
+        synchronized(lock) { prompts.remove(id) }
+    }
+
+    /**
      * A request of `live1` that came over connection [transport] and reaches the chat only now: the
      * server never listed it as open on the connection after. [transport] 0 is one with no connection known.
      */
@@ -407,10 +461,16 @@ internal class LiveGateway : GatewayChannel {
                 slashError?.let { throw it }
                 slashAnswer ?: JsonObject(emptyMap())
             }
+            "approval.respond" -> {
+                awaitApprovalResponse()
+                val id = params.string("prompt_id")
+                synchronized(lock) { if (id != null) prompts.remove(id) }
+                buildJsonObject { put("status", "resolved"); id?.let { put("prompt_id", it) } }
+            }
             "session.resume" -> {
                 resumedOn += _connections.value
                 val answer = synchronized(lock) {
-                    listedOn += open.keys.toList()
+                    listedOn += (open.keys + prompts.keys).toList()
                     buildJsonObject {
                         put("session_id", "live1")
                         put("stored_session_id", "s1")
@@ -420,6 +480,10 @@ internal class LiveGateway : GatewayChannel {
                         if (running) put("inflight", buildJsonObject { put("assistant", inflight.toString()) })
                         turnStartedAt?.let { put("turn_started_at", it) }
                         if (open.isNotEmpty()) put("open_requests", openRequests())
+                        if (prompts.isNotEmpty()) {
+                            put("execution_generation", prompts.values.maxOf { it.long("execution_generation") ?: 0L })
+                            put("prompts", JsonArray(prompts.values.toList()))
+                        }
                     }
                 }
                 afterResume?.invoke()
@@ -441,6 +505,12 @@ internal class LiveGateway : GatewayChannel {
 
     private fun openRequests() = buildJsonArray {
         open.values.forEach { r -> add(buildJsonObject { put("id", r.id); put("method", r.method); put("params", r.params) }) }
+    }
+
+    override suspend fun callOn(owner: WorkOwner, transport: Long, method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
+        check(transport != 0L && this.transport.value == transport) { "Retired socket transport" }
+        callTransports += method to transport
+        return call(method, params, timeoutMillis)
     }
 
     override fun respond(id: String, result: JsonElement?, error: String?) {
