@@ -1,8 +1,10 @@
 package org.evsyukov.hermes.chat
 
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.evsyukov.hermes.data.remote.ServerRequest
+import org.evsyukov.hermes.data.remote.long
 import org.evsyukov.hermes.data.remote.string
 
 /** What an approval asks about. The server says it only in the pattern key of the request. */
@@ -19,6 +21,12 @@ sealed interface ApprovalKind {
      */
     data object Mcp : ApprovalKind
 }
+
+/**
+ * A canonical `hermes-gateway-v1` approval: an event, not a server-to-client JSON-RPC request. Its
+ * answer is `approval.respond` with exactly this session, execution generation and prompt id.
+ */
+data class CanonicalApproval(val promptId: String, val generation: Long, val sessionId: String)
 
 private val pluginRuleCommand = Regex("""^<(.+)> \(plugin approval rule\)$""")
 
@@ -45,5 +53,27 @@ fun approvalOf(request: ServerRequest): Prompt.Approval {
         description = params.string("description") ?: params.string("tool_name").orEmpty(),
         // Every MCP answer but deny is the same yes: a choice for the chat or for always would promise what it does not keep.
         choices = if (kind == ApprovalKind.Mcp) listOf("once", "deny") else offered,
+    )
+}
+
+/**
+ * The prompt of a canonical `approval.request` event: [payload] is its `params.payload`, already
+ * generation-bound. Its choices are kept exactly as the server sent them, and [transport] is the
+ * connection the event or the resume answer that listed it came over.
+ */
+fun canonicalApprovalOf(sessionId: String, payload: JsonObject, transport: Long): Prompt.Approval? {
+    val promptId = payload.string("prompt_id") ?: return null
+    val generation = payload.long("execution_generation") ?: return null
+    val offered = payload["choices"] as? JsonArray ?: return null
+    val choices = offered.mapNotNull { (it as? JsonPrimitive)?.takeIf { primitive -> primitive.isString }?.content }
+    if (choices.isEmpty() || choices.size != offered.size) return null
+    val params = JsonObject(payload + ("session_id" to JsonPrimitive(sessionId)))
+    return Prompt.Approval(
+        ServerRequest(promptId, "approval", params, transport = transport),
+        kind = ApprovalKind.Command,
+        command = payload.string("command").orEmpty(),
+        description = payload.string("description").orEmpty(),
+        choices = choices,
+        canonical = CanonicalApproval(promptId, generation, sessionId),
     )
 }
