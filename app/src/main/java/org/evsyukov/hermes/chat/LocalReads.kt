@@ -18,10 +18,11 @@ import java.util.concurrent.ConcurrentHashMap
 private val Context.readStore by preferencesDataStore(name = "read")
 
 /**
- * When this phone last showed the messages of a chat, per server and chat. The dashboard keeps the
- * same watermark on its own (`sessions.last_read_at`, set by `PATCH /api/sessions/{id}` with
- * `unread: false`), but that route refuses the chats that live in the dashboard process, so the
- * phone keeps its own mark and merges the two. The address of a chat is its stored id; a mark
+ * When this phone last showed the messages of a chat, per server and chat. The dashboard keeps its
+ * own watermark in `sessions.last_read_at` (set by `PATCH /api/sessions/{id}` with `unread: false`),
+ * but that route stamps the mutation's own time and refuses the chats that live in the dashboard
+ * process, so the phone keeps its own mark and merges the two; it never writes the server's read
+ * route for an ordinary open. The address of a chat is its stored id; a mark
  * survives switching chats, reconnecting and a restart of the app. Beside the marks it keeps the
  * newest answer found in each chat, so an unread answer stays unread when the history cannot be read.
  */

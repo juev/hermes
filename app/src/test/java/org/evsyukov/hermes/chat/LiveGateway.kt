@@ -126,6 +126,13 @@ internal class LiveGateway : GatewayChannel {
     private var persisted = 0
     private val roundTools = mutableListOf<String>()
 
+    /** The committed rows of the turn under way, and the answer row that last closed it. */
+    private val turnRows = mutableListOf<Int>()
+    private var turnUser: Int? = null
+    private var turnFinal: Int? = null
+    private var turnFinalText: String? = null
+    private var lastRow: Int = 0
+
     /** The server's clock, in seconds; every stored row and turn start moves it. */
     private var clock = 1_000.0
     private var turnStartedAt: Double? = null
@@ -253,7 +260,14 @@ internal class LiveGateway : GatewayChannel {
     /** The user's message was taken and a turn starts on the server. */
     suspend fun start(text: String) {
         synchronized(lock) {
-            stored += """{"id":${rows.incrementAndGet()},"role":"user","content":"$text","timestamp":${tick()}}"""
+            val user = rows.incrementAndGet()
+            stored += """{"id":$user,"role":"user","content":"$text","timestamp":${tick()}}"""
+            lastRow = user
+            turnRows.clear()
+            turnRows += user
+            turnUser = user
+            turnFinal = null
+            turnFinalText = null
             lastActive += 1
             running = true
             inflight.clear()
@@ -297,25 +311,56 @@ internal class LiveGateway : GatewayChannel {
         if (text.isEmpty() && roundTools.isEmpty()) return
         val calls = roundTools.joinToString(",") { """{"id":"$it","function":{"name":"terminal","arguments":"{}"}}""" }
         val time = tick()
-        stored += """{"id":${rows.incrementAndGet()},"role":"assistant","content":"$text","tool_calls":[$calls],"timestamp":$time}"""
-        roundTools.forEach { stored += """{"id":${rows.incrementAndGet()},"role":"tool","tool_call_id":"$it","content":"listed","timestamp":$time}""" }
+        val answer = rows.incrementAndGet()
+        stored += """{"id":$answer,"role":"assistant","content":"$text","tool_calls":[$calls],"timestamp":$time}"""
+        lastRow = answer
+        turnRows += answer
+        if (roundTools.isEmpty()) { turnFinal = answer; turnFinalText = text }
+        roundTools.forEach {
+            val tool = rows.incrementAndGet()
+            stored += """{"id":$tool,"role":"tool","tool_call_id":"$it","content":"listed","timestamp":$time}"""
+            lastRow = tool
+            turnRows += tool
+        }
         roundTools.clear()
         persisted = inflight.length
         lastActive += 1
     }
 
-    /** The turn ends with what streamed; the rest of the answer is stored. */
-    suspend fun complete() {
-        val text = synchronized(lock) {
+    /**
+     * The turn ends with what streamed; the rest of the answer is stored. [receipt] adds the
+     * `persisted_turn` the real gateway sends when the turn's committed row ids are known.
+     */
+    suspend fun complete(receipt: Boolean = false) {
+        val (text, turn) = synchronized(lock) {
             storeRound()
             val text = inflight.toString()
+            val turn = if (receipt) committedTurn(text) else null
             running = false
             inflight.clear()
             persisted = 0
             turnStartedAt = null
-            text
+            text to turn
         }
-        event("message.complete", buildJsonObject { put("text", text); put("status", "complete") })
+        event("message.complete", buildJsonObject {
+            put("text", text)
+            put("status", "complete")
+            if (turn != null) put("persisted_turn", turn)
+        })
+    }
+
+    /** The committed rows of the turn just stored, as `agent.persisted_turn_receipt` reports them. */
+    private fun committedTurn(text: String): JsonObject? {
+        val user = turnUser ?: return null
+        val final = turnFinal ?: return null
+        if (turnFinalText != text || lastRow != final) return null
+        return buildJsonObject {
+            put("complete", true)
+            put("user_row_id", user)
+            put("final_assistant_row_id", final)
+            put("row_ids", buildJsonArray { turnRows.forEach { add(it) } })
+            put("user_row_ids", buildJsonArray { add(user) })
+        }
     }
 
     /**
@@ -328,6 +373,9 @@ internal class LiveGateway : GatewayChannel {
             inflight.clear()
             persisted = 0
             turnStartedAt = null
+            turnUser = null
+            turnFinal = null
+            turnFinalText = null
         }
     }
 
@@ -338,6 +386,9 @@ internal class LiveGateway : GatewayChannel {
             inflight.clear()
             persisted = 0
             turnStartedAt = null
+            turnUser = null
+            turnFinal = null
+            turnFinalText = null
         }
         event("error", buildJsonObject { put("message", message) })
     }
@@ -384,7 +435,24 @@ internal class LiveGateway : GatewayChannel {
     @Volatile
     var losesResponses = false
 
-    fun storedHistory(): String = synchronized(lock) { """{"messages":[${stored.joinToString(",")}]}""" }
+    fun storedHistory(): String = synchronized(lock) { """{"session_id":"s1","profile":"synthetic","messages":[${stored.joinToString(",")}]}""" }
+
+    /**
+     * Writes an assistant answer row with an explicit time, as the server's store would: a page a
+     * test reads is then grounded in a real answer row, not in the chat's activity.
+     */
+    fun storeAnswer(at: Double, text: String = "stored answer") = synchronized(lock) {
+        stored += """{"id":${rows.incrementAndGet()},"role":"assistant","content":"$text","timestamp":$at}"""
+        if (lastActive < at) lastActive = at
+    }
+
+    /** Replaces the stored rows with one answer at [at]: a page rewritten between two loads. */
+    fun rewriteAnswer(at: Double, text: String = "stored answer") = synchronized(lock) {
+        stored.clear()
+        rows.set(0)
+        stored += """{"id":${rows.incrementAndGet()},"role":"assistant","content":"$text","timestamp":$at}"""
+        lastActive = at
+    }
 
     override suspend fun awaitReady() {
         if (_state.value != SocketState.READY) throw IOException("no connection")
@@ -416,7 +484,7 @@ internal class LiveGateway : GatewayChannel {
                         put("stored_session_id", "s1")
                         // The gateway reports the flag as 0 or 1, not as a boolean (docs/fixtures/socket/resume.json).
                         put("running", if (running) 1 else 0)
-                        put("info", buildJsonObject { put("model", "live-model") })
+                        put("info", buildJsonObject { put("model", "live-model"); put("profile_name", "synthetic") })
                         if (running) put("inflight", buildJsonObject { put("assistant", inflight.toString()) })
                         turnStartedAt?.let { put("turn_started_at", it) }
                         if (open.isNotEmpty()) put("open_requests", openRequests())
@@ -498,6 +566,10 @@ internal class LiveServer(private val gateway: LiveGateway) {
     /** The body `GET /api/sessions` answers; null serves an empty list. */
     @Volatile
     var sessions: String? = null
+
+    /** The stored history `GET /api/sessions/s1/messages` answers; null serves the gateway's rows. */
+    @Volatile
+    var messages: String? = null
 
     /** Holds a DELETE of `s1` after the request arrives; [releaseDelete] lets it answer. */
     @Volatile
@@ -606,7 +678,7 @@ internal class LiveServer(private val gateway: LiveGateway) {
                 }
                 "/api/sessions/s1/messages" -> {
                     if (historyDelayMillis > 0) Thread.sleep(historyDelayMillis)
-                    val body = gateway.storedHistory()
+                    val body = messages ?: gateway.storedHistory()
                     historyGate?.let { check(it.await(30, TimeUnit.SECONDS)) { "history gate not released" } }
                     waitAt(ownedHistoryGate.getAndSet(null))
                     json(body)

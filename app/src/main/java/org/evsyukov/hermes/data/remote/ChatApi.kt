@@ -211,7 +211,7 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
             val root = reads.fresh("api/sessions/$id/messages", mapOf("limit" to REPLY_PAGE, "offset" to offset, "order" to "latest", "inline_images" to false)).jsonObject
             val page = (root["messages"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::message) }.orEmpty()
             val newer = page.filter { it.timestamp > after }
-            newer.filter { it.role == "assistant" && it.text.isNotBlank() && !it.hidden }.maxByOrNull { it.timestamp }?.let { return it }
+            newer.filter { it.readAnswer() }.maxByOrNull { it.timestamp }?.let { return it }
             if (page.isEmpty() || newer.size < page.size) return null
             offset += REPLY_PAGE
         }
@@ -386,5 +386,12 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
 }
 
 data class UploadedFile(val path: String, val name: String, val mime: String?)
+
+/**
+ * A stored row the transcript draws as an answer: the assistant's own words, never its reasoning,
+ * tool calls or a row the server hid. It is the only evidence a read watermark may take a time from,
+ * and the same row [ChatApi.lastReply] looks for after a mark.
+ */
+internal fun StoredMessage.readAnswer(): Boolean = role == "assistant" && text.isNotBlank() && !hidden
 
 internal fun JsonElement.objectOrNull(): JsonObject? = this as? JsonObject

@@ -76,7 +76,7 @@ class LiveTailReconciliationTest {
         val chat = openJoined()
         gateway.start("second")
         gateway.delta("fresh answer")
-        gateway.complete()
+        gateway.complete(receipt = true)
         withTimeout(10_000) {
             chat.state.first { s -> (s.items.lastOrNull() as? ChatItem.Assistant)?.let { it.text == "fresh answer" && !it.streaming } == true }
         }
@@ -84,7 +84,9 @@ class LiveTailReconciliationTest {
         // A new turn is under way: the reload cannot replace the live lane, so it reconciles it.
         gateway.start("third")
         gateway.delta("still coming")
-        withTimeout(10_000) { chat.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.streaming == true } }
+        withTimeout(10_000) {
+            chat.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.let { row -> row.streaming && row.text == "still coming" } == true }
+        }
         val page = chat.state.value.storedHistory
         chat.reload()
         awaitPage(chat, page)
@@ -103,7 +105,7 @@ class LiveTailReconciliationTest {
         val chat = openJoined()
         gateway.start("second")
         gateway.delta("fresh answer")
-        gateway.complete()
+        gateway.complete(receipt = true)
         withTimeout(10_000) {
             chat.state.first { s -> (s.items.lastOrNull() as? ChatItem.Assistant)?.let { it.text == "fresh answer" && !it.streaming } == true }
         }
@@ -118,4 +120,61 @@ class LiveTailReconciliationTest {
         assertThat(liveKeys(state)).isEmpty()
         assertThat(state.items.map { it.key }.distinct()).hasSize(state.items.size)
     }
-}
+
+    /**
+     * A terminal without committed row ids (an older gateway) cannot prove which stored row the live
+     * bubble became. The bubble stays, so the same answer is drawn twice rather than lost.
+     */
+    @Test
+    fun `a legacy terminal without row ids keeps its bubble rather than risk losing it`() = runBlocking<Unit> {
+        val chat = openJoined()
+        gateway.start("second")
+        gateway.delta("legacy answer")
+        gateway.complete()
+        withTimeout(10_000) {
+            chat.state.first { s -> (s.items.lastOrNull() as? ChatItem.Assistant)?.let { it.text == "legacy answer" && !it.streaming } == true }
+        }
+
+        val page = chat.state.value.storedHistory
+        chat.reload()
+        awaitPage(chat, page)
+
+        val state = chat.state.value
+        // The stored page holds the answer and the live lane still does: a duplicate is kept.
+        assertThat(shown(state).filterIsInstance<ChatItem.Assistant>().map { it.text })
+            .containsExactly("stored answer", "legacy answer", "legacy answer").inOrder()
+        assertThat(liveKeys(state)).hasSize(1)
+    }
+
+    /**
+     * Equal words from two turns are two different answers. Only the bubble the row ids prove is
+     * retired; the identical legacy bubble beside it stays, so words alone never decide identity.
+     */
+    @Test
+    fun `a proven answer is retired while an identical legacy bubble is kept`() = runBlocking<Unit> {
+        val chat = openJoined()
+        gateway.start("first same")
+        gateway.delta("same words")
+        gateway.complete()
+        withTimeout(10_000) {
+            chat.state.first { s -> (s.items.lastOrNull() as? ChatItem.Assistant)?.let { it.text == "same words" && !it.streaming } == true }
+        }
+        gateway.start("second same")
+        gateway.delta("same words")
+        gateway.complete(receipt = true)
+        withTimeout(10_000) {
+            chat.state.first { s ->
+                s.items.filterIsInstance<ChatItem.Assistant>().count { it.text == "same words" && !it.streaming } == 2
+            }
+        }
+
+        val page = chat.state.value.storedHistory
+        chat.reload()
+        awaitPage(chat, page)
+
+        val state = chat.state.value
+        // Two stored answers and the unproven legacy bubble: the proven one was replaced exactly.
+        assertThat(shown(state).filterIsInstance<ChatItem.Assistant>().map { it.text })
+            .containsExactly("stored answer", "same words", "same words", "same words").inOrder()
+        assertThat(liveKeys(state)).hasSize(1)
+    }

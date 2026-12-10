@@ -1237,6 +1237,7 @@ class LocalActionLifetimeTest {
         seed(alpha, beta)
         startViewModel(alpha)
         alphaServer.chats = mapOf("late" to summary("late"))
+        alphaServer.messageBodies = mapOf("late" to """{"session_id":"late","messages":[{"id":1,"role":"assistant","content":"seen","timestamp":50.0}]}""")
 
         val activeBefore = alphaServer.activeLists.get()
         val hold = alphaServer.holdNextMessages()
@@ -1263,6 +1264,8 @@ class LocalActionLifetimeTest {
         seed(alpha, beta)
         startViewModel(alpha, readyReplacementInitial = true)
         alphaServer.chats = mapOf("late" to summary("late"))
+        // A timed answer: the page would mark it if the retired load were allowed to apply it.
+        alphaServer.messageBodies = mapOf("late" to """{"session_id":"late","messages":[{"id":1,"role":"assistant","content":"seen","timestamp":50.0}]}""")
         val origin = container.connection.value!!
         val owner = origin.session.owner()
         val connections = origin.socket.connections.value
@@ -2183,21 +2186,26 @@ class LocalActionLifetimeTest {
     }
 
     @Test
-    fun `G read callback snapshot cannot borrow newer credentials for unread PATCH`() = runBlocking<Unit> {
+    fun `G a retired read callback records nothing and sends no unread PATCH`() = runBlocking<Unit> {
         val alpha = profile("completion-read-patch-alpha", "Alpha", alphaServer.server)
         val beta = profile("completion-read-patch-beta", "Beta", betaServer.server)
         makeContainer()
         seed(alpha, beta)
         startViewModel(alpha)
         alphaServer.chats = mapOf("late" to summary("late"))
-        val hold = alphaServer.holdNextSnapshot()
+        alphaServer.messageBodies = mapOf("late" to """{"session_id":"late","messages":[{"id":1,"role":"assistant","content":"seen","timestamp":50.0}]}""")
+        val hold = alphaServer.holdNextMessages()
         withContext(mainDispatcher) { vm.openChat("late"); vm.chatShown(vm.chat.value!!, true) }
         try {
             assertThat(hold.entered.await(10, TimeUnit.SECONDS)).isTrue()
-            assertThat(container.reads.of(alpha.id)["late"]).isEqualTo(50.0)
+            // The page has not arrived, so nothing is read yet.
+            assertThat(container.reads.of(alpha.id)["late"]).isNull()
+            // The credentials a retired load started under are replaced before its page lands: the
+            // load is not admitted again, so it writes no cut and sends no read-now PATCH.
             container.servers.setTokens(alpha.id, Tokens("fresh-read-owner"))
             hold.release.countDown()
             withTimeout(10_000) { vm.readProducers.toList().forEach { it.join() } }
+            assertThat(container.reads.of(alpha.id)["late"]).isNull()
             assertThat(alphaServer.requests.filter { it.method == "PATCH" }).isEmpty()
         } finally {
             hold.release.countDown()
@@ -3705,7 +3713,6 @@ class LocalActionLifetimeTest {
             val fresh = alphaServer.requests.filter { it.url.encodedPath.startsWith("/api/sessions/$id") }
             println("STORED_ORIGIN fresh vm=$vmCaller requests=${fresh.map { it.method + " " + it.url.encodedPath + " " + it.headers["Authorization"] }} head=${cache.read(alpha.id, headKey)} history=${cache.read(alpha.id, historyKey)} read=${container.reads.of(alpha.id)[id]} title=${retained.working.title}")
             val expectedRequests = mutableListOf("GET /api/sessions/$id", "GET /api/sessions/$id/messages")
-            if (vmCaller) expectedRequests += listOf("GET /api/sessions/$id/mutation-snapshot", "PATCH /api/sessions/$id")
             assertThat(fresh.map { it.method + " " + it.url.encodedPath }).containsExactlyElementsIn(expectedRequests)
             assertThat(fresh.map { it.headers["Authorization"] }.toSet()).containsExactly("Bearer stored-origin-B")
             assertThat(cache.read(alpha.id, headKey)).isEqualTo(head)

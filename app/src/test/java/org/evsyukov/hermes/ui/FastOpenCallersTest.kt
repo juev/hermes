@@ -48,12 +48,15 @@ class FastOpenCallersTest {
 
     private fun historyReads(case: DraftNavigationTest) = case.server.requests.count { it.url.encodedPath.endsWith("/messages") }
 
+    /** Read-now PATCHes of `s1`: the bounded open keeps its cut on the phone and sends none. */
     private fun readMarks(case: DraftNavigationTest) = case.server.requests.count { it.url.encodedPath == "/api/sessions/s1" && it.method == "PATCH" }
 
     @Test
     fun `reopening the shown chat catches up without replacing its controller`() {
         val case = DraftNavigationTest()
         case.runFixture {
+            // A timed answer row: what an open reads is the cut the read mark names.
+            case.server.messages = """{"session_id":"s1","messages":[{"id":7,"role":"assistant","content":"the answer","timestamp":10.0}]}"""
             val model = case.start(profile("fast-open-reopen", case))
             val marks = model.readProducers
             case.onMain { model.openChat("s1") }
@@ -85,11 +88,15 @@ class FastOpenCallersTest {
     fun `an unread chat is marked read only once its transcript is published`() {
         val case = DraftNavigationTest()
         case.runFixture {
-            // The list and the chat name the same activity: the page that arrives is its transcript.
+            // The list and the chat name the same answer: the page that arrives is its transcript.
             case.server.sessions =
-                """{"total":1,"sessions":[{"id":"s1","title":"Mail","preview":"","source":"telegram","message_count":2,"started_at":1.0,"last_active":100.0,"unread":1,"last_read_at":0}]}"""
+                """{"total":1,"sessions":[{"id":"s1","title":"Mail","preview":"","source":"telegram","message_count":1,"started_at":1.0,"last_active":10.0,"unread":1,"last_read_at":0}]}"""
+            case.server.messages = """{"session_id":"s1","messages":[{"id":7,"role":"assistant","content":"the late answer","timestamp":10.0}]}"""
             val history = case.server.holdHistory()
-            val model = case.start(profile("fast-open-read", case))
+            val profile = profile("fast-open-read", case)
+            val model = case.start(profile)
+            // Arm the producer list before the open: a mark made during the load is added to it.
+            val marks = model.readProducers
             await(case, model, "the chat in the sidebar") { model.sidebar.value.chats.any { it.id == "s1" } }
             assertThat(model.sidebar.value.chats.single { it.id == "s1" }.unread).isTrue()
 
@@ -101,24 +108,30 @@ class FastOpenCallersTest {
 
             // The answer is not on the screen yet, so nothing was read of it.
             assertThat(model.sidebar.value.chats.single { it.id == "s1" }.unread).isTrue()
-            assertThat(readMarks(case)).isEqualTo(0)
+            assertThat(marks).isEmpty()
 
             history.release.countDown()
             await(case, model, "the read mark") { !model.sidebar.value.chats.single { it.id == "s1" }.unread }
-            await(case, model, "the read mark at the server") { readMarks(case) > 0 }
             assertThat(model.chat.value?.state?.value?.storedHistory).isNotNull()
+            // The cut is the answer's own write time, kept on the phone; the bounded open sends no
+            // read-now PATCH, whose mutation time could hide an answer written while it travelled.
+            assertThat(runBlocking { case.container.reads.of(profile.id)["s1"] }).isEqualTo(10.0)
+            assertThat(readMarks(case)).isEqualTo(0)
         }
     }
 
     @Test
-    fun `an answer the page did not show keeps the chat unread and is not sent`() {
+    fun `an answer newer than the page keeps the chat unread but the shown cut is still kept`() {
         val case = DraftNavigationTest()
         case.runFixture {
-            // The list knows of an answer written after the page this open reads.
+            // The list knows of activity after the answer the page this open reads holds.
             case.server.sessions =
-                """{"total":1,"sessions":[{"id":"s1","title":"Mail","preview":"","source":"telegram","message_count":2,"started_at":1.0,"last_active":900.0,"unread":1,"last_read_at":0}]}"""
+                """{"total":1,"sessions":[{"id":"s1","title":"Mail","preview":"","source":"telegram","message_count":1,"started_at":1.0,"last_active":900.0,"unread":1,"last_read_at":0}]}"""
+            case.server.messages = """{"session_id":"s1","messages":[{"id":7,"role":"assistant","content":"the seen answer","timestamp":10.0}]}"""
             val profile = profile("fast-open-newer", case)
             val model = case.start(profile)
+            // Arm the producer list before the open: a mark made during the load is added to it.
+            val marks = model.readProducers
             await(case, model, "the chat in the sidebar") { model.sidebar.value.chats.any { it.id == "s1" } }
             assertThat(model.sidebar.value.chats.single { it.id == "s1" }.unread).isTrue()
 
@@ -130,12 +143,12 @@ class FastOpenCallersTest {
             }
             repeat(4) { case.onMain { }; runBlocking { delay(25) } }
 
-            // The page the screen shows names less activity than the sidebar: nothing is cleared,
-            // nothing is kept as read on the phone, and no read-now mark reaches the server.
+            // Newer activity keeps the mark and the notification, yet the exact answer the page showed
+            // is still recorded: the cut names what was seen, never less, and never the newer answer.
             assertThat(model.sidebar.value.chats.single { it.id == "s1" }.unread).isTrue()
+            assertThat(marks).isNotEmpty()
+            assertThat(runBlocking { case.container.reads.of(profile.id)["s1"] }).isEqualTo(10.0)
             assertThat(readMarks(case)).isEqualTo(0)
-            assertThat(model.readProducers).isEmpty()
-            assertThat(runBlocking { case.container.reads.of(profile.id)["s1"] }).isNull()
         }
     }
 }

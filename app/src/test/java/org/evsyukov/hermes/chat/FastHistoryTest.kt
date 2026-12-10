@@ -378,18 +378,36 @@ class FastHistoryTest {
         assertThat(reads).isEmpty()
     }
 
-    /** The whole history without times is on the screen: nothing of it can stay unseen, so it is read. */
+    /**
+     * A whole history written before the server kept times has no answer row that can name when it
+     * was written: it marks nothing, so a later answer can never be hidden under an untimed mark.
+     */
     @Test
-    fun `a whole history without times is read at the chat's activity`() = runBlocking<Unit> {
+    fun `a whole history without times marks nothing read`() = runBlocking<Unit> {
         val reads = CopyOnWriteArrayList<Pair<String, Double>>()
         val backend = PagedChat(total = 8).apply { rows = rows.map(::untimed) }
         val chat = open(serve(backend), onRead = { id, at, _ -> reads += id to at })
 
         chat.settled()
-        withTimeout(10_000) { while (reads.isEmpty()) kotlinx.coroutines.delay(5) }
+        withTimeout(10_000) { while (chat.completedLoadCycles.get() == 0L) kotlinx.coroutines.delay(5) }
 
         assertThat(chat.state.value.hasEarlier).isFalse()
-        assertThat(reads.single()).isEqualTo("s1" to 8.0)
+        assertThat(reads).isEmpty()
+    }
+
+    /** The newest stored answer on the page names the exact cut; activity that is not an answer does not. */
+    @Test
+    fun `a page with a timed answer marks read at that answer's own time`() = runBlocking<Unit> {
+        val reads = CopyOnWriteArrayList<Pair<String, Double>>()
+        val backend = PagedChat(total = 9)
+        val chat = open(serve(backend), onRead = { id, at, _ -> reads += id to at })
+
+        chat.settled()
+        withTimeout(10_000) { while (reads.isEmpty()) kotlinx.coroutines.delay(5) }
+
+        // Row 8 is the newest assistant answer ("a8"); row 9 is the user's next prompt.
+        assertThat(reads.single().first).isEqualTo("s1")
+        assertThat(reads.single().second).isEqualTo(8.0)
     }
 
     /** A row of an older server: the same message without the time it was written. */

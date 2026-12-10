@@ -1,6 +1,5 @@
 package org.evsyukov.hermes.ui
 
-import android.util.Log
 import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -644,36 +643,33 @@ class MainViewModel(
     }
 
     /**
-     * The chat is read now: its row loses the mark, the notification of its answer goes, and the
-     * phone remembers the activity it showed. The server is told too, where its route accepts a
-     * chat of its own process; a refusal leaves the phone's mark in charge. [lastActive] is the
-     * newest activity the page on the screen accounts for: a chat the sidebar knows to have gone
-     * past it keeps its mark and its notification until a page that holds that answer is shown.
+     * The chat is read up to [readAnswerAt], the exact write time of the newest stored answer the
+     * screen displayed. The phone records that cut first, even when a newer answer is known: a more
+     * recent page can then raise it without the older cut being lost. The sidebar mark and the answer's
+     * notification go only when nothing newer than the cut is known — a known newer answer, or, when
+     * no answer time is known yet, later activity of the chat. The server is not told: its read route
+     * stamps the mutation's own time, which could hide an answer written while the request travelled.
      */
-    private fun markRead(id: String, lastActive: Double, origin: WorkOwner, connection: Connection) {
+    private fun markRead(id: String, readAnswerAt: Double, origin: WorkOwner, connection: Connection) {
         val profileId = origin.profileId
         val wanted = {
             container.connection.value === connection && container.lifetime.holds(profileId, origin.generation)
         }
-        val admitted = container.lifetime.publish(origin) {
-            if (!wanted()) false else {
-                // The sidebar may know of an answer written after the page the screen showed: the
-                // mark names what the user saw, so newer known activity keeps the chat unread and
-                // its notification in the shade until a page that holds it is on the screen.
-                val known = _sidebar.value.chats.firstOrNull { it.id == id }
-                if (known != null && known.lastActive > lastActive) false else {
-                    container.turns.read(id)
-                    _sidebar.update { state -> state.copy(chats = state.chats.map { if (it.id == id) it.copy(unread = false) else it }) }
-                    true
-                }
-            }
-        } == true
-        if (!admitted) return
         val write = viewModelScope.launch {
-            container.lifetime.withOwner(origin) { container.reads.markRead(profileId, id, lastActive, wanted) }
+            container.lifetime.withOwner(origin) { container.reads.markRead(profileId, id, readAnswerAt, wanted) }
             if (!wanted()) return@launch
-            runCatching { connection.session.chatFor(origin).mutate(id, unread = false) }
-                .onFailure { e -> if (e is CancellationException) throw e else Log.d(TAG, "Read state of $id not sent", e) }
+            val answers = container.reads.answers(profileId)
+            container.lifetime.publish(origin) {
+                if (!wanted()) return@publish
+                // A look that found an answer names it exactly; without one, the chat's activity is
+                // all the phone has, and it keeps the mark rather than clear an answer it has not seen.
+                val answer = answers[id]
+                val known = _sidebar.value.chats.firstOrNull { it.id == id }
+                val newer = if (answer != null) answer > readAnswerAt else known != null && known.lastActive > readAnswerAt
+                if (newer) return@publish
+                container.turns.read(id)
+                _sidebar.update { state -> state.copy(chats = state.chats.map { if (it.id == id) it.copy(unread = false) else it }) }
+            }
         }
         observedreadProducers?.add(write)
     }

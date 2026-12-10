@@ -128,6 +128,10 @@ class HiddenChatTest {
 
     private fun answer(state: ChatState) = state.items.lastOrNull() as? ChatItem.Assistant
 
+    /** The committed answer row's own time from the fake's store: the only cut a read may name. */
+    private fun lastAnswerTime(): Double =
+        Regex("\"role\":\"assistant\".*?\"timestamp\":([0-9.]+)").findAll(gateway.storedHistory()).last().groupValues[1].toDouble()
+
     private suspend fun ChatController.until(timeoutMillis: Long = 5_000, condition: (ChatState) -> Boolean): ChatState =
         withTimeout(timeoutMillis) { state.first(condition) }
 
@@ -140,8 +144,8 @@ class HiddenChatTest {
         chat.until { answer(it)?.text == "Hello" && !it.loading }
         gateway.delta(" there")
         chat.until { answer(it)?.text == "Hello there" }
-        // Opening the chat read it; what follows is about the answers that come after.
-        withTimeout(5_000) { while (reads.isEmpty()) delay(10) }
+        // Opening mid-turn shows no stored answer yet, so it names no read cut; what follows is
+        // about the answers that come after.
         reads.clear()
         return chat
     }
@@ -222,7 +226,7 @@ class HiddenChatTest {
             withTimeout(10_000) { reached.await() }
             store.setTokens(home.id, org.evsyukov.hermes.data.auth.Tokens("fresh-queued-owner"))
             val fresh = store.authority.owner(home.id)
-            gateway.activity(17.0)
+            gateway.storeAnswer(17.0, "fresh answer")
             chat.reload()
             release.complete(Unit)
             withTimeout(10_000) { handled.await() }
@@ -391,52 +395,41 @@ class HiddenChatTest {
         }
     }
 
-    private suspend fun pendingReadOwners(old: Double, fresh: Double, lateStale: Boolean = false) {
+    /**
+     * Two hidden loads of a page with a real timed answer: the first under a retired owner, the
+     * second under the current one. Only the current owner's exact answer cut may be told.
+     */
+    private suspend fun pendingReadOwners(old: Double, fresh: Double) {
         gateway.connect()
-        gateway.activity(old)
-        if (lateStale) gateway.start("old accepted turn")
+        gateway.rewriteAnswer(old, "old answer")
         val chat = chat(visible = false)
         awaitLoad(chat)
         val first = chat.loadCompletion
         assertThat(reads).isEmpty()
-        val stale = if (lateStale) server.holdSummary() else null
-        try {
-            if (stale != null) {
-                gateway.activity(old)
-                gateway.complete()
-                assertThat(stale.entered.await(10, java.util.concurrent.TimeUnit.SECONDS)).isTrue()
-            }
-            store.setTokens(home.id, org.evsyukov.hermes.data.auth.Tokens("fresh-hidden-token"))
-            val freshOwner = store.authority.owner(home.id)
-            gateway.activity(fresh)
-            chat.reload()
-            awaitLoad(chat, first)
-            stale?.release?.countDown()
-            withTimeout(10_000) { chat.continuationProducers.toList().forEach { it.join() } }
-            chat.setVisible(true)
-            assertThat(reads.toList()).containsExactly("s1" to fresh)
-            assertThat(readOwners.toList()).containsExactly(freshOwner)
-        } finally {
-            stale?.release?.countDown()
-        }
+        store.setTokens(home.id, org.evsyukov.hermes.data.auth.Tokens("fresh-hidden-token"))
+        val freshOwner = store.authority.owner(home.id)
+        gateway.rewriteAnswer(fresh, "fresh answer")
+        chat.reload()
+        awaitLoad(chat, first)
+        withTimeout(10_000) { chat.continuationProducers.toList().forEach { it.join() } }
+        chat.setVisible(true)
+        assertThat(reads.toList()).containsExactly("s1" to fresh)
+        assertThat(readOwners.toList()).containsExactly(freshOwner)
     }
 
-    @Test fun `E fresh lower hidden read replaces stale higher owner`() = runBlocking<Unit> {
+    @Test fun `E fresh lower hidden read replaces a retired owner`() = runBlocking<Unit> {
         pendingReadOwners(100.0, 20.0)
     }
-    @Test fun `E equal hidden read replaces stale owner`() = runBlocking<Unit> {
+    @Test fun `E equal hidden read replaces a retired owner`() = runBlocking<Unit> {
         pendingReadOwners(20.0, 20.0)
-    }
-    @Test fun `E late stale usage cannot displace fresh hidden pair`() = runBlocking<Unit> {
-        pendingReadOwners(100.0, 20.0, lateStale = true)
     }
     @Test fun `E same owner hidden reads preserve their maximum`() = runBlocking<Unit> {
         gateway.connect()
-        gateway.activity(100.0)
+        gateway.rewriteAnswer(100.0, "first answer")
         val chat = chat(visible = false)
         awaitLoad(chat)
         val first = chat.loadCompletion
-        gateway.activity(20.0)
+        gateway.rewriteAnswer(20.0, "second answer")
         chat.reload()
         awaitLoad(chat, first)
         chat.setVisible(true)
@@ -485,7 +478,12 @@ class HiddenChatTest {
         assertThat(chat.working.usage!!.input).isEqualTo(333)
         chat.setVisible(true)
         assertThat(answer(chat.state.value)!!.text).contains("fresh current answer")
-        assertThat(reads.last()).isEqualTo("s1" to gateway.lastActive)
+        // A live-only acknowledgement does not stamp the turn; the exact stored answer does.
+        assertThat(reads).isEmpty()
+        val prior = chat.loadCompletion
+        chat.reload()
+        awaitLoad(chat, prior)
+        assertThat(reads.last()).isEqualTo("s1" to lastAnswerTime())
     }
 
     @Test
@@ -586,13 +584,16 @@ class HiddenChatTest {
 
         chat.setVisible(true)
         val back = chat.state.value
-        withTimeout(5_000) { while (reads.isEmpty()) delay(10) }
-
         assertThat(back.running).isFalse()
         assertThat(answer(back)!!.text).isEqualTo("Hello there done")
         assertThat(answer(back)!!.streaming).isFalse()
         assertThat(back.items.count { it is ChatItem.Assistant }).isEqualTo(1)
-        assertThat(reads.last()).isEqualTo("s1" to gateway.lastActive)
+        // The live turn alone names no stored cut; the page that holds it does.
+        assertThat(reads).isEmpty()
+        val prior = chat.loadCompletion
+        chat.reload()
+        awaitLoad(chat, prior)
+        assertThat(reads.last()).isEqualTo("s1" to lastAnswerTime())
     }
 
     @Test
@@ -711,8 +712,6 @@ class HiddenChatTest {
 
         chat.setVisible(true)
         val back = chat.state.value
-        withTimeout(5_000) { while (reads.isEmpty()) delay(10) }
-
         assertThat(answer(back)!!.text).isEqualTo("Hello there lost after")
         assertThat(back.items.count { it is ChatItem.Assistant }).isEqualTo(1)
         assertThat(back.questions.single().id).isEqualTo("r1")
