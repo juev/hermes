@@ -50,10 +50,9 @@ jobs:
           for i in $(seq 1 "${RUNS}"); do
             echo "=== run $i of $RUNS ==="
             if ./gradlew --console=plain --no-build-cache --no-configuration-cache \
-                 :app:cleanTestDebugUnitTest :app:testDebugUnitTest --tests "*DeliveryStatusTest" --tests "*GatewaySocketTest" \
+                 :app:cleanTestDebugUnitTest :app:testDebugUnitTest --tests "*ConnectionDropStressTest*" \
                  > "run-$i.log" 2>&1; then
               echo "run $i: passed"
-              cp -r app/build/test-results/testDebugUnitTest results/
             else
               echo "run $i: FAILED"
               grep -n -A6 "FAILED" "run-$i.log" | head -60
@@ -81,5 +80,4 @@ jobs:
           path: |
             run-*.log
             failed/
-            results/*.xml
           if-no-files-found: warn

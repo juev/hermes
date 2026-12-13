@@ -1,0 +1,78 @@
+# Mobile reconnect: Dashboard chat (#207)
+
+## Transport decision
+
+The baseline is Android `v0.1.0-rc27` (`8face420`). The upstream comparison is a
+source review of Hermes Agent 1.0.3 (`0d114645`), not a claim about the version or
+route on the reporting device.
+
+Keep `session.resume` and `prompt.submit` on Dashboard `/api/ws`. Re-read the same
+chat's stored rows with HTTP `GET /api/sessions/{id}/messages` (`ChatApi.recentHistory`).
+HTTP alone cannot supply an in-flight prefix or reattach the live session. Dashboard
+has no corresponding HTTP prompt handler in the reviewed routers
+(`hermes_cli/web_routers/{chat_ws,sessions}.py`).
+
+The separate API Server can replay a `/v1/runs` admission with an `Idempotency-Key`
+(`gateway/platforms/api_server_runs.py`). It is not a fallback for a Dashboard
+submission: it uses a different API, and session authority refuses ordinary `gui`
+targets (`gateway/session_api_turn.py`, foreign-surface check). An HTTP replacement
+would need same-session admission, shared receipt identity and live catch-up on the
+server. A legacy Dashboard can reject `submission_id` before admission; only that
+explicit rejection justifies the existing compatibility retry. Never replay a lost
+receipt or infer delivery from matching text in history.
+
+## Lost acknowledgement
+
+`DeliveryStatusTest` uses the production socket and controller against a loopback
+MockWebServer. Its peer records the first prompt and exposes the stored answer over
+HTTP, then closes before acknowledging `prompt.submit`. The old waiter is deliberately
+held until the new connection has rejoined. The clock starts when the test signals
+network availability via `checkAlive()` after observing DISCONNECTED. The next
+message and reply use that same open chat. Times are cumulative milliseconds from
+`System.nanoTime()` on GitHub-hosted runners (JDK 21, Robolectric API 36, OkHttp 5.5.0).
+
+| App code / run | Counted socket | Rejoin + history | Next reply | Original message |
+| --- | ---: | ---: | ---: | --- |
+| [Baseline, tests only](https://github.com/juev/hermes/actions/runs/49131568716) | 8 | 66 | 99 | `SENDING` |
+| [Local delivery fix](https://github.com/juev/hermes/actions/runs/49132161794) | 14 | 70 | 118 | `UNKNOWN` |
+
+One observation per revision, not a speed comparison. Both runs accepted each
+prompt exactly once. The failure was the status update: publishing an old socket's
+result was correctly forbidden, but the local row was also left pending. A late
+failure can settle that row under its original owner and observation ticket without
+changing the replacement turn. The fixture cannot prove real mobile-network latency.
+
+## Queue blocked after reconnection
+
+The production controller, HTTP fixture and `LiveGateway` model the same open chat.
+After an acknowledged first submission, the second stays queued until an explicit
+idle snapshot. The [pre-fix run](https://github.com/juev/hermes/actions/runs/49132735921)
+received no second submission within the 4 s observation window in each case.
+The [fixed run](https://github.com/juev/hermes/actions/runs/49133230928) received
+both in order, once each. Cumulative time from synthetic reconnect to next reply:
+
+| Case | Before | After (one sample) |
+| --- | --- | ---: |
+| Start and completion missed | Rejoined idle, still awaiting start | 67 ms |
+| Session no longer listed | No second join, still running locally | 55 ms |
+| Resume deadline | No usable join, still running locally | 53 ms |
+
+The last two cases also miss start and completion. The injected RPC timeout is
+1 ms, **not** the production 120 s deadline. The retry is for resume only, once
+on the same transport. A second timeout can require a later reconnect; a cancelled
+controller or changed authorization cannot continue its old work. These tests
+measure controller recovery, not radio transitions or model latency. The socket
+test simulates consecutive availability notifications on silent connections; it
+does not change Android's default network.
+
+## Device verification still required
+
+Use a disposable chat over direct Dashboard access, without a proxy or embedded
+Tailscale. Record app build, Android and server versions, route and elapsed times,
+not hostnames, credentials, message contents or session identifiers. Keep the same
+chat open. Try a short outage during send, repeated outages, Wi-Fi to cellular and
+back, and a connection that stays open without passing traffic. For each case time
+from restored reachability through reconnect and rejoin to a **new** reply. Check
+the server transcript for a single turn per submission. Interrupt a stream and
+compare the complete answer to stored history. Keep an ambiguous send distinct from
+a definite failure; inspect history before any deliberate resend.
