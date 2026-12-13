@@ -62,11 +62,11 @@ abstract class ResponseDao {
         deleteResponse(server, request)
     }
 
-    @Query("SELECT COALESCE(SUM(size), 0) FROM responses")
+    @Query("SELECT COALESCE(SUM(size), 0) FROM responses WHERE request NOT GLOB 'history:*'")
     abstract suspend fun total(): Long
 
     /** The responses from the least recently used on. */
-    @Query("SELECT server, request, size FROM responses ORDER BY used, request")
+    @Query("SELECT server, request, size FROM responses WHERE request NOT GLOB 'history:*' ORDER BY used, request")
     abstract suspend fun byUse(): List<ResponseSize>
 
     @Query("DELETE FROM parts WHERE server = :server AND request LIKE :prefix || '%' ESCAPE '\\'")
@@ -83,10 +83,13 @@ abstract class ResponseDao {
         deleteResponsesLike(server, escaped)
     }
 
-    @Query("DELETE FROM parts")
+    @Query("SELECT text FROM parts WHERE server = :server AND part = 0 AND substr(request, 1, length(:prefix)) = :prefix")
+    abstract suspend fun savedHeaders(server: String, prefix: String): List<String>
+
+    @Query("DELETE FROM parts WHERE request NOT GLOB 'history:*'")
     protected abstract suspend fun deleteAllParts()
 
-    @Query("DELETE FROM responses")
+    @Query("DELETE FROM responses WHERE request NOT GLOB 'history:*'")
     protected abstract suspend fun deleteAllResponses()
 
     @Transaction
@@ -101,8 +104,8 @@ abstract class CacheDatabase : RoomDatabase() {
     abstract fun responses(): ResponseDao
 
     companion object {
-        /** The cache can always be refilled from the server, so a new schema simply starts it empty. */
+        /** This database also holds saved conversations. Schema changes require a migration. */
         fun open(context: Context): CacheDatabase =
-            Room.databaseBuilder(context, CacheDatabase::class.java, "cache.db").fallbackToDestructiveMigration(dropAllTables = true).build()
+            Room.databaseBuilder(context, CacheDatabase::class.java, "cache.db").build()
     }
 }

@@ -1,5 +1,10 @@
 package org.evsyukov.hermes.data.server
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.evsyukov.hermes.chat.ObservationTicket
+import org.evsyukov.hermes.data.remote.ChatSummary
+import org.evsyukov.hermes.data.remote.HistoryPage
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -87,6 +92,53 @@ class ServerSession(
      */
     fun chatFor(owner: WorkOwner): ChatApi = ChatApi(http, reads.ownedBy(owner), cachedReads?.ownedBy(owner), owner)
 
+    // The process generation fences writes, but is not a stable identity across restarts.
+    private fun historyPrefix(owner: WorkOwner): String {
+        val account = authority.credentials(profile.id, owner.generation)
+        return "history:" + kotlinx.serialization.json.buildJsonArray {
+            add(JsonPrimitive(observationServer))
+            add(JsonPrimitive(account?.provider))
+            add(JsonPrimitive(account?.userId))
+        } + ":"
+    }
+
+    internal suspend fun savedChats(owner: WorkOwner): List<ChatSummary> = withContext(Dispatchers.IO) {
+        authority.withOwner(owner) {
+            if (keepsLocalData && owner.profileId == profile.id) cache?.savedChats(profile.id, historyPrefix(owner)) else null
+        }.orEmpty()
+    }
+
+    internal suspend fun savedHistory(owner: WorkOwner, id: String) = withContext(Dispatchers.IO) {
+        authority.withOwner(owner) {
+            if (keepsLocalData && owner.profileId == profile.id) cache?.saved(profile.id, historyPrefix(owner) + id) else null
+        }
+    }
+
+    /** Serialize the merge with deletion, late close/turn responses and other controllers. */
+    internal suspend fun retainHistory(
+        owner: WorkOwner, ticket: ObservationTicket, id: String, page: HistoryPage,
+        summary: ChatSummary? = null, wanted: () -> Boolean = { true },
+    ): HistoryPage = withContext(Dispatchers.IO) {
+        if (cache == null || owner.profileId != profile.id || page.session != null && page.session != id) return@withContext page
+        authority.withOwner(owner) {
+            if (!keepsLocalData || !observations.valid(ticket, id) || !wanted()) return@withOwner page
+            val key = historyPrefix(owner) + id
+            val old = cache.saved(profile.id, key)
+            val merged = page.including(old?.second)
+            if (merged.rows.isEmpty()) return@withOwner merged
+            val detail = summary?.takeIf { it.id == id } ?: old?.first ?: ChatSummary(
+                id, "", merged.rows.firstOrNull { !it.hidden && it.role == "user" }?.text.orEmpty().take(100),
+                "", null, merged.rows.first().timestamp, merged.rows.last().timestamp, merged.rows.size,
+                pinned = false, archived = false, active = false,
+            )
+            val header = detail.copy(title = detail.title.take(1024), preview = detail.preview.take(1024), active = false)
+            if (wanted() && (old == null || old.first != header || old.second != merged.copy(receiptRows = emptyList()))) {
+                cache.save(profile.id, key, header, merged)
+            }
+            merged
+        } ?: page
+    }
+
     /** Stops this session from writing to the phone's cache: its server is leaving. */
     fun retireLocalData() {
         keepsLocalData = false
@@ -107,6 +159,7 @@ class ServerSession(
                 catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
                 catch (error: Exception) { val first = failure; if (first == null) failure = error else if (first !== error) first.addSuppressed(error) }
             }
+            obligation { cache?.drop(profile.id, historyPrefix(owner) + id, wanted) }
             obligation { cache?.drop(profile.id, cacheKey("api/sessions/$id", emptyMap()), wanted) }
             obligation { cache?.forget(profile.id, "api/sessions/$id/", wanted) }
             obligation { if (wanted()) observations.clearAdmitted(profile.id, observationServer, id) }

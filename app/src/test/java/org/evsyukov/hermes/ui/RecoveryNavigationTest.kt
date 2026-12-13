@@ -282,6 +282,33 @@ class RecoveryNavigationTest {
     }
 
     @Test
+    fun `a cold offline launch opens a saved conversation without the response cache`() {
+        val profile = profile("saved", "Offline", server(RecoveryDispatcher(failing = true)))
+        beforeModel = { app ->
+            val session = current(app).session
+            val owner = session.owner()
+            val ticket = session.observations.capture(owner.profileId, session.observationServer, "s1")
+            val message = org.evsyukov.hermes.data.remote.ChatApi.message(kotlinx.serialization.json.buildJsonObject {
+                put("id", kotlinx.serialization.json.JsonPrimitive(1))
+                put("role", kotlinx.serialization.json.JsonPrimitive("user"))
+                put("content", kotlinx.serialization.json.JsonPrimitive("Offline transcript"))
+            })
+            runBlocking {
+                session.retainHistory(owner, ticket, "s1", org.evsyukov.hermes.data.remote.HistoryPage(listOf(message), "s1", null))
+                app.responses.clear()
+            }
+        }
+        start(listOf(profile), profile.id)
+        show()
+        waitForText(context.getString(R.string.setup_offline_title))
+        waitForText("Offline transcript")
+        compose.onNodeWithText("Offline transcript").performClick()
+        compose.waitUntil(15_000) { viewModel?.chat?.value?.state?.value?.items?.singleOrNull()?.key == "u1" }
+        waitForText(context.getString(R.string.chat_reconnecting))
+        waitForText("Offline transcript")
+    }
+
+    @Test
     fun `an offline server reaches settings and another saved server`() {
         val dispatcherA = RecoveryDispatcher(failing = true)
         val dispatcherB = RecoveryDispatcher()

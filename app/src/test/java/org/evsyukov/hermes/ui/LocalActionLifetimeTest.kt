@@ -3848,6 +3848,7 @@ class LocalActionLifetimeTest {
         override suspend fun touch(server: String, request: String, used: Long) = delegate.touch(server, request, used)
         override suspend fun total() = delegate.total()
         override suspend fun byUse() = delegate.byUse()
+        override suspend fun savedHeaders(server: String, prefix: String) = delegate.savedHeaders(server, prefix)
         override suspend fun put(response: CachedResponse, parts: List<String>) = delegate.put(response, parts)
         override suspend fun delete(server: String, request: String) = delegate.delete(server, request)
         override suspend fun clear() = delegate.clear()

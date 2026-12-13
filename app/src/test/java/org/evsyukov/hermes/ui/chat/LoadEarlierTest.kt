@@ -1,18 +1,13 @@
 package org.evsyukov.hermes.ui.chat
 
 import android.app.Application
-import androidx.compose.ui.test.assertHasClickAction
-import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasScrollToIndexAction
-import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
-import androidx.compose.ui.unit.dp
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -21,9 +16,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.job
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockWebServer
 import okhttp3.OkHttpClient
 import org.evsyukov.hermes.AppStrings
@@ -44,11 +36,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 
-/**
- * The messages before the ones on the screen are one target above the oldest row: reachable with a
- * finger and with a screen reader, saying what it does, and a page that could not be read keeps the
- * transcript as it is and offers the same target again.
- */
+/** A reader can scroll straight to the first message without a separate paging action. */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [36], qualifiers = "w411dp-h891dp", application = Application::class)
 class LoadEarlierTest {
@@ -85,50 +73,14 @@ class LoadEarlierTest {
         openLocal = {}, onShown = { controller, visible -> controller.setVisible(visible) }, draft = draft,
     )
 
-    private fun show() {
+    @Test
+    fun `scrolling reaches the first message without a load button`() {
         compose.setContent { HermesTheme { Screen(ChatDraft()) } }
-        runBlocking { withTimeout(10_000) { chat.state.first { !it.loading && it.items.size == 50 } } }
-        compose.waitForIdle()
-    }
-
-    private fun scrollToEarlier() = compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("load-earlier"))
-
-    @Test
-    fun `the earlier messages target loads the page above the oldest message`() {
-        show()
-        scrollToEarlier()
-
-        compose.onNodeWithTag("load-earlier").assertIsDisplayed().assertHasClickAction().assertHeightIsAtLeast(48.dp)
-        assertThat(backend.requests).hasSize(1)
-
-        compose.onNodeWithTag("load-earlier").performClick()
-
-        compose.waitUntil(10_000) { chat.state.value.items.size == 100 }
-        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("m21"))
-        compose.onNodeWithText("m21").assertIsDisplayed()
-        assertThat(chat.state.value.items.map { it.key }.distinct()).hasSize(100)
-    }
-
-    @Test
-    fun `a page that failed keeps the transcript and offers the target again`() {
-        show()
-        backend.failure = 500
-        scrollToEarlier()
-
-        compose.onNodeWithTag("load-earlier").performClick()
-
-        compose.waitUntil(10_000) { chat.state.value.earlierError != null }
-        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("m119"))
-        compose.onNodeWithText("m119").assertIsDisplayed()
-        scrollToEarlier()
-        compose.onNodeWithTag("load-earlier-failed").assertIsDisplayed()
-        compose.onNodeWithTag("load-earlier").assertHasClickAction()
-
-        backend.failure = null
-        compose.onNodeWithTag("load-earlier").performClick()
-
-        compose.waitUntil(10_000) { chat.state.value.items.size == 100 }
-        assertThat(chat.state.value.earlierError).isNull()
+        compose.waitUntil(10_000) { chat.state.value.items.size == 120 }
+        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("m1"))
+        compose.onNodeWithText("m1").assertIsDisplayed()
+        compose.onNodeWithTag("load-earlier").assertDoesNotExist()
+        assertThat(chat.state.value.items.map { it.key }.distinct()).hasSize(120)
     }
 
     private object PlainCipher : TokenCipher {

@@ -40,9 +40,12 @@ jobs:
       - name: Test native guards
         run: python3 -B -m unittest discover -s scripts/tests -v
       - run: ./scripts/build-tailnet.sh
-      - name: Exercise the saved-history regression on its own
-        timeout-minutes: 8
-        run: ./gradlew --no-daemon --console=plain --no-build-cache :app:testDebugUnitTest --tests '*FastHistoryTest.a long chat is filled automatically*'
+      - name: Check saved history and offline access
+        timeout-minutes: 10
+        run: |
+          ./gradlew --no-daemon --console=plain --no-build-cache :app:testDebugUnitTest \
+            --tests '*FastHistoryTest' --tests '*HistoryPagingTest' --tests '*LoadEarlierTest' \
+            --tests '*EarlierOnlyPageTest' --tests '*RecoveryNavigationTest.a cold offline launch*'
       - run: ./gradlew assembleDebug testDebugUnitTest lintDebug assembleRelease
       - name: Validate native APKs
         run: |

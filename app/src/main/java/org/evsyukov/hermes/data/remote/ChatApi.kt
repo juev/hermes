@@ -1,5 +1,7 @@
 package org.evsyukov.hermes.data.remote
 
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -15,6 +17,7 @@ import java.io.IOException
 import java.util.UUID
 
 /** A chat as the list in the sidebar shows it; [id] is the stored id the REST routes take. */
+@Serializable
 data class ChatSummary(
     val id: String,
     val title: String,
@@ -51,21 +54,39 @@ data class ChatSummary(
  * token the model read, cached ones too; [costUsd] is null when the server knows no price for the
  * model, and [included] says the provider bills by subscription, not per token.
  */
+@Serializable
 data class SessionUsage(val input: Long, val output: Long, val costUsd: Double?, val included: Boolean)
 
+@Serializable
 data class HistoryPage(
     val rows: List<StoredMessage>,
     val session: String?,
     val profile: String?,
-    val receiptRows: List<StoredMessage> = rows,
+    @Transient val receiptRows: List<StoredMessage> = rows,
     /** Whether the server may hold rows older than [rows]. */
     val hasEarlier: Boolean = false,
-)
+    /** Last row of a complete saved prefix when more than one new page arrived. */
+    val completeThrough: Long? = null,
+) {
+    /** Saved rows are display data, never fresh receipts or offsets into a changed server page. */
+    internal fun including(saved: HistoryPage?): HistoryPage {
+        if (saved == null || session != saved.session || profile != saved.profile || saved.rows.isEmpty()) return this
+        if (rows.isEmpty()) return saved.copy(receiptRows = emptyList())
+        if (rows.any { it.rowId <= 0 } || saved.rows.any { it.rowId <= 0 }) return this
+        val through = if (saved.hasEarlier) saved.completeThrough else saved.rows.last().rowId
+        val missing = hasEarlier && (through == null || rows.first().rowId > through ||
+            saved.rows.none { it.rowId == rows.first().rowId })
+        val merged = saved.rows.associateByTo(sortedMapOf()) { it.rowId }
+        rows.associateByTo(merged) { it.rowId }
+        return copy(rows = merged.values.toList(), hasEarlier = missing, completeThrough = through.takeIf { missing })
+    }
+}
 
 /** A hit of the full-text search with the matching piece of text. */
 data class SearchHit(val chat: ChatSummary, val snippet: String, val role: String?)
 
 /** A message of the history as `GET /api/sessions/{id}/messages` stores it. */
+@Serializable
 data class StoredMessage(
     val rowId: Long,
     val role: String,
@@ -79,6 +100,7 @@ data class StoredMessage(
     val images: List<String>,
 )
 
+@Serializable
 data class ToolCallInfo(val id: String, val name: String, val arguments: String)
 
 class ChatPage(val chats: List<ChatSummary>, val total: Int)

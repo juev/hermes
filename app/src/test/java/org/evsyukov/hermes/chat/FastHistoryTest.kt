@@ -58,7 +58,7 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
     /** Every history request as it came, path and query. */
     val requests = CopyOnWriteArrayList<String>()
 
-    /** Held for the next history request: [Gate.arrived] opens when it comes, the answer waits for [Gate.release]. */
+    /** Held for the next earlier-page request: [Gate.arrived] opens when it comes, the answer waits for [Gate.release]. */
     private val gate = AtomicReference<Gate?>()
 
     class Gate {
@@ -66,7 +66,7 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
         val release = CountDownLatch(1)
     }
 
-    fun holdNext() = Gate().also { gate.set(it) }
+    fun holdEarlier() = Gate().also { gate.set(it) }
 
     /** Answers the next history request with a server error from now on, until cleared. */
     @Volatile
@@ -100,7 +100,7 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
         }
         if (path != "/api/sessions/$id/messages") return MockResponse.Builder().code(404).build()
         requests += "$path?${url.encodedQuery}"
-        gate.getAndSet(null)?.let { held ->
+        if (url.queryParameter("offset") != null) gate.getAndSet(null)?.let { held ->
             held.arrived.countDown()
             held.release.await(10, TimeUnit.SECONDS)
         }
@@ -140,11 +140,7 @@ internal class RestGateway : GatewayChannel {
     override fun respond(id: String, result: JsonElement?, error: String?) = Unit
 }
 
-/**
- * An open reads one bounded newest page of the chat and nothing older; earlier messages come only
- * when the reader asks for them, in order and without gaps, and a page that cannot be joined to what
- * is on the screen is reported without taking the transcript away.
- */
+/** Opening shows the newest page first and fills in missing rows without a tap. */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [36], application = Application::class)
 class FastHistoryTest {
@@ -213,8 +209,36 @@ class FastHistoryTest {
     }
 
     @Test
-    fun `an open reads one bounded newest page and shows a reply after raw row 500`() = runBlocking<Unit> {
+    fun `overlap a gap and a short refresh never remove saved rows or invent receipts`() = runBlocking<Unit> {
+        val backend = PagedChat(total = 60)
+        val server = serve(backend)
+        val chat = open(server)
+        withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 60 } }
+        backend.rows = (1..135).map(backend::row)
+        chat.reload()
+        val full = withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 135 } }
+        assertThat(full.items.map { it.key }.distinct()).hasSize(135)
+        assertThat(backend.requests).hasSize(4)
+        backend.rows = backend.rows.takeLast(3)
+        chat.refreshHistory()
+        val refreshed = withTimeout(10_000) { chat.state.first { it.historyRefresh > 0 } }
+        assertThat(refreshed.items).isEqualTo(full.items)
+        val session = checkNotNull(lastSession)
+        val owner = session.owner()
+        val saved = checkNotNull(session.savedHistory(owner, "s1")).second
+        assertThat(saved.rows.map { it.rowId }).containsExactlyElementsIn(1L..135L).inOrder()
+        assertThat(saved.receiptRows).isEmpty()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        session.forgetChat("s1", owner)
+        session.retainHistory(owner, ticket, "s1", saved)
+        assertThat(session.savedHistory(owner, "s1")).isNull()
+        assertThat(session.savedChats(owner)).isEmpty()
+    }
+
+    @Test
+    fun `an open starts with one bounded newest page and shows a reply after raw row 500`() = runBlocking<Unit> {
         val backend = PagedChat(total = 520)
+        val held = backend.holdEarlier()
         val server = serve(backend)
         val chat = open(server)
 
@@ -223,59 +247,39 @@ class FastHistoryTest {
         assertThat(state.items.filterIsInstance<ChatItem.Assistant>().last().text).isEqualTo("the late answer")
         assertThat(state.items.first().key).isEqualTo("u471")
         assertThat(state.hasEarlier).isTrue()
-        assertThat(backend.requests).hasSize(1)
-        assertThat(backend.requests.single()).contains("limit=50")
-        assertThat(backend.requests.single()).contains("order=latest")
-        assertThat(backend.requests.single()).doesNotContain("offset=")
+        assertThat(backend.requests.first()).contains("limit=50")
+        assertThat(backend.requests.first()).contains("order=latest")
+        assertThat(backend.requests.first()).doesNotContain("offset=")
+        held.release.countDown()
+        withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 520 } }
     }
 
     @Test
-    fun `an open, a reload and a close never ask for the whole history`() = runBlocking<Unit> {
-        val backend = PagedChat(total = 520)
-        val server = serve(backend)
-        val chat = open(server)
-        chat.settled()
-        val opened = chat.state.value.storedHistory
-
-        chat.reload()
-        awaitRequests(server, 2, backend)
-        withTimeout(10_000) { chat.state.first { it.storedHistory !== opened } }
-        // Closed for real here, so the fixture does not close it a second time.
-        chats.remove(chat)
-        chat.close()
-        awaitRequests(server, 3, backend)
-
-        assertThat(backend.requests).hasSize(3)
-        backend.requests.forEach { request ->
-            assertThat(request).contains("order=latest")
-            assertThat(request).doesNotContain("order=oldest")
-            assertThat(request).doesNotContain("limit=500")
-        }
-    }
-
-    @Test
-    fun `older messages load only on demand, in order, without gaps or duplicates`() = runBlocking<Unit> {
+    fun `a reload and a close ask only for the newest page after automatic backfill`() = runBlocking<Unit> {
         val backend = PagedChat(total = 120)
         val server = serve(backend)
         val chat = open(server)
-        chat.settled()
-        assertThat(backend.requests).hasSize(1)
-
-        chat.loadEarlier()
-        withTimeout(10_000) { chat.state.first { !it.earlierLoading && it.items.size == 100 } }
-        assertThat(chat.state.value.hasEarlier).isTrue()
-        chat.loadEarlier()
-        withTimeout(10_000) { chat.state.first { !it.earlierLoading && it.items.size == 120 } }
-
-        val state = chat.state.value
-        assertThat(state.hasEarlier).isFalse()
+        val state = withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 120 } }
         assertThat(state.earlierError).isNull()
-        assertThat(state.items.map { it.key }.distinct()).hasSize(120)
-        assertThat(state.items.map { it.key }.take(3)).containsExactly("u1", "a2", "u3").inOrder()
         assertThat(backend.requests).hasSize(3)
         assertThat(backend.requests[1]).contains("limit=51")
         assertThat(backend.requests[1]).contains("offset=49")
         assertThat(backend.requests[2]).contains("offset=99")
+
+        backend.rows += listOf(backend.row(121), backend.row(122))
+        chat.reload()
+        val refreshed = withTimeout(10_000) { chat.state.first { !it.loading && it.items.size == 122 } }
+        assertThat(refreshed.items.map { it.key }.distinct()).hasSize(122)
+        assertThat(refreshed.hasEarlier).isFalse()
+        chats.remove(chat)
+        chat.close()
+        awaitRequests(server, 5, backend)
+        assertThat(backend.requests).hasSize(5)
+        backend.requests.takeLast(2).forEach { request ->
+            assertThat(request).contains("order=latest")
+            assertThat(request).contains("limit=50")
+            assertThat(request).doesNotContain("offset=")
+        }
     }
 
     @Test
@@ -286,9 +290,10 @@ class FastHistoryTest {
                 this[70] = """{"id":71,"role":"assistant","content":"joined answer","timestamp":71}"""
             }
         }
+        val held = backend.holdEarlier()
         val chat = open(serve(backend))
         assertThat(chat.settled().storedHistory?.map { it.key }).contains("a71")
-        chat.loadEarlier()
+        held.release.countDown()
         val state = withTimeout(10_000) { chat.state.first { it.storedHistory?.any { item -> item.key == "a70" } == true } }
         val assistant = state.items.filterIsInstance<ChatItem.Assistant>().single { it.key == "a70" }
         assertThat(assistant.parts).containsExactly(Part.Reasoning("joined reasoning"), Part.Text("joined answer")).inOrder()
@@ -299,42 +304,36 @@ class FastHistoryTest {
     fun `a history that moved under an earlier page is reported and the transcript stays`() = runBlocking<Unit> {
         val backend = PagedChat(total = 120)
         val server = serve(backend)
+        val held = backend.holdEarlier()
         val chat = open(server)
         val shown = chat.settled()
 
         backend.renumber(from = 1000)
-        chat.loadEarlier()
+        held.release.countDown()
         val failed = withTimeout(10_000) { chat.state.first { !it.earlierLoading && it.earlierError != null } }
 
         assertThat(failed.items).isEqualTo(shown.items)
         assertThat(failed.earlierError).isNotEmpty()
-        // The page is still offered, so the failure left the reader with a way on.
         assertThat(failed.hasEarlier).isTrue()
-
         backend.rows = (1..120).map(backend::row)
-        chat.loadEarlier()
-        withTimeout(10_000) { chat.state.first { !it.earlierLoading && it.earlierError == null && it.items.size == 100 } }
-        assertThat(chat.state.value.items.map { it.key }.distinct()).hasSize(100)
+        chat.reload()
+        withTimeout(10_000) { chat.state.first { !it.earlierLoading && it.earlierError == null && it.items.size == 120 } }
+        assertThat(chat.state.value.items.map { it.key }.distinct()).hasSize(120)
     }
 
     @Test
-    fun `an earlier page answered after a newer load is dropped`() = runBlocking<Unit> {
+    fun `a delayed earlier page cannot overwrite a newer load`() = runBlocking<Unit> {
         val backend = PagedChat(total = 120)
-        val server = serve(backend)
-        val chat = open(server)
-        chat.settled()
-        val page = backend.holdNext()
-        chat.loadEarlier()
+        val page = backend.holdEarlier()
+        val chat = open(serve(backend))
+        val jobs = chat.continuationProducers
         check(page.arrived.await(10, TimeUnit.SECONDS)) { "The earlier page was not asked for" }
-
-        val before = chat.state.value.storedHistory
+        backend.rows += listOf(backend.row(121), backend.row(122))
         chat.reload()
-        withTimeout(10_000) { chat.state.first { it.storedHistory !== before } }
+        withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 122 } }
         page.release.countDown()
-        // Long enough for the released answer to arrive and be dropped.
-        kotlinx.coroutines.delay(300)
-
-        assertThat(chat.state.value.items).hasSize(50)
+        withTimeout(10_000) { jobs.toList().forEach { it.join() } }
+        assertThat(chat.state.value.items.last().key).isEqualTo("a122")
         assertThat(chat.state.value.earlierError).isNull()
         assertThat(chat.state.value.earlierLoading).isFalse()
     }
@@ -349,7 +348,6 @@ class FastHistoryTest {
 
         assertThat(state.error).isNotNull()
         assertThat(state.hasEarlier).isFalse()
-        chat.loadEarlier()
         // Nothing was read, so there is nothing to page: no request goes out for it.
         assertThat(backend.requests).hasSize(1)
     }
@@ -393,7 +391,7 @@ class FastHistoryTest {
         chat.settled()
         withTimeout(10_000) { while (chat.completedLoadCycles.get() == 0L) kotlinx.coroutines.delay(5) }
 
-        assertThat(chat.state.value.hasEarlier).isTrue()
+        withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 120 } }
         assertThat(reads).isEmpty()
     }
 
