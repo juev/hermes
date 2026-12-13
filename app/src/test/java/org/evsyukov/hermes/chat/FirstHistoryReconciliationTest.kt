@@ -226,6 +226,12 @@ class FirstHistoryReconciliationTest {
         backend.ackRelease.countDown()
         withTimeout(10_000) { submitted.receive() }
         assertThat(backend.completed.get()).isEqualTo(before + 1)
+        if (!after && identical) {
+            // Force the newer warm read to reach disk before the older open response arrives.
+            withTimeout(5_000) {
+                while (session.savedHistory(session.owner(), "s1") == null) kotlinx.coroutines.delay(5)
+            }
+        }
         backend.release.countDown()
         withTimeout(10_000) { load.await() }
         val answers = current.state.value.items.filterIsInstance<ChatItem.Assistant>()

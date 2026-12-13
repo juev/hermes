@@ -75,6 +75,7 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
     /** What the detail route of the chat answers; null serves a plain summary. */
     @Volatile
     var summary: String? = null
+    @Volatile var detailGate: Gate? = null
 
     fun row(rowId: Int): String {
         val text = when {
@@ -96,6 +97,7 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
         val path = url.encodedPath
         if (path == "/api/sessions/$id/mutation-snapshot") return json("{}")
         if (path == "/api/sessions/$id") {
+            detailGate?.let { it.arrived.countDown(); check(it.release.await(10, TimeUnit.SECONDS)) }
             return json(summary ?: """{"id": "$id", "title": "Long chat", "last_active": ${total.toDouble()}}""")
         }
         if (path != "/api/sessions/$id/messages") return MockResponse.Builder().code(404).build()
@@ -128,6 +130,7 @@ internal class RestGateway : GatewayChannel {
     override val transport: StateFlow<Long> = MutableStateFlow(1L)
 
     var holdLookup: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+    var holdResume: kotlinx.coroutines.CompletableDeferred<Unit>? = null
 
     /** Every method the chat asked for, in order. */
     val methods = CopyOnWriteArrayList<String>()
@@ -135,6 +138,7 @@ internal class RestGateway : GatewayChannel {
     override suspend fun call(method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
         methods += method
         if (method == "session.active_list") holdLookup?.await()
+        if (method == "session.resume") holdResume?.await()
         if (method == "session.resume") return JsonObject(mapOf("session_id" to kotlinx.serialization.json.JsonPrimitive("live")))
         return JsonObject(emptyMap())
     }
@@ -298,12 +302,73 @@ class FastHistoryTest {
         val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
         session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
         assertThat(session.savedChats(owner)).hasSize(1)
+        val oldKey = session.historyPrefix(owner) + "s1"
+        assertThat(db.responses().parts(PROFILE, oldKey)).isNotEmpty()
         store.authority.beforeCleanupAdmission = { _, _ -> store.setTokens(PROFILE, tokens) }
         try {
             session.signOut(PROFILE, owner)
             val fresh = session(server)
             assertThat(fresh.savedChats(fresh.owner())).isEmpty()
+            assertThat(db.responses().parts(PROFILE, oldKey)).isEmpty()
         } finally { store.authority.beforeCleanupAdmission = null }
+    }
+
+    @Test
+    fun `a late detail updates offline metadata without delaying backfill`() = runBlocking<Unit> {
+        val gate = PagedChat.Gate()
+        val backend = PagedChat(120).apply { detailGate = gate }
+        val chat = open(serve(backend))
+        try {
+            assertThat(gate.arrived.await(5, TimeUnit.SECONDS)).isTrue()
+            withTimeout(5_000) { chat.state.first { it.items.size == 120 } }
+        } finally { gate.release.countDown() }
+        withTimeout(10_000) { chat.loadCompletion!!.await() }
+        val session = checkNotNull(lastSession)
+        val saved = checkNotNull(session.savedHistory(session.owner(), "s1"))
+        assertThat(saved.second.rows).hasSize(120)
+        assertThat(saved.first.title).isEqualTo("Long chat")
+    }
+
+    @Test
+    fun `a revoked account cannot bind a delayed live response`() = runBlocking<Unit> {
+        val server = serve(PagedChat(4).apply { summary = """{"id":"s1","is_active":true}""" })
+        val session = session(server)
+        val store = checkNotNull(lastStore)
+        store.setTokens(PROFILE, org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "first"))
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val gateway = RestGateway().apply { holdResume = gate }
+        val chat = open(server, gateway)
+        val bound = kotlinx.coroutines.CompletableDeferred<Unit>()
+        chat.afterLiveBound = { bound.complete(Unit) }
+        try {
+            withTimeout(10_000) {
+                chat.state.first { it.items.size == 4 }
+                while ("session.resume" !in gateway.methods) kotlinx.coroutines.delay(5)
+            }
+            store.authority.commitRefresh(store, PROFILE, session.owner().generation, null)
+        } finally { gate.complete(Unit) }
+        withTimeout(10_000) { chat.loadCompletion!!.await() }
+        assertThat(bound.isCompleted).isFalse()
+        assertThat(chat.state.value.items).isEmpty()
+    }
+
+    @Test
+    fun `undo removes a locally submitted turn after it reached disk`() = runBlocking<Unit> {
+        val backend = PagedChat(2)
+        val gateway = RestGateway()
+        val chat = open(serve(backend), gateway)
+        chat.settled()
+        chat.send("m3", emptyList())
+        withTimeout(10_000) { while ("prompt.submit" !in gateway.methods) kotlinx.coroutines.delay(5) }
+        val session = checkNotNull(lastSession)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        backend.rows += listOf(backend.row(3), backend.row(4))
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows).hasSize(4)
+        chat.editLast("edited")
+        withTimeout(10_000) { while (gateway.methods.count { it == "prompt.submit" } < 2) kotlinx.coroutines.delay(5) }
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows?.map { it.rowId }).containsExactly(1L, 2L).inOrder()
     }
 
     @Test

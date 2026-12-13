@@ -1671,6 +1671,10 @@ class LocalActionLifetimeTest {
             assertThat(hold.entered.await(10, TimeUnit.SECONDS)).isTrue()
             container.servers.setTokens(alpha.id, Tokens("replacement-access"))
             container.reads.markRead(alpha.id, "shared", 88.0)
+            val renewed = session.owner()
+            alphaServer.messageBodies = mapOf("shared" to """{"messages":[{"id":1,"role":"user","content":"old"},{"id":2,"role":"assistant","content":"late"}]}""")
+            session.retainHistory(renewed, ticket, "shared", session.chatFor(renewed).recentHistory("shared"))
+            assertThat(session.savedHistory(renewed, "shared")?.second?.rows).hasSize(2)
             cache.write(alpha.id, "api/sessions/shared/messages", "fresh A bytes")
             hold.release.countDown()
             withTimeout(10_000) { deletion.join() }
