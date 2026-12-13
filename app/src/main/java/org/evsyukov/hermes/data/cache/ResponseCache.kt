@@ -48,6 +48,12 @@ class ResponseCache(
     internal suspend fun savedChats(server: String, prefix: String): List<ChatSummary> =
         dao.savedHeaders(server, prefix).map { HermesJson.decodeFromString<ChatSummary>(it) }.sortedByDescending { it.lastActive }
 
+    // A new login can supersede profile-wide cleanup, but never owns the retired namespace.
+    internal suspend fun forgetRetiredHistory(server: String, historyId: String) {
+        val prefix = "history:$historyId:"
+        if (dao.savedHeaders(server, prefix).isNotEmpty()) dao.deleteStarting(server, prefix)
+    }
+
     internal suspend fun saved(server: String, key: String): Pair<ChatSummary, HistoryPage>? {
         val parts = dao.parts(server, key)
         if (parts.isEmpty()) return null

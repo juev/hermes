@@ -94,13 +94,15 @@ class ServerSession(
 
     // The process generation fences writes, but is not a stable identity across restarts.
     internal val credentialChanges get() = authority.credentialChanges
+    internal fun historyAccount(owner: WorkOwner) = authority.credentials(profile.id, owner.generation)?.let { it.provider to it.userId }
+
     internal fun historyPrefix(owner: WorkOwner): String {
-        val account = authority.credentials(profile.id, owner.generation)
-        return "history:" + kotlinx.serialization.json.buildJsonArray {
-            add(JsonPrimitive(authority.historyId(profile.id)))
+        val account = historyAccount(owner)
+        return "history:${authority.historyId(profile.id)}:" + kotlinx.serialization.json.buildJsonArray {
+            add(JsonPrimitive(account != null))
             add(JsonPrimitive(observationServer))
-            add(JsonPrimitive(account?.provider))
-            add(JsonPrimitive(account?.userId))
+            add(JsonPrimitive(account?.first))
+            add(JsonPrimitive(account?.second))
         } + ":"
     }
 
@@ -166,7 +168,6 @@ class ServerSession(
             if (holds(owner) && currentHistory(owner, id, page) && wanted() &&
                 (old == null || old.first != header || old.second != merged.copy(receiptRows = emptyList(), requestScope = null))) {
                 cache.save(profile.id, key, header, merged)
-                authority.historyWriters[profile.id to key] = owner.generation
             }
             merged
         }
@@ -185,12 +186,9 @@ class ServerSession(
     // An acknowledged DELETE still owns the old snapshot even after a same-account login.
     internal suspend fun forgetHistory(owner: WorkOwner, scope: String) = authority.withHistory {
         val key = scope.substringAfter(':')
-        val writer = authority.historyWriters[profile.id to key]
-        if (owner.profileId == profile.id && (writer == null || writer <= owner.generation) &&
-            scope == "${authority.historyVersion(profile.id, key)}:$key") {
+        if (owner.profileId == profile.id && scope == "${authority.historyVersion(profile.id, key)}:$key") {
             authority.invalidateHistory(profile.id, key)
             cache?.drop(profile.id, key)
-            authority.historyWriters.remove(profile.id to key)
         }
     }
 
@@ -283,6 +281,7 @@ class ServerSession(
      */
     suspend fun signOut(profileId: String, expected: WorkOwner = owner(), clearDrafts: () -> Unit = {}, clearReads: suspend () -> Unit = {}): NativeResult {
         if (profileId != profile.id) return NativeResult.Rejected
+        val historyId = authority.historyId(profile.id)
         val result = authority.retireAndClear(store, profile.id, expected)
         if (result !is NativeResult.Applied) return result
         var failure: Exception? = result.cleanupError
@@ -301,6 +300,9 @@ class ServerSession(
             obligation(clearReads)
             obligation { clearDrafts() }
             true
+        }
+        if (cleaned == null) obligation {
+            authority.withHistory { cache?.forgetRetiredHistory(profile.id, historyId) }
         }
         return result.copy(cleanupError = failure, cleanupSuperseded = cleaned == null)
     }

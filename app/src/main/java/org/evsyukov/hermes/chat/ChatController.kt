@@ -205,10 +205,12 @@ class ChatController(
     private val observationRecoveryTicket = checkNotNull(initialWork.observationTicket)
     @Volatile private var lastWork: Work? = null
     @Volatile private var draftWork: Work? = null
-    private fun holds(owner: WorkOwner) = wanted() && session.holds(owner)
+    private val initialAccount = session.historyAccount(initialWork.owner)
+    private fun accountMatches(owner: WorkOwner) = owner != initialWork.owner || session.historyAccount(owner) == initialAccount
+    private fun holds(owner: WorkOwner) = wanted() && session.holds(owner) && accountMatches(owner)
     private fun <T> publish(owner: WorkOwner, block: () -> T): T? = session.publish(owner) {
         val origin = workContext.get()
-        if (wanted() && (origin == null || origin.owner != owner || publicationEligible(origin))) block() else null
+        if (wanted() && accountMatches(owner) && (origin == null || origin.owner != owner || publicationEligible(origin))) block() else null
     }
     /** Test-only capture boundary, outside publication/controller monitors; null in production. */
     @Volatile internal var afterPublicRootCaptured: ((String) -> Unit)? = null
@@ -436,14 +438,17 @@ class ChatController(
      */
     private var visiblePage: HistoryPage? = null
     private var rewriteAfter: Long? = null
-    private val initialAccount = session.historyPrefix(initialWork.owner)
 
-    private fun clearRevokedHistory() = synchronized(lock) {
-        earlierEpoch.incrementAndGet()
-        observedHistory = null
-        visiblePage = null
-        historyShown = false
-        edit { ChatState(storedId = it.storedId) }
+    private fun clearRevokedHistory() = session.publish(initialWork.owner) {
+        if (!accountMatches(initialWork.owner)) synchronized(lock) {
+            earlierEpoch.incrementAndGet()
+            observedHistory = null
+            visiblePage = null
+            historyShown = false
+            streamed.clear()
+            invalidateJoin()
+            editNow(false) { ChatState(storedId = it.storedId) }
+        }
     }
 
     /**
@@ -595,11 +600,7 @@ class ChatController(
         observationRecovery = launchOwned(initialWork) { restoreObservations(initialWork.owner, initialWork.chat.orEmpty()) }
         jobs += observationRecovery
         jobs += scope.launch {
-            session.credentialChanges.collect {
-                publish(initialWork.owner) {
-                    if (initialAccount != session.historyPrefix(initialWork.owner)) clearRevokedHistory()
-                }
-            }
+            session.credentialChanges.collect { clearRevokedHistory() }
         }
         jobs += scope.launch { socket.events.collect(::onEvent) }
         jobs += scope.launch { socket.requests.collect(::onRequest) }
@@ -815,6 +816,7 @@ class ChatController(
         try {
             withContext(workContext.asContextElement(origin)) { performLoadBody(origin) }
         } finally {
+            clearRevokedHistory()
             completed.complete(Unit)
         }
     }
@@ -872,14 +874,15 @@ class ChatController(
                         if (historyScope != session.historyScope(owner, id)) return@async null
                         val shown = recent.including(saved?.second)
                         showRecent(owner, id, historyScope, shown, beforeHistory, pageRevision)
-                        val page = retain(origin, id, recent, saved?.second, if (head.isCompleted) head.await().getOrNull() else null)
+                        val detail = if (head.isCompleted) head.await().getOrNull() else null
+                        retain(origin, id, recent, detail)
                         publish(owner) { synchronized(lock) {
                             if (!closed && visiblePage === shown && historyScope == session.historyScope(owner, id)) {
-                                visiblePage = page
-                                fillHistory(origin, recent, page)
+                                fillHistory(origin, recent, shown)
                             }
                         } }
-                        page
+                        if (detail == null) head.await().getOrNull()?.let { retain(origin, id, recent, it) }
+                        shown
                     }
                 } else null
                 val summary = head.await().getOrElse { if (it is CancellationException) throw it; null }
@@ -935,13 +938,10 @@ class ChatController(
                 val read = history.await()
                 (read.exceptionOrNull() as? CancellationException)?.let { throw it }
                 if (!holds(owner)) return@coroutineScope
-                if (initialAccount != session.historyPrefix(owner) && owner == initialWork.owner) {
-                    publish(owner) { clearRevokedHistory() }
-                    return@coroutineScope
-                }
                 if (read.isSuccess) {
                     val recent = read.getOrThrow()
-                    val initial = earlyPage ?: retain(origin, id, recent, saved?.second, summary)
+                    if (earlyPage == null) retain(origin, id, recent, summary)
+                    val initial = earlyPage ?: recent.including(saved?.second)
                     publish(owner) { synchronized(lock) {
                         if (historyScope != session.historyScope(owner, id)) {
                             edit { it.copy(loading = false) }
@@ -1171,7 +1171,8 @@ class ChatController(
                 failure = error.message ?: strings.get(R.string.chat_earlier_failed)
             }
             if (!current()) return@launchOwned
-            val combined = retain(origin, id, page, shown, wanted = ::current)
+            retain(origin, id, page, wanted = ::current)
+            val combined = page.including(shown)
             publish(origin.owner) {
                 synchronized(lock) {
                     if (!current() || visiblePage !== shown) return@synchronized
@@ -1186,16 +1187,17 @@ class ChatController(
         }
     }
 
+    // A concurrent warm read can already contain the live answer. Only merge it on disk.
     private suspend fun retain(
-        origin: Work, id: String, page: HistoryPage, shown: HistoryPage?,
-        summary: ChatSummary? = null, wanted: () -> Boolean = { !closed },
-    ): HistoryPage = try {
-        session.retainHistory(origin.owner, origin.observationTicket ?: observationRecoveryTicket, id, page, summary, wanted)
-    } catch (cancel: CancellationException) {
-        throw cancel
-    } catch (_: Exception) {
-        edit(flush = false) { it.copy(error = strings.get(R.string.chat_local_unsaved)) }
-        page.including(shown)
+        origin: Work, id: String, page: HistoryPage, summary: ChatSummary? = null, wanted: () -> Boolean = { !closed },
+    ) {
+        try {
+            session.retainHistory(origin.owner, origin.observationTicket ?: observationRecoveryTicket, id, page, summary, wanted)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            edit(flush = false) { it.copy(error = strings.get(R.string.chat_local_unsaved)) }
+        }
     }
 
     /**
@@ -1666,6 +1668,8 @@ class ChatController(
             if (text.isBlank() && attachments.isEmpty()) return@withRoot
             val sendId = sends.begin()
             val key = "local$localNamespace:${keys.incrementAndGet()}"
+            // A local turn has no server id yet. Never undo an identical prompt before this send.
+            rewriteAfter = visiblePage?.rows?.lastOrNull()?.rowId ?: 0L
             val shown = attachments.map { Attachment(it.name, it.name, it.image) }
             edit { it.copy(items = it.items + ChatItem.User(key, text, shown, delivery = Delivery.SENDING, time = nowSeconds()), running = true, error = null) }
             val localUser = _state.value.items.last() as ChatItem.User

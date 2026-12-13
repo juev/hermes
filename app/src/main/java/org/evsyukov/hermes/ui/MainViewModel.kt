@@ -904,6 +904,7 @@ class MainViewModel(
     private suspend fun executeRemoval(target: ServerProfile, owner: WorkOwner, route: Screen?, memory: ChatDraftMemory?): Boolean {
         return viewModelScope.async {
             if (!container.lifetime.holds(owner.profileId, owner.generation)) return@async false
+            val historyId = container.lifetime.historyId(target.id)
             val applied = when (val removed = container.servers.remove(target.id, owner)) {
                 is NativeResult.Applied -> removed
                 NativeResult.Rejected -> return@async false
@@ -936,6 +937,15 @@ class MainViewModel(
                 try { container.drafts.forgetCaptured(target.id, memory) }
                 catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) { cleanupFailed = true }
+            }
+            if (cleaned == null) {
+                try {
+                    container.lifetime.withHistory { container.responses.forgetRetiredHistory(target.id, historyId) }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    return@async false
+                }
             }
             if (cleaned != null && cleanupFailed) {
                 container.lifetime.publishRemoval(applied.owner) {

@@ -62,7 +62,6 @@ class ProfileLifetime private constructor(private val backing: Any) {
     // Rotate in the credential edit, before a new sign-in can supersede deferred Room cleanup.
     private val historyIds = ConcurrentHashMap<String, String>()
     internal fun historyId(profile: String) = historyIds[profile].orEmpty()
-    internal val historyWriters = ConcurrentHashMap<Pair<String, String>, Long>()
     private val historyGate = Mutex()
     internal suspend fun <T> withHistory(block: suspend () -> T): T = historyGate.withLock { block() }
 
