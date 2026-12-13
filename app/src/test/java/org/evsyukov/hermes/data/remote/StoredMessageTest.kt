@@ -31,6 +31,50 @@ class StoredMessageTest {
         }
     }
 
+    private val header = "[Your active task list was preserved across context compression]"
+    private val snapshot = "$header\n- [>] check. Check output (in_progress)\n\n" +
+        "[Skills pruned during compression — reload before acting on these tasks]\nReload instructions"
+    private val closed = "$snapshot\n[End of preserved task list]"
+
+    private fun user(text: String) = ChatApi.message(buildJsonObject {
+        put("id", 7); put("role", "user"); put("content", text)
+    })
+
+    @Test
+    fun `compression snapshots with or without a footer never create a user bubble`() {
+        for (text in listOf(snapshot, closed, "$header\n- [ ] next. Check (pending)")) {
+            val row = user(text)
+            assertThat(row.hidden).isTrue()
+            assertThat(transcriptOf(listOf(row))).isEmpty()
+        }
+    }
+
+    @Test
+    fun `a folded snapshot is excluded from both display and resend without losing the next turn`() {
+        for ((raw, expected) in listOf(
+            "first\n\n$snapshot" to "first",
+            "first\n\n$closed\n\n    next" to "first\n\n    next",
+            "$closed\n\nnext" to "next",
+        )) {
+            val item = transcriptOf(listOf(user(raw))).single() as ChatItem.User
+            assertThat(item.text).isEqualTo(expected)
+            assertThat(item.sent).isEqualTo(expected)
+            assertThat(item.rowId).isEqualTo(7L)
+        }
+    }
+
+    @Test
+    fun `mentions and quoted examples are not compression notices`() {
+        for (text in listOf("Explain $header", "$header\nWhat is this?", "```\n$closed\n```")) {
+            assertThat(user(text).text).isEqualTo(text)
+            assertThat(user(text).hidden).isFalse()
+        }
+        val steer = ChatApi.message(buildJsonObject {
+            put("role", "user"); put("display_kind", "steer"); put("display_content", closed)
+        })
+        assertThat((transcriptOf(listOf(steer)).single() as ChatItem.User).text).isEqualTo(closed)
+    }
+
     @Test
     fun `a user message that only starts with a bracket stays`() {
         assertThat(message("""{"id":1,"role":"user","content":"[черновик] посмотри текст"}""").hidden).isFalse()
