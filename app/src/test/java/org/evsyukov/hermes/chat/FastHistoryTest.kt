@@ -127,11 +127,15 @@ internal class RestGateway : GatewayChannel {
     override val connections: StateFlow<Int> = MutableStateFlow(1)
     override val transport: StateFlow<Long> = MutableStateFlow(1L)
 
+    var holdLookup: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
     /** Every method the chat asked for, in order. */
     val methods = CopyOnWriteArrayList<String>()
 
     override suspend fun call(method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
         methods += method
+        if (method == "session.active_list") holdLookup?.await()
+        if (method == "session.resume") return JsonObject(mapOf("session_id" to kotlinx.serialization.json.JsonPrimitive("live")))
         return JsonObject(emptyMap())
     }
 
@@ -206,6 +210,136 @@ class FastHistoryTest {
         val reopened = open(server)
         val offline = withTimeout(10_000) { reopened.state.first { !it.loading && it.error != null } }
         assertThat(offline.items.map { it.key }).containsExactlyElementsIn(keys).inOrder()
+    }
+
+    @Test
+    fun `a late complete snapshot cannot certify a disconnected newer tail`() = runBlocking<Unit> {
+        val backend = PagedChat(250)
+        val session = session(serve(backend))
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        val api = session.chatFor(owner)
+        val all = api.history("s1")
+        val tail = api.recentHistory("s1")
+        session.retainHistory(owner, ticket, "s1", tail)
+        val late = session.retainHistory(owner, ticket, "s1", all.copy(rows = all.rows.take(120)))
+        assertThat(late.hasEarlier).isTrue()
+        assertThat(tail.including(late).hasEarlier).isTrue()
+        val chat = open(wire)
+        withTimeout(10_000) { chat.state.first { !it.loading && !it.hasEarlier } }
+        assertThat(chat.state.value.items).hasSize(250)
+    }
+
+    @Test
+    fun `a held live lookup does not delay local history or automatic backfill`() = runBlocking<Unit> {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val gateway = RestGateway().apply { holdLookup = gate }
+        val chat = open(serve(PagedChat(120)), gateway)
+        try {
+            withTimeout(10_000) {
+                chat.state.first { it.items.isNotEmpty() }
+                while ("session.active_list" !in gateway.methods) kotlinx.coroutines.delay(5)
+            }
+            kotlinx.coroutines.withTimeoutOrNull(3000) { chat.state.first { it.items.size == 120 } }
+            assertThat(chat.state.value.items).hasSize(120)
+            val session = checkNotNull(lastSession)
+            assertThat(session.savedHistory(session.owner(), "s1")?.second?.rows).hasSize(120)
+        } finally { gate.complete(Unit) }
+    }
+
+    @Test
+    fun `a successful edit retires only the undone turn on disk`() = runBlocking<Unit> {
+        val gateway = RestGateway()
+        val chat = open(serve(PagedChat(4)), gateway)
+        chat.settled()
+        chat.editLast("revision")
+        withTimeout(10_000) { while ("prompt.submit" !in gateway.methods) kotlinx.coroutines.delay(5) }
+        val session = checkNotNull(lastSession)
+        val saved = session.savedHistory(session.owner(), "s1")
+        assertThat(saved?.second?.rows?.map { it.rowId }).containsExactly(1L, 2L).inOrder()
+    }
+
+    @Test
+    fun `authorization loss cannot rebind a pending history to anonymous storage`() = runBlocking<Unit> {
+        val server = serve(PagedChat(4))
+        val session = session(server)
+        val store = checkNotNull(lastStore)
+        store.setTokens(PROFILE, org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "first"))
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        val page = session.chatFor(owner).recentHistory("s1")
+        store.authority.commitRefresh(store, PROFILE, owner.generation, null)
+        session.retainHistory(owner, ticket, "s1", page)
+        assertThat(session.savedChats(owner)).isEmpty()
+    }
+
+    @Test
+    fun `a replacement endpoint cannot display the old cached transcript`() = runBlocking<Unit> {
+        val session = session(serve(PagedChat(4)))
+        val producers = cache.producers
+        session.chatFor(session.owner()).recentHistory("s1")
+        producers.toList().forEach { it.join() }
+        assertThat(cache.read(PROFILE, pageKey)).isNotNull()
+        val other = session(null)
+        checkNotNull(lastStore).save(other.profile)
+        val failed = open(null).settled()
+        assertThat(failed.error).isNotNull()
+        assertThat(failed.items).isEmpty()
+    }
+
+    @Test
+    fun `sign out removes history before a new login can supersede cleanup`() = runBlocking<Unit> {
+        val server = serve(PagedChat(3))
+        val session = session(server)
+        val store = checkNotNull(lastStore)
+        val tokens = org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "same")
+        store.setTokens(PROFILE, tokens)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        assertThat(session.savedChats(owner)).hasSize(1)
+        store.authority.beforeCleanupAdmission = { _, _ -> store.setTokens(PROFILE, tokens) }
+        try {
+            session.signOut(PROFILE, owner)
+            val fresh = session(server)
+            assertThat(fresh.savedChats(fresh.owner())).isEmpty()
+        } finally { store.authority.beforeCleanupAdmission = null }
+    }
+
+    @Test
+    fun `disk history survives a restart and eviction but not sign out`() = runBlocking<Unit> {
+        val backend = PagedChat(total = 3)
+        val server = serve(backend)
+        val first = session(server)
+        val profile = first.profile
+        val store = checkNotNull(lastStore)
+        val owner = first.owner()
+        val ticket = first.observations.capture(PROFILE, first.observationServer, "s1")
+        val page = first.chatFor(owner).recentHistory("s1")
+        val name = "saved-history-test.db"
+        fun database() = Room.databaseBuilder(context, CacheDatabase::class.java, name).build()
+        fun onDisk(db: CacheDatabase, target: ServerProfile = profile) =
+            ServerSession(target, first.client, store, strings, ResponseCache(db.responses(), scope, { 0L }))
+        try {
+            val initial = database()
+            try {
+                onDisk(initial).retainHistory(owner, ticket, "s1", page)
+                val responses = ResponseCache(initial.responses(), scope, { 0L })
+                responses.write(PROFILE, "discard", "temporary")
+                assertThat(responses.read(PROFILE, "discard")).isNull()
+                responses.clear()
+            } finally { initial.close() }
+            val reopened = database()
+            try {
+                val session = onDisk(reopened)
+                assertThat(session.savedHistory(owner, "s1")?.second?.rows).isEqualTo(page.rows)
+                val other = onDisk(reopened, profile.copy(baseUrl = "https://other.example.org"))
+                assertThat(other.savedChats(owner)).isEmpty()
+                assertThat(other.savedHistory(owner, "s1")).isNull()
+                assertThat(session.signOut(PROFILE, owner)).isInstanceOf(org.evsyukov.hermes.data.server.NativeResult.Applied::class.java)
+                assertThat(onDisk(reopened).savedChats(session.owner())).isEmpty()
+            } finally { reopened.close() }
+        } finally { context.deleteDatabase(name) }
     }
 
     @Test
