@@ -909,11 +909,15 @@ class ChatController(
                 // chat would open on its history alone and the tools and answer of the running turn
                 // would never arrive.
                 val since = heardLive.get()
-                val lookup = if (summary?.active == true) null else liveSession(id)
+                // A turn may have ended and disappeared from the live list during the outage.
+                // Only a fresh resume can confirm idle and release this chat's queued messages.
+                val recovering = liveOwner == owner && validJoin() == 0L &&
+                    (_state.value.running || followUps.entries.value.isNotEmpty())
+                val lookup = if (recovering || summary?.active == true) null else liveSession(id)
                 val live = lookup?.getOrNull()
                 // Live nowhere the gateway knows: none of the chat's questions can still wait for an answer.
                 if (summary != null && lookup?.isSuccess == true && live == null) closeUnlisted(emptySet(), since)
-                val joined = if (summary?.active == true || live != null) {
+                val joined = if (recovering || summary?.active == true || live != null) {
                     runCatching {
                         joining.withLock {
                             // A join over the connection the socket is on now needs no other; one over a
@@ -922,7 +926,14 @@ class ChatController(
                                 null
                             } else {
                                 val generationAtStart = socket.connections.value
-                                val joinAnswer = resume(id, owner)
+                                val joinAnswer = try {
+                                    resume(id, owner)
+                                } catch (timeout: TimeoutCancellationException) {
+                                    currentCoroutineContext().ensureActive()
+                                    if (!recovering || closed) throw timeout
+                                    // Retry the join once, on the original owner and transport. Never replay a prompt.
+                                    resume(id, owner)
+                                }
                                 val generation = if (generationAtStart == 0) socket.connections.value else generationAtStart
                                 bindLoad(joinAnswer)
                                 joinAnswer to generation
@@ -979,9 +990,12 @@ class ChatController(
                 joined?.getOrNull()?.let { (joinAnswer, generation) -> adopt(joinAnswer, id, starting = false, generation) }
                 joined?.exceptionOrNull()?.let { throw it }
             }
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
+            // A local RPC deadline must not cancel the collector of all future reloads.
+            if (e is CancellationException) {
+                currentCoroutineContext().ensureActive()
+                if (e !is TimeoutCancellationException) throw e
+            }
             publish(owner) { edit { it.copy(loading = false, error = e.message) } }
         }
     }
@@ -1591,7 +1605,12 @@ class ChatController(
                 if (!starting && !serverRunning && !sentAfterAsk && !_state.value.running &&
                     !stoppedWhileJoining && !stopping && (result.runningFlag() ?: info?.runningFlag()) == false &&
                     (!bound || joinAnswer.boundRevision == currentEventRevision)
-                ) queueIdleOn = joinAnswer.transport
+                ) {
+                    // A complete turn can pass while offline, including its message.start.
+                    awaitingStart = false
+                    sends.discard(joinAnswer.activity)
+                    queueIdleOn = joinAnswer.transport
+                }
             }
             wakeFollowUps(joinAnswer.owner)
         }
