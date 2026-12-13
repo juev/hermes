@@ -746,6 +746,8 @@ class QuestionChatTest {
     @Test
     fun `a connection that is ready but not yet announced takes no answer until its own join confirms the question`() = runBlocking<Unit> {
         val chat = opened()
+        // A still-finishing load can legitimately rejoin the READY replacement before announce().
+        withTimeout(5_000) { while (chat.completedLoadCycles.get() == 0L) delay(10) }
         chat.asked("r1", "Which file?")
         chat.setVisible(false)
         val published = chat.state.value
