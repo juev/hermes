@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onRoot
 import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -78,6 +79,31 @@ class SidebarSemanticsTest {
     }
 
     private fun row(title: String) = compose.onNode(hasClickAction() and hasText(title))
+
+    @Test
+    fun `a gui chat keeps its badge when the gateway switches to local routing`() {
+        val current = mutableStateOf(chat().copy(source = "gui", createdSource = "desktop"))
+        compose.setContent { HermesTheme { ChatRow(current.value, selected = false, actions) } }
+        row("Mail").assert(hasText("gui"))
+
+        compose.runOnIdle { current.value = current.value.copy(source = "local") }
+
+        row("Mail").assert(hasText("gui"))
+        compose.onNodeWithText("local").assertDoesNotExist()
+    }
+
+    @Test
+    fun `channel badges and local rows without a gui origin keep their source`() {
+        showSidebar(listOf(
+            chat("m", "Room").copy(source = "matrix", createdSource = "matrix"),
+            chat("t", "Group").copy(source = "telegram", createdSource = "telegram"),
+            chat("l", "Legacy").copy(source = "local"),
+        ))
+
+        row("Room").assert(hasText("matrix"))
+        row("Group").assert(hasText("telegram"))
+        row("Legacy").assert(hasText("local"))
+    }
 
     @Test
     fun `the current chat is selected in the real sidebar wiring`() {
