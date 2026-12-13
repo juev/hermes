@@ -62,8 +62,6 @@ import org.evsyukov.hermes.Connection
 import org.evsyukov.hermes.R
 import org.evsyukov.hermes.data.auth.Tokens
 import org.evsyukov.hermes.data.auth.TokenCipher
-import org.evsyukov.hermes.data.server.ProxySettings
-import org.evsyukov.hermes.data.server.ProxyType
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.server.ServerState
 import org.evsyukov.hermes.data.server.ServerStore
@@ -362,21 +360,44 @@ class RecoveryNavigationTest {
     }
 
     @Test
-    fun `switching signed-out servers drops the route and the error of the old one`() {
+    fun `a routed server stays disconnected until confirmed and can then sign in`() = runBlocking<Unit> {
+        val dispatcher = RecoveryDispatcher(signIn = true)
+        val legacy = context.filesDir.resolve("tailnet")
+        legacy.mkdirs()
+        legacy.resolve("node-state").writeText("obsolete")
+        val pending = profile("old", "Old", server(dispatcher)).copy(requiresDirectConfirmation = true)
+        val other = profile("other", "Other", server(RecoveryDispatcher(signIn = true)))
+        val app = start(listOf(other, pending), active = other.id)
+        val vm = requireNotNull(viewModel)
+        awaitAccess(vm, Access.SIGN_IN)
+        show()
+        vm.switchServer(pending.id)
+        awaitGoneServer(app, vm)
+        waitForText(context.getString(R.string.setup_direct_notice))
+        compose.onNodeWithText(context.getString(R.string.setup_server_settings)).performScrollTo().performClick()
+        waitForText(context.getString(R.string.setup_confirm_direct))
+        assertThat(dispatcher.paths).isEmpty()
+        withTimeout(5_000) { await { !legacy.exists() } }
+        compose.onNodeWithText(context.getString(R.string.setup_confirm_direct)).performScrollTo().performClick()
+        awaitProfile(app, pending.id)
+        awaitAccess(vm, Access.SIGN_IN)
+        signIn(vm, current(app), browser(CopyOnWriteArrayList())).await()
+        awaitAccess(vm, Access.OK)
+        assertThat(dispatcher.tokensIssued).isEqualTo(1)
+        assertThat(app.servers.load().active).isEqualTo(pending.copy(requiresDirectConfirmation = false))
+    }
+
+    @Test
+    fun `switching signed-out servers drops the error of the old one`() {
         val dispatcherA = RecoveryDispatcher(signIn = true)
-        val proxy = server(dispatcherA)
-        // The first server signs in inside the app, through its proxy; the second is reached directly.
-        val profileA = ServerProfile(
-            "a", "Alpha", "http://alpha.invalid",
-            ProxySettings(ProxyType.HTTP, proxy.hostName, proxy.port),
-        )
+        val profileA = profile("a", "Alpha", server(dispatcherA))
         val profileB = profile("b", "Beta", server(RecoveryDispatcher(signIn = true)))
         val app = start(listOf(profileA, profileB), active = profileA.id)
 
         show()
 
         waitForText(context.getString(R.string.setup_signin_title, profileA.name))
-        compose.onNodeWithText(context.getString(R.string.setup_signin_inapp_hint)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.setup_signin_browser_hint)).assertIsDisplayed()
 
         // A failed sign-in leaves its error on the screen of the first server.
         dispatcherA.failing = true
@@ -389,7 +410,6 @@ class RecoveryNavigationTest {
         waitForText(context.getString(R.string.setup_signin_title, profileB.name))
 
         compose.onNodeWithText(context.getString(R.string.setup_signin_browser_hint)).assertIsDisplayed()
-        compose.onNodeWithText(context.getString(R.string.setup_signin_inapp_hint)).assertDoesNotExist()
         assertThat(compose.onAllNodes(hasText("500", substring = true)).fetchSemanticsNodes()).isEmpty()
         assertThat(app.connection.value?.session?.profile?.id).isEqualTo(profileB.id)
     }

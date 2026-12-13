@@ -10,7 +10,7 @@ SCRIPT = pathlib.Path(__file__).resolve().parents[1] / 'validate-native-artifact
 spec = importlib.util.spec_from_file_location('native_guard', SCRIPT)
 v = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(v)
-TAIL = 'jni/arm64-v8a/libgojni.so'
+LIBRARY = 'jni/arm64-v8a/libsample.so'
 
 def elf(bits=64, machine=183, endian='<', **changes):
     """Small, clearly synthetic ET_DYN with one in-bounds LOAD."""
@@ -36,7 +36,7 @@ class ArtifactFixture(unittest.TestCase):
 
     def archive(self, entries=None):
         with zipfile.ZipFile(self.path, 'w', compression=zipfile.ZIP_DEFLATED) as z:
-            for name, data in (entries if entries is not None else [(TAIL, elf())]):
+            for name, data in (entries if entries is not None else [(LIBRARY, elf())]):
                 z.writestr(name, data)
         return self.path
 
@@ -62,14 +62,21 @@ class ArtifactTests(ArtifactFixture):
         p = self.root/'input.so'; p.write_bytes(elf())
         self.reject('unsupported input', p)
 
-    def test_tailnet_required_with_other_valid_native(self):
+    def test_valid_library_without_bundled_node(self):
         self.archive([('jni/arm64-v8a/other.so', elf())])
-        self.reject('required tailnet')
+        v.inspect_artifact(self.path, {})
+
+    def test_apk_without_native_libraries(self):
+        self.path = self.root/'test.apk'
+        self.archive([('AndroidManifest.xml', b'manifest'), ('classes.dex', b'dex')])
+        report = {}
+        v.inspect_artifact(self.path, report)
+        self.assertEqual(report['members'], [])
 
     def test_corrupt_truncated_and_duplicate_archive(self):
         self.path.write_bytes(b'PK\x03\x04broken')
         self.reject('ZIP')
-        self.archive([(TAIL, elf()), (TAIL, elf())])
+        self.archive([(LIBRARY, elf()), (LIBRARY, elf())])
         self.reject('duplicate|ambiguous')
         self.archive(); self.path.write_bytes(self.path.read_bytes()[:-8])
         self.reject('ZIP')
@@ -77,7 +84,7 @@ class ArtifactTests(ArtifactFixture):
     def test_every_load_alignment_and_congruence(self):
         for values, text in [({'align':4096}, 'LOAD.*alignment'), ({'align':24576}, 'LOAD.*alignment'), ({'vaddr':1}, 'LOAD.*congruence'), ({'align':32768,'vaddr':16384}, 'LOAD.*congruence'), ({'filesz':121}, 'LOAD.*bounds'), ({'memsz':119}, 'LOAD.*filesz')]:
             with self.subTest(values=values):
-                self.archive([(TAIL,elf(**values))]); self.reject(text)
+                self.archive([(LIBRARY,elf(**values))]); self.reject(text)
 
     def test_malformed_elf_and_table(self):
         valid = elf()
@@ -85,24 +92,24 @@ class ArtifactTests(ArtifactFixture):
         huge = bytearray(valid); struct.pack_into('<Q',huge,32,2**63)
         for data, text in [(b'not elf','ELF'),(valid[:63],'ELF.*header'),(valid[:-1],'program table'),(zero,'LOAD'),(huge,'program table')]:
             with self.subTest(text=text):
-                self.archive([(TAIL,data)]); self.reject(text)
+                self.archive([(LIBRARY,data)]); self.reject(text)
 
     def test_second_load_and_nonload_bounds(self):
         data=bytearray(elf())
         struct.pack_into('<H',data,56,2)
         data.extend(struct.pack('<IIQQQQQQ',1,4,0,0,0,0,0,4096))
-        self.archive([(TAIL,data)]); self.reject('segment 1 LOAD.*alignment')
+        self.archive([(LIBRARY,data)]); self.reject('segment 1 LOAD.*alignment')
         data=bytearray(elf())
         data.extend(bytes(56)); struct.pack_into('<H',data,56,2)
         struct.pack_into('<IIQQQQQQ',data,120,4,4,0,0,0,1,0,4)
-        self.archive([(TAIL,data)]); self.reject('segment 1.*filesz')
+        self.archive([(LIBRARY,data)]); self.reject('segment 1.*filesz')
 
     def test_all_native_entries_abi_class_machine_byteorder(self):
-        for data, name in [(elf(machine=62),TAIL),(elf(32,40),TAIL),(elf(endian='>'),TAIL),(elf(),'jni/unknown/extra.so'),(elf(),'lib/arm64-v8a/extra.so')]:
+        for data, name in [(elf(machine=62),LIBRARY),(elf(32,40),LIBRARY),(elf(endian='>'),LIBRARY),(elf(),'jni/unknown/extra.so'),(elf(),'lib/arm64-v8a/extra.so')]:
             with self.subTest(name=name,data=data[:20]):
-                self.archive([(TAIL,elf()),(name if name != TAIL else 'jni/arm64-v8a/extra.so',data)])
+                self.archive([(LIBRARY,elf()),(name if name != LIBRARY else 'jni/arm64-v8a/extra.so',data)])
                 self.reject('ABI|byte order|native path')
-        self.archive([(TAIL,elf()),('jni/armeabi-v7a/other.so',elf(32,40)),('jni/x86/other.so',elf(32,3)),('jni/x86_64/other.so',elf(64,62))])
+        self.archive([(LIBRARY,elf()),('jni/armeabi-v7a/other.so',elf(32,40)),('jni/x86/other.so',elf(32,3)),('jni/x86_64/other.so',elf(64,62))])
         r={}; v.inspect_artifact(self.path,r); self.assertEqual(len(r['members']),4)
 
 class PackagingTests(ArtifactFixture):
@@ -113,7 +120,7 @@ class PackagingTests(ArtifactFixture):
             def seekable(self): return False
             def seek(self, *args): raise OSError('stream fixture')
         stream = Stream() if descriptor else io.BytesIO()
-        name = 'lib/arm64-v8a/libgojni.so'
+        name = 'lib/arm64-v8a/libsample.so'
         with zipfile.ZipFile(stream,'w') as z:
             info = zipfile.ZipInfo(name)
             info.compress_type = zipfile.ZIP_DEFLATED if compressed else zipfile.ZIP_STORED
@@ -150,11 +157,11 @@ class PackagingTests(ArtifactFixture):
 
     def test_ignored_member_crc_and_finite_budgets(self):
         from unittest.mock import patch
-        self.archive([(TAIL,elf()),('ignored.txt',b'x'*512)])
+        self.archive([(LIBRARY,elf()),('ignored.txt',b'x'*512)])
         for key,limit,text in [('MAX_ARCHIVE',32,'budget|size'),('MAX_MEMBER',256,'budget'),('MAX_TOTAL',512,'aggregate'),('MAX_CENTRAL',16,'budget'),('MAX_MEMBERS',1,'budget'),('MAX_PH',0,'program table'),('MAX_NATIVE',0,'budget')]:
             with self.subTest(key=key), patch.object(v,key,limit): self.reject(text)
         with zipfile.ZipFile(self.path,'w') as z:
-            z.writestr(TAIL,elf()); z.writestr('ignored',b'abc')
+            z.writestr(LIBRARY,elf()); z.writestr('ignored',b'abc')
         with zipfile.ZipFile(self.path) as z: i=z.getinfo('ignored'); off=i.header_offset+30+len(i.filename)
         data=bytearray(self.path.read_bytes()); data[off]^=1; self.path.write_bytes(data); self.reject('CRC')
 
@@ -163,20 +170,20 @@ class PackagingTests(ArtifactFixture):
             with self.subTest(name=name):
                 # NUL is patched after writing because zipfile normalizes it itself.
                 written = name.replace('\x00','X')
-                self.archive([(TAIL,elf()),(written,b'x')])
+                self.archive([(LIBRARY,elf()),(written,b'x')])
                 if '\x00' in name: self.path.write_bytes(self.path.read_bytes().replace(written.encode(),name.encode()))
                 self.reject('ambiguous|traversal')
-        self.archive([(TAIL,elf()),(TAIL.upper(),elf())]); self.reject('duplicate|ambiguous')
+        self.archive([(LIBRARY,elf()),(LIBRARY.upper(),elf())]); self.reject('duplicate|ambiguous')
         self.archive(); data=bytearray(self.path.read_bytes()); struct.pack_into('<H',data,len(data)-12,65535)
         self.path.write_bytes(data); self.reject('ZIP64|split')
 
     def test_file_directory_alias_is_ambiguous(self):
         for entries in [[('assets',b'x'),('assets/file',b'x')],[('assets/file',b'x'),('ASSETS',b'x')]]:
-            self.archive([(TAIL,elf()),*entries]); self.reject('ambiguous')
+            self.archive([(LIBRARY,elf()),*entries]); self.reject('ambiguous')
 
     def test_member_path_budgets_precede_prefix_allocation(self):
         for name in ['a'*1025, '/'.join(['a']*33)]:
-            self.archive([(TAIL,elf()),(name,b'x')]); self.reject('path budget')
+            self.archive([(LIBRARY,elf()),(name,b'x')]); self.reject('path budget')
 
     def cli(self, *args):
         import subprocess, sys
@@ -201,7 +208,7 @@ class PackagingTests(ArtifactFixture):
 
     def test_cli_report_and_zipalign_failure_are_nonzero(self):
         import json
-        self.archive([(TAIL,elf(align=4096))]); report=self.root/'fail.json'
+        self.archive([(LIBRARY,elf(align=4096))]); report=self.root/'fail.json'
         result=self.cli('--report',report)
         self.assertNotEqual(result.returncode,0); self.assertIn('LOAD',json.loads(report.read_text())['error'])
         self.apk(); result=self.cli()

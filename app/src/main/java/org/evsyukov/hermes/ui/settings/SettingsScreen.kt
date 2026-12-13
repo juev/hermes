@@ -12,12 +12,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
@@ -41,7 +39,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -73,14 +70,12 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onLicenses: () -
     val scope = rememberCoroutineScope()
     val browser = LocalUriHandler.current
     val settings by container.settings.current.collectAsStateWithLifecycle()
-    val tailnet by container.tailnet.status.collectAsStateWithLifecycle()
     var cacheSize by remember { mutableLongStateOf(container.attachments.size()) }
     var cacheTick by remember { mutableIntStateOf(0) }
     var editLimit by remember { mutableStateOf(false) }
     LaunchedEffect(cacheTick, settings.cacheLimitMb) {
         cacheSize = container.attachments.size() + runCatching { container.responses.size() }.getOrDefault(0)
     }
-    var tailnetLogs by remember { mutableStateOf<String?>(null) }
 
     fun change(update: (Settings) -> Settings) = scope.launch { container.settings.update(update) }
 
@@ -158,20 +153,6 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onLicenses: () -
                 })
             }
 
-            SectionTitle(stringResource(R.string.settings_tailscale))
-            if (!tailnet.available) {
-                Text(stringResource(R.string.settings_tailscale_absent), color = colors.faintText, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 16.dp))
-            } else {
-                Column(Modifier.padding(horizontal = 16.dp)) {
-                    Text(stringResource(R.string.settings_tailnet_state, tailnet.state), color = colors.text)
-                    tailnet.name?.let { Text(it, color = colors.secondaryText, fontSize = 13.sp) }
-                    if (tailnet.ips.isNotEmpty()) Text(tailnet.ips.joinToString(), color = colors.secondaryText, fontSize = 13.sp)
-                    tailnet.error?.let { Text(it, color = colors.dangerText, fontSize = 13.sp) }
-                }
-                ClickRow(stringResource(R.string.settings_node_log), null, onClick = { tailnetLogs = container.tailnet.logs() })
-                LeaveTailnetRow(onLeave = { container.tailnet.reset() })
-            }
-
             SectionTitle(stringResource(R.string.settings_session))
             val servers by container.servers.state.collectAsStateWithLifecycle()
             val tokens = servers.active?.let { servers.tokens[it.id] }
@@ -211,21 +192,6 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onLicenses: () -
             editLimit = false
             change { it.copy(cacheLimitMb = mb) }
         }
-    }
-    tailnetLogs?.let { logs ->
-        AlertDialog(
-            onDismissRequest = { tailnetLogs = null },
-            title = { Text(stringResource(R.string.settings_tailscale_log)) },
-            text = {
-                SelectionContainer {
-                    Text(
-                        logs.ifBlank { stringResource(R.string.settings_empty) }, fontFamily = FontFamily.Monospace, fontSize = 10.sp,
-                        modifier = Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
-                    )
-                }
-            },
-            confirmButton = { TextButton(onClick = { tailnetLogs = null }) { Text(stringResource(R.string.common_close)) } },
-        )
     }
 }
 
@@ -316,43 +282,6 @@ internal fun SignOutRow(active: ServerProfile?, onSignOut: suspend (ServerProfil
                     target = null
                     error = null
                 }) { Text(stringResource(R.string.common_cancel)) }
-            },
-        )
-    }
-}
-
-/** Leaves the embedded tailnet after the user agrees; without the node the row is not shown. */
-@Composable
-internal fun LeaveTailnetRow(onLeave: () -> Unit) {
-    var confirming by remember { mutableStateOf(false) }
-    var fired by remember { mutableStateOf(false) }
-
-    ClickRow(
-        stringResource(R.string.settings_tailnet_leave),
-        stringResource(R.string.settings_tailnet_leave_hint),
-        onClick = {
-            fired = false
-            confirming = true
-        },
-    )
-
-    if (confirming) {
-        AlertDialog(
-            onDismissRequest = { confirming = false },
-            title = { Text(stringResource(R.string.settings_tailnet_leave_confirm_title)) },
-            text = { Text(stringResource(R.string.settings_tailnet_leave_confirm_text)) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (fired) return@TextButton
-                        fired = true
-                        confirming = false
-                        onLeave()
-                    },
-                ) { Text(stringResource(R.string.settings_tailnet_leave_confirm_action), color = ChatTheme.colors.danger) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirming = false }) { Text(stringResource(R.string.common_cancel)) }
             },
         )
     }

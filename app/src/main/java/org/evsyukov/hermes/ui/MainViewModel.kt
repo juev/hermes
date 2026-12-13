@@ -39,12 +39,9 @@ import org.evsyukov.hermes.data.remote.HermesException
 import org.evsyukov.hermes.data.remote.SearchHit
 import org.evsyukov.hermes.data.remote.SignInRequiredException
 import org.evsyukov.hermes.data.server.NativeResult
-import org.evsyukov.hermes.data.server.ProxySettings
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.server.WorkOwner
 import org.evsyukov.hermes.data.server.parseServerLink
-import org.evsyukov.hermes.data.server.ProxyType
-import org.evsyukov.hermes.data.server.effectiveRoute
 import org.evsyukov.hermes.ui.admin.AdminSection
 import org.evsyukov.hermes.ui.chat.ChatDraft
 import org.evsyukov.hermes.ui.chat.ChatDraftMemory
@@ -439,12 +436,6 @@ class MainViewModel(
     /** Switches the app to another saved server; its screen replaces the recovery one at once. */
     fun switchServer(id: String) {
         viewModelScope.launch { container.servers.activate(id) }
-    }
-
-    /** The route the in-app sign-in page of [profile] must take; null when that server is reached directly. */
-    fun signInRoute(profile: ServerProfile): ProxySettings? {
-        if (profile.proxy.type == ProxyType.NONE) return null
-        return effectiveRoute(profile.proxy, container.tailnet.proxy.value)
     }
 
     private val nativeAttempts = AtomicLong()

@@ -2,33 +2,22 @@ package org.evsyukov.hermes.ui.setup
 
 import android.app.Application
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getBoundsInRoot
-import androidx.compose.ui.test.hasSetTextAction
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import org.evsyukov.hermes.R
-import org.evsyukov.hermes.data.server.ProxySettings
-import org.evsyukov.hermes.data.server.ProxyType
 import org.evsyukov.hermes.data.server.ServerProfile
-import org.evsyukov.hermes.data.server.TailnetSettings
-import org.evsyukov.hermes.tailnet.TailnetStatus
 import org.evsyukov.hermes.ui.theme.HermesTheme
 import org.junit.Rule
 import org.junit.Test
@@ -36,10 +25,6 @@ import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/**
- * The server form on a build without the embedded tailnet, and on one that has it. The node itself
- * never runs here: [TailnetStatus] stands for what the build reports at compile time.
- */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [36], qualifiers = "w360dp-h640dp", application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -51,23 +36,13 @@ class ServerEditScreenTest {
 
     private fun string(id: Int) = context.getString(id)
 
-    private fun tailnetProfile(id: String = "existing") = ServerProfile(
-        id = id,
-        name = "Home",
-        baseUrl = "https://hermes.example.org",
-        proxy = ProxySettings(ProxyType.TAILSCALE),
-        tailnet = TailnetSettings("https://hs.example.org", "hskey-auth-abc", "phone"),
-    )
-
     private fun directProfile() = ServerProfile(
         id = "direct",
         name = "Direct",
         baseUrl = "https://hermes.example.org",
-        proxy = ProxySettings(ProxyType.NONE),
     )
 
     private fun show(
-        status: TailnetStatus,
         existing: ServerProfile? = null,
         draft: ServerProfile? = null,
         servers: List<ServerProfile> = listOfNotNull(existing),
@@ -84,7 +59,6 @@ class ServerEditScreenTest {
                         existing = existing,
                         draft = draft,
                         servers = servers,
-                        tailnetStatus = status,
                         onCheck = onCheck,
                         onSave = onSave,
                         onDelete = { true },
@@ -97,130 +71,48 @@ class ServerEditScreenTest {
     }
 
     @Test
-    fun `server settings offer network routes without an Android channel choice`() {
-        val existing = directProfile().copy(name = "Home server")
-        show(TailnetStatus(available = true), existing = existing)
-        compose.onNodeWithText("Android channel").assertDoesNotExist()
-        for (route in listOf("Direct", "HTTP", "SOCKS5", "Tailscale")) {
-            compose.onNodeWithText(route).performScrollTo().assertIsDisplayed()
-        }
-    }
-
-    @Test
-    fun `without the embedded node a new server cannot pick Tailscale and is told what to use instead`() {
-        show(TailnetStatus(available = false))
-
-        compose.onNodeWithText("Tailscale").assertIsNotEnabled()
-        compose.onNodeWithText(string(R.string.setup_tailscale_missing)).performScrollTo().assertIsDisplayed()
-
-        compose.onNode(hasSetTextAction() and hasText(string(R.string.setup_address))).performTextInput("hermes.example.org")
-        compose.onNodeWithText(string(R.string.setup_route_direct)).performClick()
-
-        compose.onNodeWithText(string(R.string.setup_check)).assertIsEnabled()
-        compose.onNodeWithText(string(R.string.common_save)).assertIsEnabled()
-    }
-
-    @Test
-    fun `an imported tailnet server keeps its fields and saves over Direct after an explicit choice`() {
-        val imported = tailnetProfile()
+    fun `a fresh direct server link can be checked and saved without a route picker`() {
+        val draft = checkNotNull(org.evsyukov.hermes.data.server.parseServerLink(
+            "org.evsyukov.hermes://add-server?url=hermes.example.org&name=Home",
+        ))
+        var checked: ServerProfile? = null
         var saved: ServerProfile? = null
-        var checked = 0
-        show(
-            status = TailnetStatus(available = false),
-            existing = imported,
-            onCheck = { checked++; string(R.string.setup_check_ok) },
-            onSave = { saved = it },
-        )
-
-        compose.onNodeWithText("Tailscale").assertIsSelected().assertIsNotEnabled()
-        compose.onNodeWithText("https://hs.example.org").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText("phone").performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText(string(R.string.setup_check)).assertIsNotEnabled()
-        compose.onNodeWithText(string(R.string.common_save)).assertIsNotEnabled()
-
-        compose.onNodeWithText(string(R.string.setup_route_direct)).performClick()
-        compose.onNodeWithText(string(R.string.setup_check)).assertIsEnabled()
+        show(draft = draft, onCheck = { checked = it; "OK" }, onSave = { saved = it })
+        for (name in listOf("HTTP", "SOCKS5", "Tailscale")) compose.onNodeWithText(name).assertDoesNotExist()
+        compose.onNodeWithText(string(R.string.setup_check)).performScrollTo().performClick()
+        compose.waitForIdle()
+        assertThat(checked).isEqualTo(draft)
         compose.onNodeWithText(string(R.string.common_save)).performScrollTo().performClick()
         compose.waitForIdle()
-
-        assertThat(checked).isEqualTo(0)
-        assertThat(saved).isNotNull()
-        assertThat(saved!!.id).isEqualTo(imported.id)
-        assertThat(saved!!.baseUrl).isEqualTo(imported.baseUrl)
-        assertThat(saved!!.proxy.type).isEqualTo(ProxyType.NONE)
-        assertThat(saved!!.tailnet).isEqualTo(imported.tailnet)
+        assertThat(saved).isEqualTo(draft)
     }
 
     @Test
-    fun `a build with the node saves a server whether the node is stopped, starting or failed`() {
-        val draft = tailnetProfile("draft")
-        var status by mutableStateOf(TailnetStatus(available = true, state = "Stopped"))
-        var saved: ServerProfile? = null
-        compose.setContent {
-            HermesTheme {
-                ServerEditContent(
-                    existing = null,
-                    draft = draft,
-                    servers = emptyList(),
-                    tailnetStatus = status,
-                    onCheck = { string(R.string.setup_check_ok) },
-                    onSave = { saved = it },
-                    onDelete = { true },
-                    onBack = {},
-                    onSaved = {},
-                )
-            }
-        }
-
-        compose.onNodeWithText("Tailscale").assertIsSelected().assertIsEnabled()
-        compose.onNodeWithText(string(R.string.setup_auth_key)).performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText(string(R.string.common_save)).assertIsEnabled()
-
-        status = TailnetStatus(available = true, state = "Starting", authUrl = "https://login.tailscale.com/a/example")
-        compose.waitForIdle()
-        compose.onNodeWithText(string(R.string.setup_tailnet_sign_in)).performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText(string(R.string.common_save)).assertIsEnabled()
-
-        status = TailnetStatus(available = true, state = "Error", error = "no key")
-        compose.waitForIdle()
-        compose.onNodeWithText(string(R.string.common_save)).performScrollTo().performClick()
-        compose.waitForIdle()
-
-        assertThat(saved).isNotNull()
-        assertThat(saved!!.proxy.type).isEqualTo(ProxyType.TAILSCALE)
-        assertThat(saved!!.tailnet).isEqualTo(draft.tailnet)
-    }
-
-    @Test
-    fun `an ordinary Direct profile saves even when the build and the network cannot carry Tailscale`() {
+    fun `a saved direct server stays editable`() {
         val direct = directProfile()
         var saved: ServerProfile? = null
-        show(status = TailnetStatus(available = false, state = "Stopped"), existing = direct, onSave = { saved = it })
-
-        compose.onNodeWithText("Tailscale").assertIsNotEnabled()
+        show(existing = direct, onSave = { saved = it })
         compose.onNodeWithText(string(R.string.setup_check)).assertIsEnabled()
         compose.onNodeWithText(string(R.string.common_save)).performScrollTo().performClick()
         compose.waitForIdle()
-
-        assertThat(saved).isNotNull()
-        assertThat(saved!!.id).isEqualTo(direct.id)
-        assertThat(saved!!.proxy.type).isEqualTo(ProxyType.NONE)
+        assertThat(saved).isEqualTo(direct)
     }
 
     @Test
     @Config(qualifiers = "ru-w360dp-h800dp")
-    fun `the Russian explanation and the controls fit a narrow screen with a large font`() {
-        show(TailnetStatus(available = false), existing = tailnetProfile(), fontScale = 1.5f)
-
+    fun `a routed profile needs explicit consent even with a large font`() {
+        val pending = directProfile().copy(requiresDirectConfirmation = true)
+        var saved: ServerProfile? = null
+        show(existing = pending, fontScale = 1.5f, onSave = { saved = it })
         val root = compose.onRoot().getBoundsInRoot()
-        val explanation = compose.onNodeWithText(string(R.string.setup_tailscale_missing)).performScrollTo().assertIsDisplayed().getBoundsInRoot()
+        val explanation = compose.onNodeWithText(string(R.string.setup_direct_notice)).performScrollTo().assertIsDisplayed().getBoundsInRoot()
         assertThat(explanation.left.value).isAtLeast(root.left.value)
         assertThat(explanation.right.value).isAtMost(root.right.value)
-        assertThat(explanation.bottom.value).isAtMost(root.bottom.value)
-
-        compose.onNodeWithText("Tailscale").assertIsSelected().assertIsNotEnabled()
-        compose.onNodeWithText(string(R.string.setup_route_direct)).performClick()
-        compose.onNodeWithText(string(R.string.common_save)).performScrollTo().assertIsDisplayed().assertIsEnabled()
-        compose.onNodeWithText(string(R.string.setup_check)).performScrollTo().assertIsDisplayed().assertIsEnabled()
+        compose.onNodeWithText(string(R.string.setup_check)).assertIsNotEnabled()
+        compose.onNodeWithText(string(R.string.common_save)).assertDoesNotExist()
+        assertThat(saved).isNull()
+        compose.onNodeWithText(string(R.string.setup_confirm_direct)).performScrollTo().assertIsDisplayed().performClick()
+        compose.waitForIdle()
+        assertThat(saved).isEqualTo(directProfile())
     }
 }

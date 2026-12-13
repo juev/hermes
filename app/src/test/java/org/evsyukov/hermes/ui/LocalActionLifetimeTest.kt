@@ -50,8 +50,6 @@ import org.evsyukov.hermes.data.cache.ResponsePart
 import org.evsyukov.hermes.data.remote.GatewaySocket
 import org.evsyukov.hermes.data.remote.HermesJson
 import org.evsyukov.hermes.data.remote.cacheKey
-import org.evsyukov.hermes.data.server.ProxySettings
-import org.evsyukov.hermes.data.server.ProxyType
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.server.ServerState
 import org.evsyukov.hermes.testing.FixtureCleanup
@@ -777,7 +775,6 @@ class LocalActionLifetimeTest {
         id = id,
         name = name,
         baseUrl = server.url("/").toString(),
-        proxy = ProxySettings(ProxyType.NONE),
     )
 
     private fun makeContainer(cipher: TokenCipher = TestCipher()): AppContainer =

@@ -29,24 +29,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: tailnet/go.mod
-          cache-dependency-path: tailnet/go.sum
       - uses: gradle/actions/setup-gradle@v6
-      - name: Install the native NDK
-        run: |
-          mkdir -p build/native-evidence
-          revision=$(cat scripts/android-ndk-version)
-          set -o pipefail
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$revision" 2>&1 | tee build/native-evidence/ndk-install.log
-          for variable in ANDROID_NDK_HOME ANDROID_NDK_ROOT NDK_HOME NDK_ROOT; do
-            echo "$variable=$ANDROID_HOME/ndk/$revision" >> "$GITHUB_ENV"
-          done
       - name: Test native guards
         run: python3 -B -m unittest discover -s scripts/tests -v
-      # The built-in Tailscale node goes into every release.
-      - run: ./scripts/build-tailnet.sh
       - name: Restore the signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.HERMES_KEYSTORE_BASE64 }}
@@ -70,6 +55,7 @@ jobs:
       - name: Validate native APK
         run: |
           zipalign=$(ls "$ANDROID_HOME"/build-tools/*/zipalign | sort -V | tail -1)
+          mkdir -p build/native-evidence
           reports=$(mktemp -d build/native-evidence/release-apk.XXXXXX)
           python3 scripts/validate-native-artifact.py "$APK" --zipalign "$zipalign" --report "$reports/release.json"
       - name: Retain native evidence

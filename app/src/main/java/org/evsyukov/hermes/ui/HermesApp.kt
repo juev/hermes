@@ -1,6 +1,5 @@
 package org.evsyukov.hermes.ui
 
-import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -54,11 +53,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.evsyukov.hermes.Connection
 import org.evsyukov.hermes.R
-import org.evsyukov.hermes.data.server.ProxySettings
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.ui.setup.WebSignIn
 import org.evsyukov.hermes.data.remote.SocketState
-import org.evsyukov.hermes.data.server.ProxyType
 import org.evsyukov.hermes.data.remote.ConnectorsApi
 import org.evsyukov.hermes.ui.admin.AdminScreen
 import org.evsyukov.hermes.ui.chat.ChatScreen
@@ -172,6 +169,16 @@ private fun MainScreen(vm: MainViewModel) {
         null -> Unit
     }
 
+    val active = servers.active
+    if (active != null && active.requiresDirectConfirmation) {
+        RecoveryScaffold(vm, active, servers.servers) {
+            Text(active.name, color = ChatTheme.colors.text, fontSize = 24.sp)
+            Text(stringResource(R.string.setup_direct_notice), color = ChatTheme.colors.secondaryText)
+            Button(onClick = { vm.push(Screen.ServerEdit(active.id)) }) { Text(stringResource(R.string.setup_server_settings)) }
+        }
+        return
+    }
+
     when (access) {
         Access.SIGN_IN -> {
             val current = connection
@@ -179,7 +186,7 @@ private fun MainScreen(vm: MainViewModel) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 return
             }
-            // The route, the browser page, the job and the error belong to this server alone.
+            // The browser page, the job and the error belong to this server alone.
             key(current) { SignInScreen(vm, current, servers.servers) }
             return
         }
@@ -195,7 +202,6 @@ private fun MainScreen(vm: MainViewModel) {
                     connection = current,
                     servers = servers.servers,
                     error = accessError,
-                    tailnetHint = current.session.profile.proxy.type == ProxyType.NONE,
                 )
             }
             return
@@ -269,7 +275,7 @@ private fun MainScreen(vm: MainViewModel) {
 @Composable
 private fun RecoveryScaffold(
     vm: MainViewModel,
-    connection: Connection,
+    profile: ServerProfile,
     servers: List<ServerProfile>,
     content: @Composable ColumnScope.() -> Unit,
 ) {
@@ -289,7 +295,7 @@ private fun RecoveryScaffold(
         HorizontalDivider(color = ChatTheme.colors.divider)
         ServerFooter(
             servers = servers,
-            active = connection.session.profile,
+            active = profile,
             onSwitchServer = vm::switchServer,
             onEditServer = { vm.push(Screen.ServerEdit(it)) },
             onSettings = { vm.pushSettings() },
@@ -303,12 +309,10 @@ private fun SignInScreen(vm: MainViewModel, connection: Connection, servers: Lis
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val profile = connection.session.profile
-    val route = remember { vm.signInRoute(profile) }
     var job by remember { mutableStateOf<Job?>(null) }
     var webUrl by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    // The system browser goes its own way; a server behind a proxy or the built-in tailnet signs in inside the app.
     fun start(inApp: Boolean) {
         error = null
         val signIn = vm.captureSignIn()
@@ -330,24 +334,24 @@ private fun SignInScreen(vm: MainViewModel, connection: Connection, servers: Lis
 
     val url = webUrl
     if (url != null) {
-        WebSignIn(url, route ?: ProxySettings(), onCancel = { job?.cancel() })
+        WebSignIn(url, onCancel = { job?.cancel() })
         return
     }
-    RecoveryScaffold(vm, connection, servers) {
+    RecoveryScaffold(vm, profile, servers) {
         Text(stringResource(R.string.setup_signin_title, profile.name), color = colors.text, fontSize = 24.sp, textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))
         Text(
-            stringResource(if (route == null) R.string.setup_signin_browser_hint else R.string.setup_signin_inapp_hint),
+            stringResource(R.string.setup_signin_browser_hint),
             color = colors.secondaryText, textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(24.dp))
         Button(
             enabled = job == null,
             colors = ButtonDefaults.buttonColors(containerColor = colors.contrast, contentColor = colors.onContrast),
-            onClick = { start(inApp = route != null) },
+            onClick = { start(inApp = false) },
         ) { if (job != null) CircularProgressIndicator(Modifier.height(18.dp), strokeWidth = 2.dp) else Text(stringResource(R.string.setup_signin)) }
-        TextButton(enabled = job == null, onClick = { start(inApp = route == null) }) {
-            Text(stringResource(if (route == null) R.string.setup_signin_inapp else R.string.setup_signin_browser))
+        TextButton(enabled = job == null, onClick = { start(inApp = true) }) {
+            Text(stringResource(R.string.setup_signin_inapp))
         }
         if (job != null) TextButton(onClick = { job?.cancel() }) { Text(stringResource(R.string.setup_signin_cancel)) }
         error?.let {
@@ -364,31 +368,17 @@ private fun OfflineScreen(
     connection: Connection,
     servers: List<ServerProfile>,
     error: String?,
-    tailnetHint: Boolean,
 ) {
     val colors = ChatTheme.colors
-    val context = LocalContext.current
     val saved by androidx.compose.runtime.produceState(emptyList<org.evsyukov.hermes.data.remote.ChatSummary>(), connection) {
         val owner = connection.session.owner()
         val chats = runCatching { connection.session.savedChats(owner) }.getOrDefault(emptyList())
         connection.session.publish(owner) { value = chats }
     }
-    RecoveryScaffold(vm, connection, servers) {
+    RecoveryScaffold(vm, connection.session.profile, servers) {
         Text(stringResource(R.string.setup_offline_title), color = colors.text, fontSize = 24.sp, textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))
         Text(error.orEmpty(), color = colors.secondaryText, textAlign = TextAlign.Center)
-        if (tailnetHint) {
-            Spacer(Modifier.height(12.dp))
-            Text(
-                stringResource(R.string.setup_offline_hint),
-                color = colors.faintText, textAlign = TextAlign.Center, fontSize = 14.sp,
-            )
-            TextButton(onClick = {
-                val intent = context.packageManager.getLaunchIntentForPackage("com.tailscale.ipn")
-                    ?: Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=com.tailscale.ipn"))
-                context.startActivity(intent)
-            }) { Text(stringResource(R.string.setup_open_tailscale)) }
-        }
         Spacer(Modifier.height(16.dp))
         Button(onClick = vm::checkAccess, colors = ButtonDefaults.buttonColors(containerColor = colors.contrast, contentColor = colors.onContrast)) { Text(stringResource(R.string.setup_retry)) }
         OutlinedButton(onClick = { vm.push(Screen.ServerEdit(connection.session.profile.id)) }) { Text(stringResource(R.string.setup_server_settings)) }
