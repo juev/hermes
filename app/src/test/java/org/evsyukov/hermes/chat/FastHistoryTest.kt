@@ -230,8 +230,9 @@ class FastHistoryTest {
         assertThat(late.hasEarlier).isTrue()
         assertThat(tail.including(late).hasEarlier).isTrue()
         val chat = open(wire)
-        withTimeout(10_000) { chat.state.first { !it.loading && !it.hasEarlier } }
-        assertThat(chat.state.value.items).hasSize(250)
+        chat.settled() // The initial empty state also has loading and hasEarlier both false.
+        val filled = withTimeout(10_000) { chat.state.first { !it.loading && !it.hasEarlier } }
+        assertThat(filled.items).hasSize(250)
     }
 
     @Test
