@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -80,10 +81,10 @@ class DeliveryStatusTest {
 
     @Volatile private var history = """{"messages":[{"id":1,"role":"user","content":"earlier"}]}"""
 
-    private fun startServer(peer: WebSocketListener? = null) {
+    private fun startServer(peer: WebSocketListener? = null, active: Boolean = true) {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when (request.url.encodedPath) {
-                "/api/sessions/s1" -> json("""{"id":"s1","title":"Mail","is_active":true,"last_active":1}""")
+                "/api/sessions/s1" -> json("""{"id":"s1","title":"Mail","is_active":$active,"last_active":1}""")
                 "/api/sessions/s1/messages" -> json(history)
                 "/api/ws" -> MockResponse.Builder().webSocketUpgrade(checkNotNull(peer)).build()
                 else -> MockResponse.Builder().code(404).build()
@@ -257,6 +258,61 @@ class DeliveryStatusTest {
             release.complete(Unit)
             chat.close()
         }
+    }
+
+    @Test
+    fun `an outage before submission preserves the failed text without any prompt`() = runBlocking<Unit> {
+        val chat = openChat()
+        gateway.drop()
+        chat.send("offline", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(chat.lastUser()?.text).isEqualTo("offline")
+        assertThat(chat.lastUser()?.delivery).isEqualTo(Delivery.FAILED)
+        assertThat(gateway.prompts.get()).isEqualTo(0)
+        chat.close()
+    }
+
+    @Test fun `recovery drains a queued send when start and completion were missed`() = queuedRecovery()
+    @Test fun `recovery drains a queued send when the live list forgot the chat`() = queuedRecovery(unlisted = true)
+    @Test fun `recovery drains a queued send after a stalled resume`() = queuedRecovery(timeout = true)
+
+    private fun queuedRecovery(unlisted: Boolean = false, timeout: Boolean = false) = runBlocking<Unit> {
+        val peer = LiveGateway()
+        peer.connect()
+        history = peer.storedHistory()
+        startServer(active = false)
+        val chat = ChatController(session(), peer, scope, strings, "s1")
+        try {
+            withTimeout(10_000) {
+                peer.awaitEventCollector()
+                while (chat.completedLoadCycles.get() == 0L) delay(5)
+                assertThat(chat.joinedTransport).isEqualTo(peer.transport.value)
+                chat.send("one", emptyList(), fromComposer = true)
+                checkNotNull(chat.submitCompletion).join()
+                assertThat(chat.lastUser()?.delivery).isEqualTo(Delivery.SENT)
+                chat.send("two", emptyList(), fromComposer = true)
+                assertThat(chat.followUps.entries.value.map { it.text }).containsExactly("two")
+                peer.drop()
+                peer.hosted = !unlisted
+                if (timeout) peer.afterResume = {
+                    peer.afterResume = null
+                    withTimeout(1) { kotlinx.coroutines.awaitCancellation() }
+                }
+                val start = System.nanoTime()
+                peer.connect()
+                val sent = withTimeoutOrNull(4_000) {
+                    chat.state.first { state -> state.items.filterIsInstance<ChatItem.User>().any { it.text == "two" && it.delivery == Delivery.SENT } }
+                }
+                check(sent != null) { "Queue stuck: joins=${peer.resumedOn}, running=${chat.state.value.running}, submits=${peer.count("prompt.submit")}" }
+                peer.start("two")
+                peer.delta("reply")
+                peer.complete()
+                chat.state.first { !it.running && (it.items.lastOrNull() as? ChatItem.Assistant)?.text == "reply" }
+                println("RECOVERY unlisted=$unlisted timeout=$timeout replyMs=${(System.nanoTime() - start) / 1_000_000}")
+                assertThat(peer.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") }).containsExactly("one", "two").inOrder()
+                assertThat(chat.followUps.entries.value).isEmpty()
+            }
+        } finally { chat.close() }
     }
 
     private object PlainCipher : TokenCipher {

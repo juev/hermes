@@ -150,6 +150,22 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `repeated handoff checks replace stalled sockets and allow calls on each replacement`() = runBlocking<Unit> {
+        repeat(3) { server.enqueue(upgrade()) }
+        val socket = socket(firstPause = 30_000)
+        settled(socket)
+        repeat(2) {
+            val old = socket.transport.value
+            gateway.silenced += gateway.sockets.last()
+            socket.checkAlive()
+            withTimeout(5_000) { socket.transport.first { it != 0L && it != old } }
+            assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+        }
+        assertThat(gateway.sockets).hasSize(3)
+        assertThat(gateway.methods.count { it == "test.afterHandoff" }).isEqualTo(2)
+    }
+
+    @Test
     fun `a socket waiting out its pause reconnects at once when asked`() = runBlocking {
         server.enqueue(MockResponse.Builder().code(503).build())
         server.enqueue(upgrade())
