@@ -65,6 +65,21 @@ measure controller recovery, not radio transitions or model latency. The socket
 test simulates consecutive availability notifications on silent connections; it
 does not change Android's default network.
 
+## Rejoin ordering
+
+`FastOpenTest` controls the order of HTTP snapshots and socket frames. All three
+cases [failed on the original PR candidate](https://github.com/juev/hermes/actions/runs/49143630430)
+and [passed unchanged after the fix](https://github.com/juev/hermes/actions/runs/49144221211).
+The diagnostic branch differed from each candidate only in the workflow.
+
+- A metadata-only `session.info` between idle binding and adoption blocked the
+  next queued prompt. Only changes of running state now invalidate the idle proof.
+- A completion between a running snapshot and its binding left the chat busy.
+  The matching completion is applied after binding, not to a different socket,
+  live session or newer send.
+- A history page taken before an interrupted stream finished could omit the
+  final answer seen by a subsequent idle join. Read the tail again after that join.
+
 ## Device verification still required
 
 Use a disposable chat over direct Dashboard access, without a proxy or embedded
