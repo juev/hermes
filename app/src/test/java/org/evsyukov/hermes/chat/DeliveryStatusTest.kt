@@ -276,7 +276,9 @@ class DeliveryStatusTest {
     @Test fun `recovery drains a queued send when the live list forgot the chat`() = queuedRecovery(unlisted = true)
     @Test fun `recovery drains a queued send after a stalled resume`() = queuedRecovery(timeout = true)
 
-    private fun queuedRecovery(unlisted: Boolean = false, timeout: Boolean = false) = runBlocking<Unit> {
+    @Test fun `recovery survives an exhausted retry on the previous transport`() = queuedRecovery(exhaust = true)
+
+    private fun queuedRecovery(unlisted: Boolean = false, timeout: Boolean = false, exhaust: Boolean = false) = runBlocking<Unit> {
         val peer = LiveGateway()
         peer.connect()
         history = peer.storedHistory()
@@ -294,6 +296,16 @@ class DeliveryStatusTest {
                 assertThat(chat.followUps.entries.value.map { it.text }).containsExactly("two")
                 peer.drop()
                 peer.hosted = !unlisted
+                if (exhaust) {
+                    val before = chat.completedLoadCycles.get()
+                    peer.afterResume = { withTimeout(1) { kotlinx.coroutines.awaitCancellation() } }
+                    peer.connect()
+                    while (chat.completedLoadCycles.get() == before) delay(5)
+                    assertThat(peer.resumedOn.toList()).containsExactly(1, 2, 2).inOrder()
+                    assertThat(peer.count("prompt.submit")).isEqualTo(1)
+                    peer.drop()
+                    peer.afterResume = null
+                }
                 if (timeout) peer.afterResume = {
                     peer.afterResume = null
                     withTimeout(1) { kotlinx.coroutines.awaitCancellation() }
@@ -308,9 +320,49 @@ class DeliveryStatusTest {
                 peer.delta("reply")
                 peer.complete()
                 chat.state.first { !it.running && (it.items.lastOrNull() as? ChatItem.Assistant)?.text == "reply" }
-                println("RECOVERY unlisted=$unlisted timeout=$timeout replyMs=${(System.nanoTime() - start) / 1_000_000}")
+                println("RECOVERY unlisted=$unlisted timeout=$timeout exhausted=$exhaust replyMs=${(System.nanoTime() - start) / 1_000_000}")
                 assertThat(peer.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") }).containsExactly("one", "two").inOrder()
                 assertThat(chat.followUps.entries.value).isEmpty()
+            }
+        } finally { chat.close() }
+    }
+
+    @Test
+    fun `a streaming reply after repeated outages matches stored history exactly once`() = runBlocking<Unit> {
+        val peer = LiveGateway()
+        peer.connect()
+        peer.start("question")
+        history = peer.storedHistory()
+        startServer()
+        val session = session()
+        val chat = ChatController(session, peer, scope, strings, "s1")
+        try {
+            withTimeout(10_000) {
+                peer.awaitEventCollector()
+                while (chat.completedLoadCycles.get() == 0L) delay(5)
+                peer.delta("start")
+                var expected = "start"
+                chat.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.text == expected }
+                for (gap in listOf(" middle", " end")) {
+                    val before = chat.completedLoadCycles.get()
+                    peer.drop()
+                    peer.lostDelta(gap)
+                    expected += gap
+                    peer.connect()
+                    while (chat.completedLoadCycles.get() == before) delay(5)
+                    assertThat(chat.joinedTransport).isEqualTo(peer.transport.value)
+                    assertThat(chat.state.value.items.filterIsInstance<ChatItem.Assistant>().map { it.text }).containsExactly(expected)
+                }
+                peer.delta("!")
+                chat.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.text == "$expected!" }
+                peer.complete()
+                val shown = chat.state.first { !it.running && (it.items.lastOrNull() as? ChatItem.Assistant)?.streaming == false }
+                history = peer.storedHistory()
+                val stored = transcriptOf(session.chatFor(session.owner()).recentHistory("s1").rows)
+                assertThat(stored.filterIsInstance<ChatItem.Assistant>().map { it.text }).containsExactly("start middle end!")
+                assertThat(shown.items.filterIsInstance<ChatItem.Assistant>().map { it.parts })
+                    .containsExactlyElementsIn(stored.filterIsInstance<ChatItem.Assistant>().map { it.parts }).inOrder()
+                assertThat(shown.items.filterIsInstance<ChatItem.User>().map { it.text }).containsExactly("question")
             }
         } finally { chat.close() }
     }
