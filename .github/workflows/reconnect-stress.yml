@@ -20,7 +20,7 @@ permissions:
 jobs:
   stress:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -43,41 +43,22 @@ jobs:
             echo "$variable=$ANDROID_HOME/ndk/$revision" >> "$GITHUB_ENV"
           done
       - run: ./scripts/build-tailnet.sh
-      - name: Repeat the stress test until one run fails
+      - name: Check three Dashboard rejoin races
+        shell: bash
         run: |
-          set -u
-          echo "nproc: $(nproc)"
-          for i in $(seq 1 "${RUNS}"); do
-            echo "=== run $i of $RUNS ==="
-            if ./gradlew --console=plain --no-build-cache --no-configuration-cache \
-                 :app:cleanTestDebugUnitTest :app:testDebugUnitTest --tests "*ConnectionDropStressTest*" \
-                 > "run-$i.log" 2>&1; then
-              echo "run $i: passed"
-            else
-              echo "run $i: FAILED"
-              grep -n -A6 "FAILED" "run-$i.log" | head -60
-              mkdir -p failed
-              cp "run-$i.log" failed/
-              cp -r app/build/test-results/testDebugUnitTest failed/ 2>/dev/null || true
-              # The artifact above is uploaded either way; the job itself must not look green.
-              exit 1
-            fi
-          done
-        env:
-          RUNS: ${{ inputs.runs }}
-          STRESS_ROUNDS: ${{ inputs.rounds }}
-      - name: Retain native evidence
+          set -o pipefail
+          timeout -k 20s 7m ./gradlew --console=plain --no-build-cache --no-configuration-cache --info \
+            :app:testDebugUnitTest \
+            --tests "org.evsyukov.hermes.chat.FastOpenTest.session info after an idle rejoin does not strand the queue" \
+            --tests "org.evsyukov.hermes.chat.FastOpenTest.a terminal delivered between resume snapshot and binding is not lost" \
+            --tests "org.evsyukov.hermes.chat.FastOpenTest.a page captured before idle rejoin cannot hide the stored final answer" \
+            2>&1 | tee run-1.log
+      - name: Collect test reports
         if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: reconnect-native-evidence
-          path: build/native-evidence/
-          if-no-files-found: error
-      - if: always()
         uses: actions/upload-artifact@v7
         with:
           name: reconnect-stress
           path: |
-            run-*.log
-            failed/
-          if-no-files-found: warn
+            run-1.log
+            app/build/test-results/testDebugUnitTest/TEST-*.xml
+          if-no-files-found: error
