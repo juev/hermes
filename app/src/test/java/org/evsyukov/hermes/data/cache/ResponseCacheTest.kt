@@ -10,6 +10,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import org.evsyukov.hermes.chat.ChatItem
+import org.evsyukov.hermes.chat.transcriptOf
+import org.evsyukov.hermes.data.remote.ChatSummary
+import org.evsyukov.hermes.data.remote.HistoryPage
+import org.evsyukov.hermes.data.remote.StoredMessage
 import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,6 +35,22 @@ class ResponseCacheTest {
     fun tearDown() {
         scope.cancel()
         db.close()
+    }
+
+    @Test
+    fun `old saved task snapshots disappear offline without losing paging anchors`() = runBlocking {
+        val summary = ChatSummary("s", "Chat", "", "", null, 0.0, 0.0, 2, false, false, false)
+        val snapshot = "[Your active task list was preserved across context compression]\n- [ ] next. Check (pending)"
+        val old = StoredMessage(1, "user", snapshot, null, emptyList(), null, null, 1.0, false, emptyList())
+        val rows = listOf(old, old.copy(rowId = 2, text = "hello\n\n$snapshot"))
+        cache.save("home", "history:s", summary, HistoryPage(rows, "s", null, hasEarlier = true))
+
+        val page = cache.saved("home", "history:s")!!.second
+        assertThat(page.rows.map { it.rowId }).containsExactly(1L, 2L).inOrder()
+        assertThat(page.hasEarlier).isTrue()
+        assertThat(page.receiptRows).isEmpty()
+        assertThat(page.rows.first().hidden).isTrue()
+        assertThat((transcriptOf(page.rows).single() as ChatItem.User).text).isEqualTo("hello")
     }
 
     @Test

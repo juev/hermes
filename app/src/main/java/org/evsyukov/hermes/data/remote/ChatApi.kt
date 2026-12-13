@@ -103,6 +103,63 @@ data class StoredMessage(
     val timestamp: Double,
     val hidden: Boolean,
     val images: List<String>,
+    val displayKind: String? = null,
+) {
+    /** The agent may append a snapshot to a real prompt or store it as its own untyped user row. */
+    internal fun withoutTaskSnapshot(): StoredMessage {
+        if (role != "user" || hidden || displayKind != null || TASK_HEADER !in text) return this
+        val block = taskSnapshot() ?: return this
+        val before = text.substring(0, block.first)
+        val after = text.substring(block.last + 1).removePrefix("\n\n")
+        val prompt = when {
+            before.isEmpty() -> after
+            after.isEmpty() -> before
+            else -> "$before\n\n$after"
+        }
+        return copy(text = prompt, hidden = prompt.isBlank() && images.isEmpty())
+    }
+
+    // Both boundaries must be outside code examples, including examples in a later user turn.
+    private fun taskSnapshot(): IntRange? {
+        var start: Int? = null
+        var fence: String? = null
+        for (match in taskOrFence.findAll(text)) {
+            val marker = match.groups[1]?.value
+            if (marker != null) {
+                if (fence == null) fence = marker
+                else if (marker.startsWith(fence) && match.groupValues[2].isBlank()) fence = null
+                continue
+            }
+            if (fence != null) continue
+            if (match.value == TASK_FOOTER) {
+                if (start != null) return start..match.range.last
+                continue
+            }
+            if (start != null) continue
+            // Plain prompts use a blank line. Image and text parts may be joined with one newline or none.
+            val at = match.range.first
+            start = when {
+                at == 0 || text.startsWith("[image]", at - "[image]".length) -> at
+                text.startsWith("\n\n", at - 2) -> at - 2
+                text[at - 1] == '\n' && (images.isNotEmpty() || imageEnd.containsMatchIn(text.substring(0, at))) -> at - 1
+                else -> null
+            }
+        }
+        // shortcut: legacy continuations can be real replies, prefer keeping them until a footer is available.
+        val from = start ?: return null
+        val end = legacyTaskEnd.find(text, from) ?: return null
+        return from..end.range.last
+    }
+}
+
+private const val TASK_HEADER = "[Your active task list was preserved across context compression]"
+private const val TASK_FOOTER = "[End of preserved task list]"
+private val taskOrFence = Regex(
+    """^[ \t]*(`{3,}|~{3,})(.*)|\Q$TASK_HEADER\E\n- \[[>x ~?]\] |^\Q$TASK_FOOTER\E$""", RegexOption.MULTILINE,
+)
+private val imageEnd = Regex("""\[(?:image|screenshot(?: detail=(?:low|high|auto))?)]\n\z""")
+private val legacyTaskEnd = Regex(
+    """\((?:pending|in_progress|completed|cancelled)\)(?:\n\n\[Skills pruned during compression — reload before acting on these tasks]\n[^\n]+)?(?=\n\n|\n?\z)""",
 )
 
 @Serializable
@@ -410,7 +467,8 @@ class ChatApi(
                 timestamp = obj.double("timestamp") ?: 0.0,
                 hidden = kind == "hidden" || toModel || oldNotice || obj.bool("_compressed_summary") == true,
                 images = images,
-            )
+                displayKind = kind,
+            ).withoutTaskSnapshot()
         }
 
         /** SQLite keeps flags as 0 and 1; the router turns some of them into booleans. */
