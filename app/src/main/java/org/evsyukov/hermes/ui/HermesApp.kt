@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -47,13 +49,21 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.evsyukov.hermes.Connection
 import org.evsyukov.hermes.R
+import org.evsyukov.hermes.chat.ChatItem
+import org.evsyukov.hermes.chat.transcriptOf
 import org.evsyukov.hermes.data.server.ServerProfile
+import org.evsyukov.hermes.data.server.historyPrefix
+import org.evsyukov.hermes.data.remote.ChatSummary
+import org.evsyukov.hermes.data.server.normalizeBaseUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.evsyukov.hermes.ui.setup.WebSignIn
 import org.evsyukov.hermes.data.remote.SocketState
 import org.evsyukov.hermes.data.remote.ConnectorsApi
@@ -171,11 +181,8 @@ private fun MainScreen(vm: MainViewModel) {
 
     val active = servers.active
     if (active != null && active.requiresDirectConfirmation) {
-        RecoveryScaffold(vm, active, servers.servers) {
-            Text(active.name, color = ChatTheme.colors.text, fontSize = 24.sp)
-            Text(stringResource(R.string.setup_direct_notice), color = ChatTheme.colors.secondaryText)
-            Button(onClick = { vm.push(Screen.ServerEdit(active.id)) }) { Text(stringResource(R.string.setup_server_settings)) }
-        }
+        val owners by container.lifetime.owners.collectAsStateWithLifecycle()
+        key(active, owners[active.id]) { PendingServer(vm, active, servers.servers) }
         return
     }
 
@@ -264,6 +271,64 @@ private fun MainScreen(vm: MainViewModel) {
                 shared = vm.shared.collectAsStateWithLifecycle().value,
                 onSharedTaken = vm::sharedTaken,
             )
+        }
+    }
+}
+
+/** Read the saved transcript without opening a session, loading remote images or following links. */
+@Composable
+private fun PendingServer(vm: MainViewModel, profile: ServerProfile, servers: List<ServerProfile>) {
+    val app = vm.container
+    val owner = app.lifetime.owner(profile.id)
+    val address = normalizeBaseUrl(profile.baseUrl)?.toHttpUrlOrNull()?.toString()
+    var saved by remember { mutableStateOf(emptyList<ChatSummary>()) }
+    var selected by remember { mutableStateOf<String?>(null) }
+    var messages by remember { mutableStateOf(emptyList<ChatItem>()) }
+    var failed by remember { mutableStateOf(false) }
+    LaunchedEffect(selected) {
+        if (address == null) return@LaunchedEffect
+        val id = selected
+        failed = false
+        try {
+            withContext(Dispatchers.IO) {
+                app.lifetime.withOwner(owner) {
+                    val prefix = app.lifetime.historyPrefix(owner, address)
+                    if (id == null) saved = app.responses.savedChats(profile.id, prefix)
+                    else messages = transcriptOf(app.responses.saved(profile.id, prefix + id)?.second?.rows.orEmpty())
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            failed = true
+        }
+    }
+    if (selected != null) {
+        BackHandler { selected = null }
+        Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+            TextButton(onClick = { selected = null }) { Text(stringResource(R.string.common_back)) }
+            if (failed) Text(stringResource(R.string.setup_local_read_failed), color = ChatTheme.colors.dangerText)
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                items(messages) { item ->
+                    when (item) {
+                        is ChatItem.User -> Text(item.text, color = ChatTheme.colors.secondaryText)
+                        is ChatItem.Assistant -> Text(item.text, color = ChatTheme.colors.text)
+                        else -> Unit
+                    }
+                }
+            }
+        }
+        return
+    }
+    RecoveryScaffold(vm, profile, servers) {
+        Text(profile.name, color = ChatTheme.colors.text, fontSize = 24.sp)
+        Text(stringResource(R.string.setup_direct_notice), color = ChatTheme.colors.secondaryText)
+        Button(onClick = { vm.push(Screen.ServerEdit(profile.id)) }) { Text(stringResource(R.string.setup_server_settings)) }
+        // A different address must not inherit the old server’s credentials.
+        TextButton(onClick = { vm.push(Screen.ServerEdit(null)) }) { Text(stringResource(R.string.sidebar_add_server)) }
+        if (failed) Text(stringResource(R.string.setup_local_read_failed), color = ChatTheme.colors.dangerText)
+        saved.forEach { chat ->
+            TextButton(onClick = { messages = emptyList(); selected = chat.id }) { Text(chat.label.ifBlank { chat.id }, maxLines = 2) }
         }
     }
 }

@@ -107,6 +107,8 @@ Tailscale node or configures per-server proxies.
 
 On upgrade, previously routed profiles stay disconnected until you explicitly allow
 a direct connection. Their addresses, Dashboard sign-in and saved chats are retained.
+While disconnected you can read saved messages as text or sign out locally.
+For a different address, add a new server so the old sign-in is not sent to another host.
 Old proxy credentials and the embedded node identity are removed from the device.
 
 A link can fill the server form, for example:

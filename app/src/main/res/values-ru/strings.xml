@@ -184,6 +184,7 @@
     <string name="setup_address">Адрес</string>
     <string name="setup_direct_notice">Раньше этот сервер использовал прокси или встроенный Tailscale. Hermes подключится напрямую с сохранёнными данными входа. Если нужен VPN, сначала включите его на телефоне.</string>
     <string name="setup_confirm_direct">Подключаться напрямую</string>
+    <string name="setup_local_read_failed">Не удалось прочитать сохранённые чаты.</string>
     <string name="setup_save_failed">Не удалось сохранить сервер. Попробуйте ещё раз.</string>
     <string name="setup_check">Проверить</string>
     <string name="setup_check_ok">Сервер отвечает</string>

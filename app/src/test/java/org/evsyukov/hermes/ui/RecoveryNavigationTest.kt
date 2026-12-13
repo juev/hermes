@@ -15,6 +15,9 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.Density
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -60,6 +63,12 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.evsyukov.hermes.AppContainer
 import org.evsyukov.hermes.Connection
 import org.evsyukov.hermes.R
+import org.evsyukov.hermes.chat.ChatItem
+import org.evsyukov.hermes.chat.LiveGateway
+import org.evsyukov.hermes.chat.LiveServer
+import org.evsyukov.hermes.data.remote.ChatSummary
+import org.evsyukov.hermes.data.remote.HistoryPage
+import org.evsyukov.hermes.data.remote.StoredMessage
 import org.evsyukov.hermes.data.auth.Tokens
 import org.evsyukov.hermes.data.auth.TokenCipher
 import org.evsyukov.hermes.data.server.ServerProfile
@@ -357,6 +366,79 @@ class RecoveryNavigationTest {
         compose.onNodeWithText("Alpha").performClick()
         compose.onNodeWithText("Beta").performClick()
         waitForText(context.getString(R.string.setup_signin_title, profileB.name))
+    }
+
+    @Test
+    fun `cold upgrade reads saved chat offline then exchanges messages over the confirmed socket`() = runBlocking<Unit> {
+        val wire = LiveServer(LiveGateway())
+        dependencies += AutoCloseable { wire.close() }
+        val address = wire.http.url("/").toString()
+        val file = java.io.File.createTempFile("upgrade-", ".preferences_pb", context.cacheDir)
+        dependencies += AutoCloseable { check(!file.exists() || file.delete()) }
+        val data = PreferenceDataStoreFactory.create(scope = scope, produceFile = { file })
+        data.edit {
+            it[stringPreferencesKey("state")] = """{
+                "servers":[{"id":"old","name":"Old","baseUrl":"$address","proxy":{"type":"HTTP"}}],
+                "activeId":"old","tokens":{"old":{"accessToken":"saved-access"}},"historyIds":{"old":"saved-id"}
+            }"""
+        }
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, org.evsyukov.hermes.data.cache.CacheDatabase::class.java).allowMainThreadQueries().build()
+        dependencies += AutoCloseable { db.close() }
+        val cache = org.evsyukov.hermes.data.cache.ResponseCache(db.responses(), scope, { Long.MAX_VALUE })
+        val row = StoredMessage(1, "user", "saved question", null, emptyList(), null, null, 1.0, false, emptyList())
+        val summary = ChatSummary("s1", "Local mail", "", "gui", null, 1.0, 1.0, 1, false, false, false)
+        cache.save("old", """history:saved-id:[true,"$address","",""]:s1""", summary, HistoryPage(listOf(row), "s1", null))
+        val app = AppContainer(context, PlainCipher, responseCache = cache, serverData = data)
+        container = app
+        val vm = model(app)
+        viewModel = vm
+        show()
+        waitForText("Local mail")
+        compose.onNodeWithText("Local mail").performScrollTo().performClick()
+        waitForText("saved question")
+        assertThat(wire.requests).isEmpty()
+        assertThat(app.connection.value).isNull()
+        compose.onNodeWithText(context.getString(R.string.common_back)).performClick()
+        compose.onNodeWithText(context.getString(R.string.setup_server_settings)).performScrollTo().performClick()
+        waitForText(context.getString(R.string.setup_confirm_direct))
+        assertThat(wire.requests).isEmpty()
+        compose.onNodeWithText(context.getString(R.string.setup_confirm_direct)).performScrollTo().performClick()
+        awaitAccess(vm, Access.OK)
+        assertThat(app.servers.load().tokens["old"]?.accessToken).isEqualTo("saved-access")
+        withTimeout(15_000) {
+            current(app).socket.ready.first()
+            assertThat(wire.requests.any { it.url.encodedPath == "/api/auth/ws-ticket" && it.headers["Authorization"] == "Bearer saved-access" }).isTrue()
+            vm.openChat("s1")
+            val chat = checkNotNull(vm.chat.value)
+            while (chat.completedLoadCycles.get() == 0L) delay(5)
+            chat.send("hello", emptyList(), fromComposer = true)
+            checkNotNull(chat.submitCompletion).join()
+            assertThat(wire.submittedPrompts.get()).isEqualTo(1)
+            wire.sendEvent("message.complete", kotlinx.serialization.json.JsonObject(mapOf("text" to kotlinx.serialization.json.JsonPrimitive("wire reply"))))
+            chat.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.text == "wire reply" }
+        }
+    }
+
+    @Test
+    fun `a pending server can sign out locally and a notification never follows a switch`() = runBlocking<Unit> {
+        val old = RecoveryDispatcher()
+        val other = RecoveryDispatcher()
+        val pending = profile("old", "Old", server(old)).copy(requiresDirectConfirmation = true)
+        val direct = profile("direct", "Direct", server(other))
+        val app = start(listOf(direct, pending), direct.id, mapOf(pending.id to Tokens("old-token")))
+        val vm = requireNotNull(viewModel)
+        vm.switchServer(pending.id)
+        awaitGoneServer(app, vm)
+        vm.openChat("private-chat")
+        assertThat(vm.signOut(pending)).isTrue()
+        assertThat(app.servers.load().tokens).doesNotContainKey(pending.id)
+        assertThat(old.paths).isEmpty()
+        vm.openChat("private-chat")
+        vm.switchServer(direct.id)
+        awaitProfile(app, direct.id)
+        awaitAccess(vm, Access.OK)
+        assertThat(vm.chat.value?.state?.value?.storedId).isNotEqualTo("private-chat")
+        assertThat(other.paths.none { it.contains("private-chat") }).isTrue()
     }
 
     @Test

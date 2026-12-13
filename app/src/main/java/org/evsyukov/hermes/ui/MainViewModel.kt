@@ -42,6 +42,7 @@ import org.evsyukov.hermes.data.server.NativeResult
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.server.WorkOwner
 import org.evsyukov.hermes.data.server.parseServerLink
+import org.evsyukov.hermes.data.server.signOutLocal
 import org.evsyukov.hermes.ui.admin.AdminSection
 import org.evsyukov.hermes.ui.chat.ChatDraft
 import org.evsyukov.hermes.ui.chat.ChatDraftMemory
@@ -256,7 +257,7 @@ class MainViewModel(
     private val recovery = OfflineRecovery(access) { checkAccess() }
 
     /** A chat asked for before the server connection exists, e.g. by a notification at a cold start. */
-    private var pendingChat: String? = null
+    private var pendingChat: Pair<String?, String>? = null
 
     /** Numbers settings visits, so two visits are different routes. */
     private val routeVisits = AtomicLong()
@@ -315,9 +316,9 @@ class MainViewModel(
                 showCachedChats(connection, owner)
                 // A full memory has no slot for another new chat; the last stored chat can still open.
                 if (!newChat(connection, owner)) draftsOf(connection).mostRecentChatId()?.let { openChat(it, connection, owner) }
-                pendingChat?.let { id ->
+                pendingChat?.let { (server, id) ->
                     pendingChat = null
-                    openChat(id, connection, owner)
+                    if (server == null || server == owner.profileId) openChat(id, connection, owner)
                 }
                 if (accessOwner != owner || accessConnection !== connection || accessJob?.isCancelled != false) checkAccess(owner, connection)
             }
@@ -435,6 +436,7 @@ class MainViewModel(
 
     /** Switches the app to another saved server; its screen replaces the recovery one at once. */
     fun switchServer(id: String) {
+        pendingChat = null
         viewModelScope.launch { container.servers.activate(id) }
     }
 
@@ -605,7 +607,7 @@ class MainViewModel(
     fun openChat(id: String) {
         val connection = container.connection.value
         if (connection == null) {
-            pendingChat = id
+            pendingChat = container.servers.state.value.active?.id to id
             return
         }
         if (openChat(id, connection, connection.session.owner(), clearScreens = true)) _searchJourney.value = null
@@ -881,11 +883,11 @@ class MainViewModel(
 
     private fun prepareSignOut(target: ServerProfile, freshComposer: Boolean): suspend () -> LocalSignOutResult {
         val origin = container.connection.value
-        val owner = origin?.session?.owner()
+        val owner = origin?.session?.owner() ?: container.lifetime.owner(target.id)
         val route = stack.lastOrNull()
         val memory = container.drafts.existing(target.id)
         return {
-            if (origin == null || owner == null || owner.profileId != target.id) LocalSignOutResult.REJECTED
+            if (owner.profileId != target.id || (origin == null && !target.requiresDirectConfirmation)) LocalSignOutResult.REJECTED
             else executeSignOut(target, origin, owner, route, memory, freshComposer)
         }
     }
@@ -960,11 +962,15 @@ class MainViewModel(
 
     suspend fun signOut(target: ServerProfile): Boolean = prepareSignOut(target, freshComposer = false)() in setOf(LocalSignOutResult.COMPLETE, LocalSignOutResult.SUPERSEDED)
 
-    private suspend fun executeSignOut(target: ServerProfile, origin: Connection, owner: WorkOwner, route: Screen?, memory: ChatDraftMemory?, freshComposer: Boolean): LocalSignOutResult {
+    private suspend fun executeSignOut(target: ServerProfile, origin: Connection?, owner: WorkOwner, route: Screen?, memory: ChatDraftMemory?, freshComposer: Boolean): LocalSignOutResult {
         return viewModelScope.async {
             if (!eligible(owner, origin)) return@async LocalSignOutResult.REJECTED
             val result = try {
-                origin.session.signOut(target.id, owner, clearDrafts = { container.drafts.forgetCaptured(target.id, memory) }) { container.reads.clear(target.id) }
+                if (origin == null && container.servers.load().active != target) return@async LocalSignOutResult.REJECTED
+                val drafts: () -> Unit = { container.drafts.forgetCaptured(target.id, memory) }
+                val reads: suspend () -> Unit = { container.reads.clear(target.id) }
+                if (origin == null) container.servers.signOutLocal(owner, container.responses, drafts, reads)
+                else origin.session.signOut(target.id, owner, drafts, reads)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -983,6 +989,7 @@ class MainViewModel(
                 return@async LocalSignOutResult.FAILED
             }
             result as NativeResult.Applied
+            if (pendingChat?.first == target.id) pendingChat = null
             afterSignoutCleanup?.invoke()
             if (result.cleanupSuperseded || !eligible(result.owner, origin)) return@async LocalSignOutResult.SUPERSEDED
             if (result.cleanupError != null) {
@@ -997,11 +1004,11 @@ class MainViewModel(
             val popped = container.lifetime.publish(result.owner) {
                 if (container.connection.value === origin && stack.lastOrNull() === route) {
                     if (route is Screen.Settings) pop()
-                    if (freshComposer) newChat()
+                    if (freshComposer && origin != null) newChat()
                     true
                 } else false
             } == true
-            if (popped) checkAccess(result.owner, origin)
+            if (popped && origin != null) checkAccess(result.owner, origin)
             LocalSignOutResult.COMPLETE
         }.await()
     }

@@ -182,6 +182,7 @@
     <string name="setup_address">Address</string>
     <string name="setup_direct_notice">This server used a proxy or built-in Tailscale. Hermes will connect directly and use your saved sign-in. If you need a VPN, turn it on first.</string>
     <string name="setup_confirm_direct">Allow direct connection</string>
+    <string name="setup_local_read_failed">Could not read saved conversations.</string>
     <string name="setup_save_failed">Could not save the server. Try again.</string>
     <string name="setup_check">Check</string>
     <string name="setup_check_ok">Server responds</string>
