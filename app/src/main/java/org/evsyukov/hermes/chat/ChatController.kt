@@ -526,7 +526,7 @@ class ChatController(
     private val early = ArrayList<Heard>()
 
     // Only while a recovery resume is outstanding, before its live session id is known.
-    private var earlyCompletions: MutableMap<String, GatewayEvent>? = null
+    private var earlyTurns: MutableMap<String, GatewayEvent>? = null
 
     /** A question or a withdrawal as [observe] took it, with the place it came in among all it took. */
     private class Heard(val observation: Any, val ordinal: Long, val owner: WorkOwner)
@@ -853,14 +853,10 @@ class ChatController(
             coroutineScope {
                 val head = async { runCatching { chat.get(id) } }
                 // A history response must not replace live transcript changes made while it travelled.
-                // The revision is taken with the rows: nothing that comes over the live lane after
-                // this point can be in the page asked for below.
-                val before = synchronized(lock) {
+                val beforeHistory = synchronized(lock) {
                     flushStreamed()
-                    Triple(_state.value.items, historyShown, currentEventRevision)
+                    _state.value.items to historyShown
                 }
-                val beforeHistory = before.first to before.second
-                val pageRevision = before.third
 
                 // Start with the newest page; backfill stays off the live join path.
                 val history = async { runCatching { chat.recentHistory(id) } }
@@ -877,7 +873,7 @@ class ChatController(
                     read.getOrNull()?.let { recent ->
                         if (historyScope != session.historyScope(owner, id)) return@async null
                         val shown = recent.including(saved?.second)
-                        showRecent(owner, id, historyScope, shown, beforeHistory, pageRevision)
+                        showRecent(owner, id, historyScope, shown, beforeHistory)
                         val detail = if (head.isCompleted) head.await().getOrNull() else null
                         retain(origin, id, recent, detail)
                         publish(owner) { synchronized(lock) {
@@ -930,11 +926,11 @@ class ChatController(
                             } else {
                                 val generationAtStart = socket.connections.value
                                 suspend fun resumeAndBind(): JoinAnswer {
-                                    if (recovering) synchronized(lock) { earlyCompletions = mutableMapOf() }
+                                    if (recovering) synchronized(lock) { earlyTurns = mutableMapOf() }
                                     try {
                                         return resume(id, owner).also { bindLoad(it) }
                                     } finally {
-                                        if (recovering) synchronized(lock) { earlyCompletions = null }
+                                        if (recovering) synchronized(lock) { earlyTurns = null }
                                     }
                                 }
                                 val joinAnswer = try {
@@ -961,8 +957,8 @@ class ChatController(
                 (firstRead.exceptionOrNull() as? CancellationException)?.let { throw it }
                 // The parallel page may predate a completion that the idle snapshot already saw.
                 val bound = joined?.getOrNull()?.first
-                val catchUp = recovering && (before.first.lastOrNull() as? ChatItem.Assistant)?.streaming == true &&
-                    bound != null && bound.transport == validJoin() && bound.running == false &&
+                val catchUp = recovering && bound != null && bound.transport == validJoin() &&
+                    bound.running == false && !_state.value.running &&
                     !sends.protects(bound.activity) && !closed && publicationEligible(origin) &&
                     historyScope == session.historyScope(owner, id)
                 val earlyPage = if (catchUp) null else shown
@@ -989,10 +985,8 @@ class ChatController(
                         val replaceLocal = origin.historyItemsAtAction != null && !_state.value.running && _state.value.items === origin.historyItemsAtAction
                         showHistory(
                             historyItems, beforeHistory, joined?.getOrNull()?.first, hasEarlier = page.hasEarlier,
-                            // Nothing came over the live lane since the page was asked for: the rows
-                            // of that lane are what the page holds, not a second copy of it.
-                            pageCoversLive = currentEventRevision == pageRevision,
-                            retireLive = if (currentEventRevision == pageRevision) provenLiveKeys(page) else emptySet(),
+                            // A commit may precede the HTTP snapshot even if its event arrived later.
+                            stored = provenLiveKeys(page),
                         )
                         if (origin.historyItemsAtAction != null) edit { state ->
                             if (replaceLocal) state.copy(items = historyItems, currentObservationId = null, historyRefresh = state.historyRefresh + 1)
@@ -1033,13 +1027,8 @@ class ChatController(
         hasEarlier: Boolean? = null,
         /** The load is not over after this page: it still waits for its join, and says so. */
         keepLoading: Boolean = false,
-        /**
-         * Nothing came over the live lane since this page was asked for. Only an exact stored-row
-         * receipt can displace a settled remote bubble; words and parts never identify a turn.
-         */
-        pageCoversLive: Boolean = false,
         /** Remote live bubbles a terminal receipt proves this page replaced; see [provenLiveKeys]. */
-        retireLive: Set<String> = emptySet(),
+        stored: Set<String>,
     ) {
         edit { state ->
             fun ChatState.withEarlier(): ChatState = if (hasEarlier == null) this else copy(hasEarlier = hasEarlier)
@@ -1048,7 +1037,6 @@ class ChatController(
             // A fresh idle join newer than the local send may still restore authoritative history.
             val keepStreaming = state.running && state.items.any { it is ChatItem.Assistant && it.streaming } &&
                 (join == null || sends.protects(join.activity) || state.items !== join.boundItems)
-            val stored = if (pageCoversLive) retireLive else emptySet()
             if (before.second && (state.items !== (join?.boundItems ?: before.first) || keepStreaming)) {
                 return@edit state.copy(items = if (stored.isEmpty()) state.items else state.items.filterNot { it.key in stored }, storedHistory = history).finished().withEarlier()
             }
@@ -1059,7 +1047,7 @@ class ChatController(
             val liveTail = state.items.lastOrNull() as? ChatItem.Assistant
             val storedTail = history.lastOrNull() as? ChatItem.Assistant
             val localPrompt = state.items.any { it is ChatItem.User && it.rowId == null }
-            if (!before.second && join?.boundRevision != null && !localPrompt && liveTail != null && storedTail != null && liveTail.key.startsWith("live")) {
+            if (!before.second && join?.boundRevision != null && !localPrompt && liveTail != null && storedTail != null && liveTail.key !in stored && liveTail.key.startsWith("live")) {
                 val currentTools = liveTail.parts.filterIsInstance<Part.Tool>().mapTo(HashSet()) { it.run.id }
                 val context = storedTail.parts.filter { it !is Part.Text && (it !is Part.Tool || it.run.id !in currentTools) }
                 return@edit state.copy(items = history.dropLast(1) + liveTail.copy(parts = context + liveTail.parts), storedHistory = history).finished().withEarlier()
@@ -1163,7 +1151,7 @@ class ChatController(
      * delayed: the detail of the chat, the lookup of a live session, or its resume. The join, when it
      * comes, then reconciles what is already there rather than replacing it.
      */
-    private fun showRecent(owner: WorkOwner, id: String, scope: String, page: HistoryPage, before: Pair<List<ChatItem>, Boolean>, pageRevision: Long) =
+    private fun showRecent(owner: WorkOwner, id: String, scope: String, page: HistoryPage, before: Pair<List<ChatItem>, Boolean>) =
         publish(owner) {
             synchronized(lock) {
                 if (closed || scope != session.historyScope(owner, id)) return@synchronized
@@ -1172,11 +1160,9 @@ class ChatController(
                 // merges them with the stored tail when it comes, and nothing that streamed is lost.
                 // The transcript no longer waits for the load, but the load is not over: the chat
                 // still says it is opening until its join lands.
-                val coversLive = currentEventRevision == pageRevision
                 showHistory(
                     transcriptOf(page.rows), before, null, keepLiveRows = true, hasEarlier = page.hasEarlier,
-                    keepLoading = true, pageCoversLive = coversLive,
-                    retireLive = if (coversLive) provenLiveKeys(page) else emptySet(),
+                    keepLoading = true, stored = provenLiveKeys(page),
                 )
             }
         }
@@ -1514,11 +1500,14 @@ class ChatController(
         answer.answer.string("session_id")?.let { takeLive(it, answer.transport, answer.owner) }
         answer.boundItems = _state.value.items
         answer.boundRevision = currentEventRevision
-        // The terminal can beat binding. Never apply an old completion to an idle or newer turn.
-        val terminal = answer.answer.string("session_id")?.let { earlyCompletions?.get(it) }
-        if (terminal != null && terminal.transport == validJoin() && terminal.transport == answer.transport &&
-            answer.running == true && !sends.protects(answer.activity)
-        ) applyEvent(terminal, answer.owner)
+        // The latest turn boundary can overtake the snapshot; never replay a boundary it already reflects.
+        val boundary = answer.answer.string("session_id")?.let { earlyTurns?.get(it) }
+        if (boundary != null && boundary.transport == validJoin() && boundary.transport == answer.transport &&
+            !sends.protects(answer.activity)
+        ) {
+            val started = boundary.type == "message.start"
+            if (answer.running != null && started != answer.running) applyEvent(boundary, answer.owner)
+        }
     } }
 
     /**
@@ -2575,8 +2564,7 @@ class ChatController(
                     if (liveOwner != origin.owner) return@synchronized
                     if (event.transport == joinedOn) return@synchronized applyEvent(event, origin.owner)
                     val id = event.sessionId ?: return@synchronized
-                    if (event.type == "message.complete") earlyCompletions?.put(id, event)
-                    if (event.type == "message.start") earlyCompletions?.remove(id)
+                    if (event.type == "message.start" || event.type == "message.complete") earlyTurns?.put(id, event)
                 }
             }
         }
