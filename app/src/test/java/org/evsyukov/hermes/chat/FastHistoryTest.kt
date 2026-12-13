@@ -314,6 +314,76 @@ class FastHistoryTest {
     }
 
     @Test
+    fun `a hidden transcript cannot reappear after credentials are revoked`() = runBlocking<Unit> {
+        val server = serve(PagedChat(4))
+        val session = session(server)
+        val store = checkNotNull(lastStore)
+        store.setTokens(PROFILE, org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "first"))
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val chat = open(server, RestGateway().apply { holdLookup = gate })
+        try {
+            withTimeout(10_000) { chat.state.first { it.items.size == 4 } }
+            chat.setVisible(false)
+            store.authority.commitRefresh(store, PROFILE, session.owner().generation, null)
+        } finally { gate.complete(Unit) }
+        withTimeout(10_000) { chat.loadCompletion!!.await() }
+        assertThat(chat.working.items).isEmpty()
+        chat.setVisible(true)
+        assertThat(chat.state.value.items).isEmpty()
+        assertThat(chat.state.value.title).isEmpty()
+    }
+
+    @Test
+    fun `a renewed owner cannot bind a resume after its credentials were revoked`() = runBlocking<Unit> {
+        val backend = PagedChat(4)
+        val gateway = RestGateway()
+        val chat = open(serve(backend), gateway)
+        chat.settled()
+        val session = checkNotNull(lastSession)
+        val store = checkNotNull(lastStore)
+        val old = session.owner()
+        store.setTokens(PROFILE, org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "second"))
+        assertThat(session.owner()).isNotEqualTo(old)
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        gateway.holdResume = gate
+        backend.summary = """{"id":"s1","is_active":true}"""
+        val bound = kotlinx.coroutines.CompletableDeferred<Unit>()
+        chat.afterLiveBound = { bound.complete(Unit) }
+        chat.reload()
+        try {
+            withTimeout(10_000) { while ("session.resume" !in gateway.methods) kotlinx.coroutines.delay(5) }
+            store.authority.commitRefresh(store, PROFILE, session.owner().generation, null)
+        } finally { gate.complete(Unit) }
+        withTimeout(10_000) { chat.loadCompletion!!.await() }
+        assertThat(bound.isCompleted).isFalse()
+        assertThat(chat.state.value.items).isEmpty()
+    }
+
+    @Test
+    fun `undo of an unsaved identical prompt preserves the previous saved turn`() = runBlocking<Unit> {
+        val backend = PagedChat(2)
+        val gateway = RestGateway()
+        val chat = open(serve(backend), gateway)
+        chat.settled()
+        val session = checkNotNull(lastSession)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        suspend fun sendAndAwait(count: Int) {
+            chat.send("m3", emptyList())
+            withTimeout(10_000) { while (gateway.methods.count { it == "prompt.submit" } < count) kotlinx.coroutines.delay(5) }
+        }
+        sendAndAwait(1)
+        backend.rows += listOf(backend.row(3), backend.row(4))
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        val saved = checkNotNull(session.savedHistory(owner, "s1")).second.rows
+        assertThat(saved).hasSize(4)
+        sendAndAwait(2)
+        chat.editLast("edited second prompt")
+        withTimeout(10_000) { while (gateway.methods.count { it == "prompt.submit" } < 3) kotlinx.coroutines.delay(5) }
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows).isEqualTo(saved)
+    }
+
+    @Test
     fun `a late detail updates offline metadata without delaying backfill`() = runBlocking<Unit> {
         val gate = PagedChat.Gate()
         val backend = PagedChat(120).apply { detailGate = gate }
