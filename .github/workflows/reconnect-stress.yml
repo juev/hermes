@@ -18,9 +18,11 @@ permissions:
   contents: read
 
 jobs:
-  stress:
+  # Debug and release builds with the tailnet node, unit tests, lint. The release is built unsigned: it is
+  # there to catch what R8 breaks.
+  build:
+    timeout-minutes: 25
     runs-on: ubuntu-latest
-    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -33,7 +35,6 @@ jobs:
           cache-dependency-path: tailnet/go.sum
       - uses: gradle/actions/setup-gradle@v6
       - name: Install the native NDK
-        shell: bash
         run: |
           mkdir -p build/native-evidence
           revision=$(cat scripts/android-ndk-version)
@@ -42,23 +43,48 @@ jobs:
           for variable in ANDROID_NDK_HOME ANDROID_NDK_ROOT NDK_HOME NDK_ROOT; do
             echo "$variable=$ANDROID_HOME/ndk/$revision" >> "$GITHUB_ENV"
           done
+      - name: Test native guards
+        run: python3 -B -m unittest discover -s scripts/tests -v
       - run: ./scripts/build-tailnet.sh
-      - name: Check three Dashboard rejoin races
+      - name: Build, test and lint with a deadline
         shell: bash
         run: |
           set -o pipefail
-          timeout -k 20s 7m ./gradlew --console=plain --no-build-cache --no-configuration-cache --info \
-            :app:testDebugUnitTest \
-            --tests "org.evsyukov.hermes.chat.FastOpenTest.session info after an idle rejoin does not strand the queue" \
-            --tests "org.evsyukov.hermes.chat.FastOpenTest.a terminal delivered between resume snapshot and binding is not lost" \
-            --tests "org.evsyukov.hermes.chat.FastOpenTest.a page captured before idle rejoin cannot hide the stored final answer" \
-            2>&1 | tee run-1.log
-      - name: Collect test reports
+          timeout -k 30s 18m ./gradlew --console=plain assembleDebug testDebugUnitTest lintDebug assembleRelease 2>&1 | tee gradle.log
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: recovery-reports
+          path: |
+            gradle.log
+            app/build/test-results/testDebugUnitTest/TEST-*.xml
+          if-no-files-found: error
+      - name: Validate native APKs
+        run: |
+          zipalign=$(ls "$ANDROID_HOME"/build-tools/*/zipalign | sort -V | tail -1)
+          reports=$(mktemp -d build/native-evidence/ci-apks.XXXXXX)
+          python3 scripts/validate-native-artifact.py app/build/outputs/apk/debug/app-debug.apk --zipalign "$zipalign" --report "$reports/debug.json"
+          python3 scripts/validate-native-artifact.py app/build/outputs/apk/release/app-release-unsigned.apk --zipalign "$zipalign" --report "$reports/release.json"
+      - name: Retain native evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: reconnect-stress
-          path: |
-            run-1.log
-            app/build/test-results/testDebugUnitTest/TEST-*.xml
+          name: ci-native-evidence
+          path: build/native-evidence/
           if-no-files-found: error
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: reports
+          path: app/build/reports/
+
+  # The hermes-push plugin of the server, offline.
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - working-directory: server/hermes-push
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography http_ece
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests
