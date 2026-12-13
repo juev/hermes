@@ -59,6 +59,13 @@ class ProfileLifetime private constructor(private val backing: Any) {
     /** Guards only short, non-suspending epoch/binding publication and synchronous application. */
     private val guard = Any()
 
+    // Rotate in the credential edit, before a new sign-in can supersede deferred Room cleanup.
+    private val historyIds = ConcurrentHashMap<String, String>()
+    internal fun historyId(profile: String) = historyIds[profile].orEmpty()
+    internal val historyWriters = ConcurrentHashMap<Pair<String, String>, Long>()
+    private val historyGate = Mutex()
+    internal suspend fun <T> withHistory(block: suspend () -> T): T = historyGate.withLock { block() }
+
     // A request made before an undo or deletion cannot restore the retired rows.
     private val historyVersions = ConcurrentHashMap<Pair<String, String>, Long>()
     internal fun historyVersion(profile: String, key: String) = historyVersions[profile to key] ?: 0L
@@ -73,6 +80,13 @@ class ProfileLifetime private constructor(private val backing: Any) {
     /** The removal marker of a profile that is absent; a later profile with the same id has none. */
     private val removals = HashMap<String, Long>()
     private var bootstrapped = false
+
+    internal val credentialChanges = MutableStateFlow(0L)
+    private fun refreshBinding(profileId: String, at: Long, tokens: Tokens?) {
+        if (epochs[profileId] != at) return
+        bindings[profileId] = Bound(at, tokens)
+        credentialChanges.value++
+    }
 
     private val _owners = MutableStateFlow<Map<String, WorkOwner>>(emptyMap())
     private val _removalOwners = MutableStateFlow<Map<String, WorkOwner>>(emptyMap())
@@ -176,6 +190,7 @@ class ProfileLifetime private constructor(private val backing: Any) {
         val state = store.load()
         synchronized(guard) {
             if (!bootstrapped) {
+                historyIds.putAll(state.historyIds)
                 state.servers.forEach { profile ->
                     val generation = ++next
                     epochs[profile.id] = generation
@@ -207,6 +222,7 @@ class ProfileLifetime private constructor(private val backing: Any) {
         synchronized(guard) {
             state.servers.forEach { profile ->
                 if (epochs.containsKey(profile.id)) return@forEach
+                historyIds[profile.id] = state.historyIds[profile.id].orEmpty()
                 val generation = ++next
                 epochs[profile.id] = generation
                 bindings[profile.id] = Bound(generation, state.tokens[profile.id])
@@ -262,7 +278,7 @@ class ProfileLifetime private constructor(private val backing: Any) {
                 try {
                     store.writeCredentialsNow(profileId, tokens)
                     synchronized(guard) {
-                        if (epochs[profileId] == at) bindings[profileId] = Bound(at, tokens)
+                        refreshBinding(profileId, at, tokens)
                     }
                     NativeResult.Applied(WorkOwner(profileId, at))
                 } catch (e: CancellationException) {
@@ -270,7 +286,7 @@ class ProfileLifetime private constructor(private val backing: Any) {
                 } catch (e: Exception) {
                     if (diskMatches(store, profileId, tokens) == true && holds(profileId, at)) {
                         synchronized(guard) {
-                            if (epochs[profileId] == at) bindings[profileId] = Bound(at, tokens)
+                            refreshBinding(profileId, at, tokens)
                         }
                         NativeResult.Applied(WorkOwner(profileId, at))
                     } else {
@@ -317,20 +333,21 @@ class ProfileLifetime private constructor(private val backing: Any) {
      * [NativeResult.Failed]. If the disk shows the clear anyway, the retirement is published.
      * Cleanup that follows belongs to the returned generation and must check it before running.
      */
-    suspend fun retireAndClear(store: ServerStore, profileId: String, expected: WorkOwner = owner(profileId), clearHistory: suspend () -> Unit = {}): NativeResult =
+    suspend fun retireAndClear(store: ServerStore, profileId: String, expected: WorkOwner = owner(profileId)): NativeResult =
         gate.withLock {
             bootstrapLocked(store)
             if (expected.profileId != profileId || !holds(profileId, expected.generation)) return@withLock NativeResult.Rejected
             val generation = synchronized(guard) { ++next }
+            val historyId = java.util.UUID.randomUUID().toString()
             withContext(NonCancellable) {
-                val result = try {
-                    store.writeCredentialsNow(profileId, null)
-                    NativeResult.Applied(publishRetired(profileId, generation))
+                try {
+                    store.writeCredentialsNow(profileId, null, historyId)
+                    NativeResult.Applied(publishRetired(profileId, generation, historyId))
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     when (diskMatches(store, profileId, null)) {
-                        true -> NativeResult.Applied(publishRetired(profileId, generation))
+                        true -> NativeResult.Applied(publishRetired(profileId, generation, historyId))
                         // The old bytes are still on disk: the clear did not happen, so the owner
                         // and its credentials stay and the failure is reported.
                         false -> NativeResult.Failed(e)
@@ -339,7 +356,6 @@ class ProfileLifetime private constructor(private val backing: Any) {
                         null -> NativeResult.Failed(e)
                     }
                 }
-                result.clearSaved(clearHistory)
             }
         }
 
@@ -349,12 +365,12 @@ class ProfileLifetime private constructor(private val backing: Any) {
      * reported an error. Once removed, the profile has no generation, so a retained session
      * cannot cache, refresh or sign in against it.
      */
-    suspend fun removeProfile(store: ServerStore, profileId: String, expected: WorkOwner = owner(profileId), clearHistory: suspend () -> Unit = {}): NativeResult =
+    suspend fun removeProfile(store: ServerStore, profileId: String, expected: WorkOwner = owner(profileId)): NativeResult =
         gate.withLock {
             bootstrapLocked(store)
             if (expected.profileId != profileId || !holds(profileId, expected.generation)) return@withLock NativeResult.Rejected
             withContext(NonCancellable) {
-                val result = try {
+                try {
                     store.deleteProfileNow(profileId)
                     NativeResult.Applied(removePublished(profileId))
                 } catch (e: CancellationException) {
@@ -366,22 +382,8 @@ class ProfileLifetime private constructor(private val backing: Any) {
                         NativeResult.Failed(e)
                     }
                 }
-                result.clearSaved(clearHistory)
             }
         }
-
-    // Purge before releasing the gate: a new login can supersede the later cache cleanup.
-    private suspend fun NativeResult.clearSaved(clear: suspend () -> Unit): NativeResult {
-        if (this !is NativeResult.Applied) return this
-        return try {
-            clear()
-            this
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (failure: Exception) {
-            copy(cleanupError = failure)
-        }
-    }
 
     private fun publishFresh(profileId: String, tokens: Tokens): WorkOwner = synchronized(guard) {
         val generation = ++next
@@ -392,7 +394,8 @@ class ProfileLifetime private constructor(private val backing: Any) {
         owner
     }
 
-    private fun publishRetired(profileId: String, generation: Long): WorkOwner = synchronized(guard) {
+    private fun publishRetired(profileId: String, generation: Long, historyId: String): WorkOwner = synchronized(guard) {
+        historyIds[profileId] = historyId
         val owner = WorkOwner(profileId, generation)
         epochs[profileId] = generation
         bindings[profileId] = Bound(generation, null)
@@ -402,6 +405,7 @@ class ProfileLifetime private constructor(private val backing: Any) {
 
     private fun removePublished(profileId: String): WorkOwner = synchronized(guard) {
         val marker = ++next
+        historyIds.remove(profileId)
         epochs.remove(profileId)
         bindings.remove(profileId)
         removals[profileId] = marker

@@ -34,6 +34,7 @@ data class ServerState(
     val servers: List<ServerProfile> = emptyList(),
     val activeId: String? = null,
     val tokens: Map<String, Tokens> = emptyMap(),
+    val historyIds: Map<String, String> = emptyMap(),
 ) {
     val active: ServerProfile? get() = servers.firstOrNull { it.id == activeId } ?: servers.firstOrNull()
 }
@@ -97,11 +98,12 @@ class ServerStore(private val context: Context, private val cipher: TokenCipher,
 
     suspend fun save(profile: ServerProfile, makeActive: Boolean = true) = update { state ->
         val others = state.servers.filterNot { it.id == profile.id }
-        state.copy(servers = others + profile, activeId = if (makeActive) profile.id else state.activeId)
+        val ids = if (others.size == state.servers.size) state.historyIds + (profile.id to java.util.UUID.randomUUID().toString()) else state.historyIds
+        state.copy(servers = others + profile, activeId = if (makeActive) profile.id else state.activeId, historyIds = ids)
     }
 
-    suspend fun remove(id: String, expected: WorkOwner = authority.owner(id), clearHistory: suspend () -> Unit = {}): NativeResult {
-        val result = authority.removeProfile(this, id, expected, clearHistory)
+    suspend fun remove(id: String, expected: WorkOwner = authority.owner(id)): NativeResult {
+        val result = authority.removeProfile(this, id, expected)
         if (result !is NativeResult.Applied) return result
         var error: Exception? = result.cleanupError
         val cleaned = authority.withRemoval(id, result.owner.generation) {
@@ -131,11 +133,12 @@ class ServerStore(private val context: Context, private val cipher: TokenCipher,
     @Volatile
     internal var afterCredentialWrite: (suspend () -> Unit)? = null
 
-    internal suspend fun writeCredentialsNow(serverId: String, tokens: Tokens?) {
+    internal suspend fun writeCredentialsNow(serverId: String, tokens: Tokens?, historyId: String? = null) {
         backing.edit { prefs ->
             val current = prefs[KEY]?.let(::open) ?: ServerState()
             val updated = current.copy(
                 tokens = if (tokens == null) current.tokens - serverId else current.tokens + (serverId to tokens),
+                historyIds = if (historyId == null) current.historyIds else current.historyIds + (serverId to historyId),
             )
             prefs[KEY] = cipher.encrypt(json.encodeToString(ServerState.serializer(), updated))
         }
@@ -145,7 +148,7 @@ class ServerStore(private val context: Context, private val cipher: TokenCipher,
     /** Removes a profile, its credentials and its active selection in one serialized edit. */
     internal suspend fun deleteProfileNow(id: String) = updateNow { state ->
         val rest = state.servers.filterNot { it.id == id }
-        state.copy(servers = rest, tokens = state.tokens - id, activeId = if (state.activeId == id) rest.firstOrNull()?.id else state.activeId)
+        state.copy(servers = rest, tokens = state.tokens - id, historyIds = state.historyIds - id, activeId = if (state.activeId == id) rest.firstOrNull()?.id else state.activeId)
     }
 
     private fun open(sealed: String): ServerState? = try {

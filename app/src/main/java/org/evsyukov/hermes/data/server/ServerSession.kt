@@ -93,9 +93,11 @@ class ServerSession(
     fun chatFor(owner: WorkOwner): ChatApi = ChatApi(http, reads.ownedBy(owner), cachedReads?.ownedBy(owner), owner) { historyScope(owner, it) }
 
     // The process generation fences writes, but is not a stable identity across restarts.
-    private fun historyPrefix(owner: WorkOwner): String {
+    internal val credentialChanges get() = authority.credentialChanges
+    internal fun historyPrefix(owner: WorkOwner): String {
         val account = authority.credentials(profile.id, owner.generation)
         return "history:" + kotlinx.serialization.json.buildJsonArray {
+            add(JsonPrimitive(authority.historyId(profile.id)))
             add(JsonPrimitive(observationServer))
             add(JsonPrimitive(account?.provider))
             add(JsonPrimitive(account?.userId))
@@ -110,15 +112,18 @@ class ServerSession(
     internal fun currentHistory(owner: WorkOwner, id: String, page: HistoryPage) =
         page.requestScope == null || page.requestScope == historyScope(owner, id)
 
-    internal suspend fun undoHistory(owner: WorkOwner, id: String, rowId: Long?, scope: String) {
+    internal suspend fun undoHistory(owner: WorkOwner, id: String, rowId: Long?, sent: String, after: Long?, scope: String) {
         if (cache == null || owner.profileId != profile.id) return
-        authority.withOwner(owner) {
-            if (scope != historyScope(owner, id)) return@withOwner
+        // A stalled observation journal holds the auth gate. Undo only needs the history lock.
+        authority.withHistory {
+            if (!holds(owner) || scope != historyScope(owner, id)) return@withHistory
             val key = historyPrefix(owner) + id
             authority.invalidateHistory(profile.id, key)
-            val (header, saved) = cache.saved(profile.id, key) ?: return@withOwner
-            val at = saved.rows.indexOfLast { it.role == "user" && !it.hidden && (rowId == null || it.rowId == rowId) }
-            if (at < 0) return@withOwner
+            val (header, saved) = cache.saved(profile.id, key) ?: return@withHistory
+            val at = saved.rows.indexOfLast { it.role == "user" && !it.hidden }
+            val user = saved.rows.getOrNull(at) ?: return@withHistory
+            if (rowId != null && user.rowId != rowId) return@withHistory
+            if (rowId == null && (after == null || user.rowId <= after || user.text != sent)) return@withHistory
             if (at == 0) cache.drop(profile.id, key) else {
                 val kept = saved.rows.take(at)
                 val complete = !saved.hasEarlier || kept.last().rowId <= (saved.completeThrough ?: 0L)
@@ -146,23 +151,25 @@ class ServerSession(
         summary: ChatSummary? = null, wanted: () -> Boolean = { true },
     ): HistoryPage = withContext(Dispatchers.IO) {
         if (cache == null || owner.profileId != profile.id || page.session != null && page.session != id) return@withContext page
-        authority.withOwner(owner) {
-            if (!keepsLocalData || !currentHistory(owner, id, page) || !observations.valid(ticket, id) || !wanted()) return@withOwner page
+        authority.withHistory {
+            if (!holds(owner) || !keepsLocalData || !currentHistory(owner, id, page) || !observations.valid(ticket, id) || !wanted()) return@withHistory page
             val key = historyPrefix(owner) + id
             val old = cache.saved(profile.id, key)
             val merged = page.including(old?.second)
-            if (merged.rows.isEmpty()) return@withOwner merged
+            if (merged.rows.isEmpty()) return@withHistory merged
             val detail = summary?.takeIf { it.id == id } ?: old?.first ?: ChatSummary(
                 id, "", merged.rows.firstOrNull { !it.hidden && it.role == "user" }?.text.orEmpty().take(100),
                 "", null, merged.rows.first().timestamp, merged.rows.last().timestamp, merged.rows.size,
                 pinned = false, archived = false, active = false,
             )
             val header = detail.copy(title = detail.title.take(1024), preview = detail.preview.take(1024), active = false)
-            if (wanted() && (old == null || old.first != header || old.second != merged.copy(receiptRows = emptyList(), requestScope = null))) {
+            if (holds(owner) && currentHistory(owner, id, page) && wanted() &&
+                (old == null || old.first != header || old.second != merged.copy(receiptRows = emptyList(), requestScope = null))) {
                 cache.save(profile.id, key, header, merged)
+                authority.historyWriters[profile.id to key] = owner.generation
             }
             merged
-        } ?: page
+        }
     }
 
     /** Stops this session from writing to the phone's cache: its server is leaving. */
@@ -175,8 +182,20 @@ class ServerSession(
         publish(owner) { keepsLocalData = true }
     }
 
+    // An acknowledged DELETE still owns the old snapshot even after a same-account login.
+    internal suspend fun forgetHistory(owner: WorkOwner, scope: String) = authority.withHistory {
+        val key = scope.substringAfter(':')
+        val writer = authority.historyWriters[profile.id to key]
+        if (owner.profileId == profile.id && (writer == null || writer <= owner.generation) &&
+            scope == "${authority.historyVersion(profile.id, key)}:$key") {
+            authority.invalidateHistory(profile.id, key)
+            cache?.drop(profile.id, key)
+            authority.historyWriters.remove(profile.id to key)
+        }
+    }
+
     /** Drops what the phone keeps of a deleted chat. */
-    suspend fun forgetChat(id: String, owner: WorkOwner = owner(), wanted: () -> Boolean = { true }) {
+    suspend fun forgetChat(id: String, owner: WorkOwner = owner(), clearSaved: Boolean = true, wanted: () -> Boolean = { true }) {
         if (owner.profileId != profile.id) return
         authority.withOwner(owner) {
             var failure: Exception? = null
@@ -185,9 +204,7 @@ class ServerSession(
                 catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
                 catch (error: Exception) { val first = failure; if (first == null) failure = error else if (first !== error) first.addSuppressed(error) }
             }
-            val key = historyPrefix(owner) + id
-            if (wanted()) authority.invalidateHistory(profile.id, key)
-            obligation { cache?.drop(profile.id, key, wanted) }
+            if (clearSaved) obligation { if (wanted()) forgetHistory(owner, historyScope(owner, id)) }
             obligation { cache?.drop(profile.id, cacheKey("api/sessions/$id", emptyMap()), wanted) }
             obligation { cache?.forget(profile.id, "api/sessions/$id/", wanted) }
             obligation { if (wanted()) observations.clearAdmitted(profile.id, observationServer, id) }
@@ -266,7 +283,7 @@ class ServerSession(
      */
     suspend fun signOut(profileId: String, expected: WorkOwner = owner(), clearDrafts: () -> Unit = {}, clearReads: suspend () -> Unit = {}): NativeResult {
         if (profileId != profile.id) return NativeResult.Rejected
-        val result = authority.retireAndClear(store, profile.id, expected) { cache?.clearHistory(profile.id) }
+        val result = authority.retireAndClear(store, profile.id, expected)
         if (result !is NativeResult.Applied) return result
         var failure: Exception? = result.cleanupError
         suspend fun obligation(block: suspend () -> Unit) {
@@ -279,7 +296,7 @@ class ServerSession(
         }
         val cleaned = authority.withRetirement(profile.id, result.owner.generation) {
             retireLocalData()
-            obligation { cache?.forget(profile.id) }
+            obligation { authority.withHistory { cache?.forget(profile.id) } }
             obligation { observations.clearAdmitted(profile.id) }
             obligation(clearReads)
             obligation { clearDrafts() }

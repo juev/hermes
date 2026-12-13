@@ -95,8 +95,6 @@ class ResponseCache(
         lock.withLock { if (wanted()) { onForgetStarting?.invoke(server); dao.deleteStarting(server, prefix) } }
     }
 
-    internal suspend fun clearHistory(server: String) = dao.deleteStarting(server, "history:")
-
     suspend fun drop(server: String, request: String, wanted: () -> Boolean = { true }) = withContext(Dispatchers.IO) {
         lock.withLock { if (wanted()) dao.delete(server, request) }
     }

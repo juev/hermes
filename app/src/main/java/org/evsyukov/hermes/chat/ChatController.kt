@@ -435,6 +435,16 @@ class ChatController(
      * from there instead of from rows the reader may have scrolled past.
      */
     private var visiblePage: HistoryPage? = null
+    private var rewriteAfter: Long? = null
+    private val initialAccount = session.historyPrefix(initialWork.owner)
+
+    private fun clearRevokedHistory() = synchronized(lock) {
+        earlierEpoch.incrementAndGet()
+        observedHistory = null
+        visiblePage = null
+        historyShown = false
+        edit { ChatState(storedId = it.storedId) }
+    }
 
     /**
      * Numbers each read of an earlier page, and each load that replaces the page it was asked from:
@@ -584,6 +594,13 @@ class ChatController(
     init {
         observationRecovery = launchOwned(initialWork) { restoreObservations(initialWork.owner, initialWork.chat.orEmpty()) }
         jobs += observationRecovery
+        jobs += scope.launch {
+            session.credentialChanges.collect {
+                publish(initialWork.owner) {
+                    if (initialAccount != session.historyPrefix(initialWork.owner)) clearRevokedHistory()
+                }
+            }
+        }
         jobs += scope.launch { socket.events.collect(::onEvent) }
         jobs += scope.launch { socket.requests.collect(::onRequest) }
         // The connection of the join is lost: nothing it confirmed takes an answer any more. The check
@@ -848,11 +865,14 @@ class ChatController(
                 val shownEarly = if (origin.historyItemsAtAction == null) async {
                     val read = history.await()
                     (read.exceptionOrNull() as? CancellationException)?.let { throw it }
+                    if (read.isFailure) publish(owner) { edit { state ->
+                        if (state.hasEarlier) state.copy(earlierError = strings.get(R.string.chat_earlier_failed)) else state
+                    } }
                     read.getOrNull()?.let { recent ->
                         if (historyScope != session.historyScope(owner, id)) return@async null
                         val shown = recent.including(saved?.second)
-                        showRecent(owner, shown, beforeHistory, pageRevision)
-                        val page = retain(origin, id, recent, saved?.second, head.await().getOrNull())
+                        showRecent(owner, id, historyScope, shown, beforeHistory, pageRevision)
+                        val page = retain(origin, id, recent, saved?.second, if (head.isCompleted) head.await().getOrNull() else null)
                         publish(owner) { synchronized(lock) {
                             if (!closed && visiblePage === shown && historyScope == session.historyScope(owner, id)) {
                                 visiblePage = page
@@ -866,6 +886,7 @@ class ChatController(
                 if (!holds(owner)) return@coroutineScope
                 summary?.let { read ->
                     publish(owner) { edit { state ->
+                        if (historyScope != session.historyScope(owner, id)) return@edit state
                         state.copy(
                             title = read.title,
                             // The live session knows its model better than the stored row: after a
@@ -914,6 +935,10 @@ class ChatController(
                 val read = history.await()
                 (read.exceptionOrNull() as? CancellationException)?.let { throw it }
                 if (!holds(owner)) return@coroutineScope
+                if (initialAccount != session.historyPrefix(owner) && owner == initialWork.owner) {
+                    publish(owner) { clearRevokedHistory() }
+                    return@coroutineScope
+                }
                 if (read.isSuccess) {
                     val recent = read.getOrThrow()
                     val initial = earlyPage ?: retain(origin, id, recent, saved?.second, summary)
@@ -1104,10 +1129,10 @@ class ChatController(
      * delayed: the detail of the chat, the lookup of a live session, or its resume. The join, when it
      * comes, then reconciles what is already there rather than replacing it.
      */
-    private fun showRecent(owner: WorkOwner, page: HistoryPage, before: Pair<List<ChatItem>, Boolean>, pageRevision: Long) =
+    private fun showRecent(owner: WorkOwner, id: String, scope: String, page: HistoryPage, before: Pair<List<ChatItem>, Boolean>, pageRevision: Long) =
         publish(owner) {
             synchronized(lock) {
-                if (closed) return@synchronized
+                if (closed || scope != session.historyScope(owner, id)) return@synchronized
                 visiblePage = page
                 // The join is not here yet, so the rows of the live lane stay as they are: the join
                 // merges them with the stored tail when it comes, and nothing that streamed is lost.
@@ -1948,7 +1973,7 @@ class ChatController(
     private fun rewriteLast(replacement: String?) = withRoot(publicAction = "rewrite") { origin ->
         val lastUser = current.items.lastOrNull { it is ChatItem.User } as? ChatItem.User ?: return@withRoot
         val sendId = sends.begin()
-        val again = lastUser.rewritten(replacement, "local$localNamespace:${keys.incrementAndGet()}").copy(delivery = Delivery.SENDING, time = nowSeconds())
+        val again = lastUser.rewritten(replacement, "local$localNamespace:${keys.incrementAndGet()}").copy(rowId = null, delivery = Delivery.SENDING, time = nowSeconds())
         val text = again.sent
         val oldFiles = observationBook.snapshot().flatMap { it.files }.filter { it.userKey == lastUser.key }.map { it.copy(userKey = again.key) }
         observationBook.active?.let { id -> observationWrites[id]?.let { if (!session.observations.valid(it.ticket, _state.value.storedId.orEmpty())) observationBook.sealActive() } }
@@ -1967,7 +1992,8 @@ class ChatController(
                 rpc("session.undo", buildJsonObject { put("session_id", live); put("intent", "retry") })
                 earlierEpoch.incrementAndGet()
                 if (origin.chat != null && historyScope != null) withContext(NonCancellable) {
-                    session.undoHistory(origin.owner, origin.chat, lastUser.rowId, historyScope)
+                    session.undoHistory(origin.owner, origin.chat, lastUser.rowId, lastUser.sent, rewriteAfter, historyScope)
+                    lastUser.rowId?.let { rewriteAfter = it }
                 }
                 val index = current.items.indexOfLast { it is ChatItem.User }
                 val kept = if (index >= 0) current.items.subList(0, index) else current.items
