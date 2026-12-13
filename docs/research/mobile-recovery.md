@@ -80,6 +80,18 @@ The diagnostic branch differed from each candidate only in the workflow.
 - A history page taken before an interrupted stream finished could omit the
   final answer seen by a subsequent idle join. Read the tail again after that join.
 
+The [next run](https://github.com/juev/hermes/actions/runs/49144884456) kept these
+three checks and reproduced three more failures. [All six passed unchanged](https://github.com/juev/hermes/actions/runs/49145473990)
+on the corrected source (`6e54d44`):
+
+- An early `message.start` overrides idle. Keep the follow-up queued until the
+  new turn completes, then send it exactly once.
+- A locally submitted turn can finish offline before its start is seen. Catch up
+  after an idle rejoin even without a streaming bubble.
+- A page can already include a committed answer by the time its terminal frame
+  arrives. Retire the live copy only with matching session, profile, transport,
+  full receipt row coverage and final answer. Equal text alone is not evidence.
+
 ## Device verification still required
 
 Use a disposable chat over direct Dashboard access, without a proxy or embedded
