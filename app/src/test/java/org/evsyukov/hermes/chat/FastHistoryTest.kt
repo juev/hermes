@@ -307,6 +307,62 @@ class FastHistoryTest {
     }
 
     @Test
+    fun `a second edit retires the newly stored turn not its predecessor`() = runBlocking<Unit> {
+        val backend = PagedChat(4)
+        val gateway = RestGateway()
+        val chat = open(serve(backend), gateway)
+        chat.settled()
+        chat.editLast("m5")
+        withTimeout(10_000) { while ("prompt.submit" !in gateway.methods) kotlinx.coroutines.delay(5) }
+        val session = checkNotNull(lastSession)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        backend.rows = listOf(1, 2, 5, 6).map(backend::row)
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows).hasSize(4)
+        chat.editLast("m7")
+        withTimeout(10_000) { while (gateway.methods.count { it == "prompt.submit" } < 2) kotlinx.coroutines.delay(5) }
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows?.map { it.rowId }).containsExactly(1L, 2L).inOrder()
+    }
+
+    @Test
+    fun `lost credentials remove the already visible stored page`() = runBlocking<Unit> {
+        val server = serve(PagedChat(4))
+        val session = session(server)
+        val store = checkNotNull(lastStore)
+        store.setTokens(PROFILE, org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "first"))
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val chat = open(server, RestGateway().apply { holdLookup = gate })
+        try {
+            withTimeout(10_000) { chat.state.first { it.items.size == 4 } }
+            store.authority.commitRefresh(store, PROFILE, session.owner().generation, null)
+        } finally { gate.complete(Unit) }
+        withTimeout(10_000) { chat.loadCompletion!!.await() }
+        assertThat(chat.state.value.items).isEmpty()
+        assertThat(chat.state.value.storedHistory).isNull()
+        assertThat(chat.state.value.title).isEmpty()
+    }
+
+    @Test
+    fun `incomplete offline history is marked before live lookup finishes`() = runBlocking<Unit> {
+        val backend = PagedChat(120)
+        val server = serve(backend)
+        val session = session(server)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        backend.failure = 503
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val chat = open(server, RestGateway().apply { holdLookup = gate })
+        try {
+            awaitRequests(server, 2, backend)
+            withTimeout(10_000) { chat.state.first { it.hasEarlier && it.items.size == 50 } }
+            kotlinx.coroutines.withTimeoutOrNull(3000) { chat.state.first { it.earlierError != null } }
+            assertThat(chat.state.value.earlierError).isNotNull()
+        } finally { gate.complete(Unit) }
+    }
+
+    @Test
     fun `disk history survives a restart and eviction but not sign out`() = runBlocking<Unit> {
         val backend = PagedChat(total = 3)
         val server = serve(backend)

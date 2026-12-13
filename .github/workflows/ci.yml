@@ -45,8 +45,7 @@ jobs:
         run: |
           ./gradlew --no-daemon --console=plain --no-build-cache :app:testDebugUnitTest \
             --tests '*FastHistoryTest' --tests '*HistoryPagingTest' --tests '*LoadEarlierTest' \
-            --tests '*EarlierOnlyPageTest' --tests '*RecoveryNavigationTest.a cold offline launch*' \
-            --tests '*CachedChatTest' --tests '*NewChatCacheTest' --tests '*SessionUsageChatTest' --tests '*FastOpenTest'
+            --tests '*LocalActionLifetimeTest.H old same-profile deletion*' --tests '*EarlierOnlyPageTest' --tests '*RecoveryNavigationTest.a cold offline launch*'
       - run: ./gradlew assembleDebug testDebugUnitTest lintDebug assembleRelease
       - name: Validate native APKs
         run: |

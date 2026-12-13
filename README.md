@@ -95,6 +95,8 @@ drawer, a new chat from the pencil button or by pulling the chat up past its las
   lists saved chats. Deleting a chat, signing out or removing a server removes its local history.
   Clearing the temporary cache does not. The cache limit (500 MB by default under Settings → Data)
   covers temporary responses, not saved messages. Attachment downloads are cached separately.
+  On upgrade, open a chat online once to populate its history. Old temporary responses are not
+  trusted as transcripts because they cannot identify the original endpoint and account.
 - English interface with a Russian translation; Android 13+ lets the app use its own language.
 
 ## Reaching the server

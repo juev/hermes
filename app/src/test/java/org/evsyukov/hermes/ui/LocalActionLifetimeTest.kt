@@ -1659,6 +1659,12 @@ class LocalActionLifetimeTest {
         makeContainer()
         seed(alpha, beta)
         startViewModel(alpha)
+        val session = container.connection.value!!.session
+        val owner = session.owner()
+        val ticket = session.observations.capture(alpha.id, session.observationServer, "shared")
+        alphaServer.messageBodies = mapOf("shared" to """{"messages":[{"id":1,"role":"user","content":"old"}]}""")
+        session.retainHistory(owner, ticket, "shared", session.chatFor(owner).recentHistory("shared"))
+        assertThat(session.savedHistory(owner, "shared")).isNotNull()
         val hold = alphaServer.holdNextDelete()
         val deletion = withContext(mainDispatcher) { vm.deleteChat("shared"); vm.mutationProducer!! }
         try {
@@ -1669,6 +1675,7 @@ class LocalActionLifetimeTest {
             hold.release.countDown()
             withTimeout(10_000) { deletion.join() }
             assertThat(container.reads.of(alpha.id)["shared"]).isEqualTo(88.0)
+            assertThat(session.savedHistory(session.owner(), "shared")).isNull()
             assertThat(cache.read(alpha.id, "api/sessions/shared/messages")).isEqualTo("fresh A bytes")
         } finally {
             hold.release.countDown()
