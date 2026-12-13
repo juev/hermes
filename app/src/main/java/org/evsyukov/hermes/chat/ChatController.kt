@@ -525,6 +525,9 @@ class ChatController(
      */
     private val early = ArrayList<Heard>()
 
+    // Only while a recovery resume is outstanding, before its live session id is known.
+    private var earlyTurns: MutableMap<String, GatewayEvent>? = null
+
     /** A question or a withdrawal as [observe] took it, with the place it came in among all it took. */
     private class Heard(val observation: Any, val ordinal: Long, val owner: WorkOwner)
 
@@ -850,14 +853,10 @@ class ChatController(
             coroutineScope {
                 val head = async { runCatching { chat.get(id) } }
                 // A history response must not replace live transcript changes made while it travelled.
-                // The revision is taken with the rows: nothing that comes over the live lane after
-                // this point can be in the page asked for below.
-                val before = synchronized(lock) {
+                val beforeHistory = synchronized(lock) {
                     flushStreamed()
-                    Triple(_state.value.items, historyShown, currentEventRevision)
+                    _state.value.items to historyShown
                 }
-                val beforeHistory = before.first to before.second
-                val pageRevision = before.third
 
                 // Start with the newest page; backfill stays off the live join path.
                 val history = async { runCatching { chat.recentHistory(id) } }
@@ -874,7 +873,7 @@ class ChatController(
                     read.getOrNull()?.let { recent ->
                         if (historyScope != session.historyScope(owner, id)) return@async null
                         val shown = recent.including(saved?.second)
-                        showRecent(owner, id, historyScope, shown, beforeHistory, pageRevision)
+                        showRecent(owner, id, historyScope, shown, beforeHistory)
                         val detail = if (head.isCompleted) head.await().getOrNull() else null
                         retain(origin, id, recent, detail)
                         publish(owner) { synchronized(lock) {
@@ -909,11 +908,15 @@ class ChatController(
                 // chat would open on its history alone and the tools and answer of the running turn
                 // would never arrive.
                 val since = heardLive.get()
-                val lookup = if (summary?.active == true) null else liveSession(id)
+                // A turn may have ended and disappeared from the live list during the outage.
+                // Only a fresh resume can confirm idle and release this chat's queued messages.
+                val recovering = liveOwner == owner && validJoin() == 0L &&
+                    (_state.value.running || followUps.entries.value.isNotEmpty())
+                val lookup = if (recovering || summary?.active == true) null else liveSession(id)
                 val live = lookup?.getOrNull()
                 // Live nowhere the gateway knows: none of the chat's questions can still wait for an answer.
                 if (summary != null && lookup?.isSuccess == true && live == null) closeUnlisted(emptySet(), since)
-                val joined = if (summary?.active == true || live != null) {
+                val joined = if (recovering || summary?.active == true || live != null) {
                     runCatching {
                         joining.withLock {
                             // A join over the connection the socket is on now needs no other; one over a
@@ -922,9 +925,23 @@ class ChatController(
                                 null
                             } else {
                                 val generationAtStart = socket.connections.value
-                                val joinAnswer = resume(id, owner)
+                                suspend fun resumeAndBind(): JoinAnswer {
+                                    if (recovering) synchronized(lock) { earlyTurns = mutableMapOf() }
+                                    try {
+                                        return resume(id, owner).also { bindLoad(it) }
+                                    } finally {
+                                        if (recovering) synchronized(lock) { earlyTurns = null }
+                                    }
+                                }
+                                val joinAnswer = try {
+                                    resumeAndBind()
+                                } catch (timeout: TimeoutCancellationException) {
+                                    currentCoroutineContext().ensureActive()
+                                    if (!recovering || closed) throw timeout
+                                    // Retry the join once, on the original owner and transport. Never replay a prompt.
+                                    resumeAndBind()
+                                }
                                 val generation = if (generationAtStart == 0) socket.connections.value else generationAtStart
-                                bindLoad(joinAnswer)
                                 joinAnswer to generation
 
                             }
@@ -935,14 +952,23 @@ class ChatController(
                 }
                 // The early publication is complete before this one: the join reconciles the transcript
                 // already on the screen instead of racing it.
-                val earlyPage = shownEarly?.await()
-                val read = history.await()
+                val shown = shownEarly?.await()
+                val firstRead = history.await()
+                (firstRead.exceptionOrNull() as? CancellationException)?.let { throw it }
+                // The parallel page may predate a completion that the idle snapshot already saw.
+                val bound = joined?.getOrNull()?.first
+                val catchUp = recovering && bound != null && bound.transport == validJoin() &&
+                    bound.running == false && !_state.value.running &&
+                    !sends.protects(bound.activity) && !closed && publicationEligible(origin) &&
+                    historyScope == session.historyScope(owner, id)
+                val earlyPage = if (catchUp) null else shown
+                val read = if (catchUp) runCatching { chat.recentHistory(id) } else firstRead
                 (read.exceptionOrNull() as? CancellationException)?.let { throw it }
                 if (!holds(owner)) return@coroutineScope
                 if (read.isSuccess) {
                     val recent = read.getOrThrow()
                     if (earlyPage == null) retain(origin, id, recent, summary)
-                    val initial = earlyPage ?: recent.including(saved?.second)
+                    val initial = earlyPage ?: recent.including(shown ?: saved?.second)
                     publish(owner) { synchronized(lock) {
                         if (historyScope != session.historyScope(owner, id)) {
                             edit { it.copy(loading = false) }
@@ -959,10 +985,8 @@ class ChatController(
                         val replaceLocal = origin.historyItemsAtAction != null && !_state.value.running && _state.value.items === origin.historyItemsAtAction
                         showHistory(
                             historyItems, beforeHistory, joined?.getOrNull()?.first, hasEarlier = page.hasEarlier,
-                            // Nothing came over the live lane since the page was asked for: the rows
-                            // of that lane are what the page holds, not a second copy of it.
-                            pageCoversLive = currentEventRevision == pageRevision,
-                            retireLive = if (currentEventRevision == pageRevision) provenLiveKeys(page) else emptySet(),
+                            // A commit may precede the HTTP snapshot even if its event arrived later.
+                            stored = provenLiveKeys(page),
                         )
                         if (origin.historyItemsAtAction != null) edit { state ->
                             if (replaceLocal) state.copy(items = historyItems, currentObservationId = null, historyRefresh = state.historyRefresh + 1)
@@ -979,9 +1003,12 @@ class ChatController(
                 joined?.getOrNull()?.let { (joinAnswer, generation) -> adopt(joinAnswer, id, starting = false, generation) }
                 joined?.exceptionOrNull()?.let { throw it }
             }
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
+            // A local RPC deadline must not cancel the collector of all future reloads.
+            if (e is CancellationException) {
+                currentCoroutineContext().ensureActive()
+                if (e !is TimeoutCancellationException) throw e
+            }
             publish(owner) { edit { it.copy(loading = false, error = e.message) } }
         }
     }
@@ -1000,13 +1027,8 @@ class ChatController(
         hasEarlier: Boolean? = null,
         /** The load is not over after this page: it still waits for its join, and says so. */
         keepLoading: Boolean = false,
-        /**
-         * Nothing came over the live lane since this page was asked for. Only an exact stored-row
-         * receipt can displace a settled remote bubble; words and parts never identify a turn.
-         */
-        pageCoversLive: Boolean = false,
         /** Remote live bubbles a terminal receipt proves this page replaced; see [provenLiveKeys]. */
-        retireLive: Set<String> = emptySet(),
+        stored: Set<String>,
     ) {
         edit { state ->
             fun ChatState.withEarlier(): ChatState = if (hasEarlier == null) this else copy(hasEarlier = hasEarlier)
@@ -1015,7 +1037,6 @@ class ChatController(
             // A fresh idle join newer than the local send may still restore authoritative history.
             val keepStreaming = state.running && state.items.any { it is ChatItem.Assistant && it.streaming } &&
                 (join == null || sends.protects(join.activity) || state.items !== join.boundItems)
-            val stored = if (pageCoversLive) retireLive else emptySet()
             if (before.second && (state.items !== (join?.boundItems ?: before.first) || keepStreaming)) {
                 return@edit state.copy(items = if (stored.isEmpty()) state.items else state.items.filterNot { it.key in stored }, storedHistory = history).finished().withEarlier()
             }
@@ -1026,7 +1047,7 @@ class ChatController(
             val liveTail = state.items.lastOrNull() as? ChatItem.Assistant
             val storedTail = history.lastOrNull() as? ChatItem.Assistant
             val localPrompt = state.items.any { it is ChatItem.User && it.rowId == null }
-            if (!before.second && join?.boundRevision != null && !localPrompt && liveTail != null && storedTail != null && liveTail.key.startsWith("live")) {
+            if (!before.second && join?.boundRevision != null && !localPrompt && liveTail != null && storedTail != null && liveTail.key !in stored && liveTail.key.startsWith("live")) {
                 val currentTools = liveTail.parts.filterIsInstance<Part.Tool>().mapTo(HashSet()) { it.run.id }
                 val context = storedTail.parts.filter { it !is Part.Text && (it !is Part.Tool || it.run.id !in currentTools) }
                 return@edit state.copy(items = history.dropLast(1) + liveTail.copy(parts = context + liveTail.parts), storedHistory = history).finished().withEarlier()
@@ -1130,7 +1151,7 @@ class ChatController(
      * delayed: the detail of the chat, the lookup of a live session, or its resume. The join, when it
      * comes, then reconciles what is already there rather than replacing it.
      */
-    private fun showRecent(owner: WorkOwner, id: String, scope: String, page: HistoryPage, before: Pair<List<ChatItem>, Boolean>, pageRevision: Long) =
+    private fun showRecent(owner: WorkOwner, id: String, scope: String, page: HistoryPage, before: Pair<List<ChatItem>, Boolean>) =
         publish(owner) {
             synchronized(lock) {
                 if (closed || scope != session.historyScope(owner, id)) return@synchronized
@@ -1139,11 +1160,9 @@ class ChatController(
                 // merges them with the stored tail when it comes, and nothing that streamed is lost.
                 // The transcript no longer waits for the load, but the load is not over: the chat
                 // still says it is opening until its join lands.
-                val coversLive = currentEventRevision == pageRevision
                 showHistory(
                     transcriptOf(page.rows), before, null, keepLiveRows = true, hasEarlier = page.hasEarlier,
-                    keepLoading = true, pageCoversLive = coversLive,
-                    retireLive = if (coversLive) provenLiveKeys(page) else emptySet(),
+                    keepLoading = true, stored = provenLiveKeys(page),
                 )
             }
         }
@@ -1449,7 +1468,9 @@ class ChatController(
         val owner: WorkOwner,
         var boundItems: List<ChatItem>? = null,
         var boundRevision: Long? = null,
-    )
+    ) {
+        val running = answer.runningFlag() ?: (answer["info"] as? JsonObject)?.runningFlag()
+    }
 
     /** Seed the authoritative prefix before current-transport deltas can be consumed. */
     private fun bindLoad(answer: JoinAnswer) = publish(answer.owner) { synchronized(lock) {
@@ -1458,7 +1479,7 @@ class ChatController(
             observationBook.refreshItems(_state.value.items)
             observationBook.sealActive()
             syncObservations()
-            val running = answer.answer.runningFlag() ?: (answer.answer["info"] as? JsonObject)?.runningFlag() ?: false
+            val running = answer.running == true
             val prefix = (answer.answer["inflight"] as? JsonObject)?.string("assistant").orEmpty()
             edit { state ->
                 val base = if (state.items.lastOrNull() is ChatItem.Assistant && (state.items.last() as ChatItem.Assistant).streaming) state.items.dropLast(1) else state.items
@@ -1479,6 +1500,14 @@ class ChatController(
         answer.answer.string("session_id")?.let { takeLive(it, answer.transport, answer.owner) }
         answer.boundItems = _state.value.items
         answer.boundRevision = currentEventRevision
+        // The latest turn boundary can overtake the snapshot; never replay a boundary it already reflects.
+        val boundary = answer.answer.string("session_id")?.let { earlyTurns?.get(it) }
+        if (boundary != null && boundary.transport == validJoin() && boundary.transport == answer.transport &&
+            !sends.protects(answer.activity)
+        ) {
+            val started = boundary.type == "message.start"
+            if (answer.running != null && started != answer.running) applyEvent(boundary, answer.owner)
+        }
     } }
 
     /**
@@ -1509,7 +1538,7 @@ class ChatController(
         if (!stillCurrent || (!current && socket.connections.value != generation)) rejoinPending.set(Work(joinAnswer.owner, stored, socket.transport.value, operation().observationTicket))
         val storedId = result.string("stored_session_id") ?: stored
         val info = result["info"] as? JsonObject
-        val serverRunning = result.runningFlag() ?: info?.runningFlag() ?: false
+        val serverRunning = joinAnswer.running == true
         // A join may have been asked before the user sent a message, or after the message entered
         // but before it went to the server: its idle answer is older than that send and cannot say
         // the send ended. A join asked after the send went out is newer, so its answer stands,
@@ -1588,10 +1617,15 @@ class ChatController(
             closeUnlisted(listed, joinAnswer.asked)
             withdrawPrompt(listed, joinAnswer.transport)
             synchronized(lock) {
-                if (!starting && !serverRunning && !sentAfterAsk && !_state.value.running &&
-                    !stoppedWhileJoining && !stopping && (result.runningFlag() ?: info?.runningFlag()) == false &&
+                if (!starting && joinAnswer.running == false && !sentAfterAsk && !_state.value.running &&
+                    !stoppedWhileJoining && !stopping &&
                     (!bound || joinAnswer.boundRevision == currentEventRevision)
-                ) queueIdleOn = joinAnswer.transport
+                ) {
+                    // A complete turn can pass while offline, including its message.start.
+                    awaitingStart = false
+                    sends.discard(joinAnswer.activity)
+                    queueIdleOn = joinAnswer.transport
+                }
             }
             wakeFollowUps(joinAnswer.owner)
         }
@@ -1727,12 +1761,10 @@ class ChatController(
                     } catch (e: Exception) {
                         if (e is CancellationException && e !is TimeoutCancellationException) throw e
                         hold.release()
-                        awaitingStart = false
                         Log.w(TAG, "Send failed", e)
                         val delivery = deliveryFor(e, submitted)
                         val error = if (delivery == Delivery.UNKNOWN) strings.get(R.string.error_send_unknown) else e.message ?: strings.get(R.string.error_send_failed)
-                        failDelivery(sendId, key, delivery, error)
-                publish(origin.owner) { synchronized(lock) { observationBook.failed(observationId, _state.value.items, error); syncObservations() } }
+                        failDelivery(sendId, observationId, key, delivery, error)
                     }
                 }
                 submitCompletion = submit
@@ -1887,19 +1919,34 @@ class ChatController(
         publish(operation().owner) { synchronized(lock) { observationBook.delivery(key, delivery); syncObservations() } }
     }
 
-    /** The submission did not go through: the message keeps its place with the outcome, in one update. */
-    private fun failDelivery(sendId: Long, key: String, delivery: Delivery, error: String) {
+    private fun failDelivery(sendId: Long, observationId: String, key: String, delivery: Delivery, error: String) {
         sends.finish(sendId)
-        // A stop that waited for this send's join has no session left to interrupt: it must not
-        // reach a later join of the chat.
-        synchronized(lock) { stopPending = false }
-        edit { state ->
-            state.copy(
-                items = state.items.map { item -> if (item is ChatItem.User && item.key == key) item.copy(delivery = delivery) else item },
+        val origin = operation()
+        session.publish(origin.owner) { synchronized(lock) {
+            if (!holds(origin.owner) || !observationProducerEligible(origin)) return@synchronized
+            if (!publicationEligible(origin)) {
+                // A rejoin can beat the old waiter. Settle only its local row, never the new turn.
+                val writer = observationWrites[observationId] ?: return@synchronized
+                if (writer.owner != origin.owner || !session.observations.valid(writer.ticket, _state.value.storedId.orEmpty())) return@synchronized
+                observationBook.delivery(key, delivery)
+                editNow(false) { state -> state.copy(
+                    items = state.items.map { if (it is ChatItem.User && it.key == key) it.copy(delivery = delivery) else it },
+                    observations = observationBook.snapshot(),
+                ) }
+                stageObservations()
+                persistObservations()
+                return@synchronized
+            }
+            awaitingStart = false
+            stopPending = false
+            edit { state -> state.copy(
+                items = state.items.map { if (it is ChatItem.User && it.key == key) it.copy(delivery = delivery) else it },
                 running = false,
                 error = error,
-            )
-        }
+            ) }
+            observationBook.failed(observationId, _state.value.items, error)
+            syncObservations()
+        } }
     }
 
     /** Pictures go to the vision queue of the next turn; other files land in the workspace and are named in the prompt. */
@@ -2021,11 +2068,9 @@ class ChatController(
             } catch (e: Exception) {
                 if (e is CancellationException && e !is TimeoutCancellationException) throw e
                 hold?.release()
-                awaitingStart = false
                 val delivery = deliveryFor(e, submitted)
                 val error = if (delivery == Delivery.UNKNOWN) strings.get(R.string.error_send_unknown) else e.message ?: strings.get(R.string.error_failed)
-                failDelivery(sendId, again.key, delivery, error)
-                publish(origin.owner) { synchronized(lock) { observationBook.failed(observationId, _state.value.items, error); syncObservations() } }
+                failDelivery(sendId, observationId, again.key, delivery, error)
             }
         }.invokeOnCompletion { cause ->
             if (cause != null) {
@@ -2515,7 +2560,12 @@ class ChatController(
                 // Withdrawals and canonical approvals can precede the resume answer that identifies
                 // their live session: they wait for the join over their connection, then apply.
                 "request.cancel", "approval.request", "approval.settled" -> takeWithdrawal(event)
-                else -> if (event.transport == joinedOn && liveOwner == origin.owner) applyEvent(event, origin.owner)
+                else -> synchronized(lock) {
+                    if (liveOwner != origin.owner) return@synchronized
+                    if (event.transport == joinedOn) return@synchronized applyEvent(event, origin.owner)
+                    val id = event.sessionId ?: return@synchronized
+                    if (event.type == "message.start" || event.type == "message.complete") earlyTurns?.put(id, event)
+                }
             }
         }
     }
@@ -2540,7 +2590,7 @@ class ChatController(
             }
             return
         }
-        if (event.type in TRANSCRIPT_EVENTS || event.type in setOf("session.info", "error", "thinking.delta")) currentEventRevision++
+        if (event.type in TRANSCRIPT_EVENTS || event.type == "error" || event.type == "thinking.delta") currentEventRevision++
         val sent = sentAt
         if (sent != 0L) {
             when (event.type) {
@@ -2583,6 +2633,7 @@ class ChatController(
                 "session.info" -> edit(flush = false) { state ->
                     // Idle before the sent turn started is the state the session had before the prompt, not the end of the turn.
                     val running = event.payload.runningFlag()?.takeUnless { !it && awaitingStart }
+                    if (running != null && running != state.running) currentEventRevision++
                     val model = event.payload.string("model")
                     // A pick the server dropped (an unconfirmed expensive model, a failed switch) reports
                     // the old model; one still queued reports the pick. Only the former ends the pending state.
