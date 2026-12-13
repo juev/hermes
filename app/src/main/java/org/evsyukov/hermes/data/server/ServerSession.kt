@@ -94,15 +94,15 @@ class ServerSession(
 
     // The process generation fences writes, but is not a stable identity across restarts.
     internal val credentialChanges get() = authority.credentialChanges
-    internal fun historyAccount(owner: WorkOwner) = authority.credentials(profile.id, owner.generation)?.let { it.provider to it.userId }
+    internal fun revoked(owner: WorkOwner) = authority.revoked(owner)
 
     internal fun historyPrefix(owner: WorkOwner): String {
-        val account = historyAccount(owner)
+        val account = authority.credentials(profile.id, owner.generation)
         return "history:${authority.historyId(profile.id)}:" + kotlinx.serialization.json.buildJsonArray {
             add(JsonPrimitive(account != null))
             add(JsonPrimitive(observationServer))
-            add(JsonPrimitive(account?.first))
-            add(JsonPrimitive(account?.second))
+            add(JsonPrimitive(account?.provider))
+            add(JsonPrimitive(account?.userId))
         } + ":"
     }
 
@@ -114,7 +114,9 @@ class ServerSession(
     internal fun currentHistory(owner: WorkOwner, id: String, page: HistoryPage) =
         page.requestScope == null || page.requestScope == historyScope(owner, id)
 
-    internal suspend fun undoHistory(owner: WorkOwner, id: String, rowId: Long?, sent: String, after: Long?, scope: String) {
+    internal suspend fun undoHistory(
+        owner: WorkOwner, id: String, rowId: Long?, anchor: Long?, localPrompts: List<String>, scope: String,
+    ) {
         if (cache == null || owner.profileId != profile.id) return
         // A stalled observation journal holds the auth gate. Undo only needs the history lock.
         authority.withHistory {
@@ -124,8 +126,15 @@ class ServerSession(
             val (header, saved) = cache.saved(profile.id, key) ?: return@withHistory
             val at = saved.rows.indexOfLast { it.role == "user" && !it.hidden }
             val user = saved.rows.getOrNull(at) ?: return@withHistory
-            if (rowId != null && user.rowId != rowId) return@withHistory
-            if (rowId == null && (after == null || user.rowId <= after || user.text != sent)) return@withHistory
+            if (rowId != null) {
+                if (user.rowId != rowId) return@withHistory
+            } else {
+                // Without an ACK require the entire local sequence, not just a matching last prompt.
+                val start = if (anchor == null) 0 else saved.rows.indexOfLast { it.rowId == anchor } + 1
+                if (start == 0 && (anchor != null || saved.hasEarlier)) return@withHistory
+                val prompts = saved.rows.subList(start, at + 1).filter { it.role == "user" && !it.hidden }
+                if (prompts.map { it.text } != localPrompts) return@withHistory
+            }
             if (at == 0) cache.drop(profile.id, key) else {
                 val kept = saved.rows.take(at)
                 val complete = !saved.hasEarlier || kept.last().rowId <= (saved.completeThrough ?: 0L)

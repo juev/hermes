@@ -852,6 +852,8 @@ internal class HistoryBackend : mockwebserver3.Dispatcher() {
                 MockResponse.Builder().code(500).body("""{"detail":"initial history unavailable"}""").build()
             } else {
                 val before = if (!captureAfterGate) snapshot().also { firstCapturedCompletions.set(completed.get()) } else null
+                // A concurrent warm read must see the frozen snapshot even while the first response waits.
+                if (freezeFirst) frozen = before
                 firstEntered.countDown()
                 if (holdFirst) check(release.await(10, TimeUnit.SECONDS)) { "History generation gate was not released" }
                 val payload = before ?: snapshot().also { firstCapturedCompletions.set(completed.get()) }

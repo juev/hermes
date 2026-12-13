@@ -205,12 +205,10 @@ class ChatController(
     private val observationRecoveryTicket = checkNotNull(initialWork.observationTicket)
     @Volatile private var lastWork: Work? = null
     @Volatile private var draftWork: Work? = null
-    private val initialAccount = session.historyAccount(initialWork.owner)
-    private fun accountMatches(owner: WorkOwner) = owner != initialWork.owner || session.historyAccount(owner) == initialAccount
-    private fun holds(owner: WorkOwner) = wanted() && session.holds(owner) && accountMatches(owner)
+    private fun holds(owner: WorkOwner) = wanted() && session.holds(owner) && !session.revoked(owner)
     private fun <T> publish(owner: WorkOwner, block: () -> T): T? = session.publish(owner) {
         val origin = workContext.get()
-        if (wanted() && accountMatches(owner) && (origin == null || origin.owner != owner || publicationEligible(origin))) block() else null
+        if (wanted() && !session.revoked(owner) && (origin == null || origin.owner != owner || publicationEligible(origin))) block() else null
     }
     /** Test-only capture boundary, outside publication/controller monitors; null in production. */
     @Volatile internal var afterPublicRootCaptured: ((String) -> Unit)? = null
@@ -437,17 +435,20 @@ class ChatController(
      * from there instead of from rows the reader may have scrolled past.
      */
     private var visiblePage: HistoryPage? = null
-    private var rewriteAfter: Long? = null
 
-    private fun clearRevokedHistory() = session.publish(initialWork.owner) {
-        if (!accountMatches(initialWork.owner)) synchronized(lock) {
+    private fun clearRevokedHistory(owner: WorkOwner = session.owner()) = session.publish(owner) {
+        if (session.revoked(owner)) synchronized(lock) {
             earlierEpoch.incrementAndGet()
             observedHistory = null
             visiblePage = null
             historyShown = false
             streamed.clear()
+            pendingRead = null
+            liveId = null
             invalidateJoin()
             editNow(false) { ChatState(storedId = it.storedId) }
+            // A hidden screen normally keeps its last published state until it becomes visible.
+            published.value = _state.value
         }
     }
 
@@ -816,7 +817,7 @@ class ChatController(
         try {
             withContext(workContext.asContextElement(origin)) { performLoadBody(origin) }
         } finally {
-            clearRevokedHistory()
+            clearRevokedHistory(origin.owner)
             completed.complete(Unit)
         }
     }
@@ -1668,8 +1669,6 @@ class ChatController(
             if (text.isBlank() && attachments.isEmpty()) return@withRoot
             val sendId = sends.begin()
             val key = "local$localNamespace:${keys.incrementAndGet()}"
-            // A local turn has no server id yet. Never undo an identical prompt before this send.
-            rewriteAfter = visiblePage?.rows?.lastOrNull()?.rowId ?: 0L
             val shown = attachments.map { Attachment(it.name, it.name, it.image) }
             edit { it.copy(items = it.items + ChatItem.User(key, text, shown, delivery = Delivery.SENDING, time = nowSeconds()), running = true, error = null) }
             val localUser = _state.value.items.last() as ChatItem.User
@@ -1975,7 +1974,13 @@ class ChatController(
     fun editLast(text: String) = rewriteLast(text)
 
     private fun rewriteLast(replacement: String?) = withRoot(publicAction = "rewrite") { origin ->
-        val lastUser = current.items.lastOrNull { it is ChatItem.User } as? ChatItem.User ?: return@withRoot
+        val users = current.items.filterIsInstance<ChatItem.User>()
+        val lastUser = users.lastOrNull() ?: return@withRoot
+        val rowId = lastUser.rowId ?: observationBook.snapshot().asSequence()
+            .filter { it.generation == origin.owner.generation && it.session == origin.chat }
+            .flatMap { it.bindings }.singleOrNull { it.key == lastUser.key && it.admissible }?.userRow
+        val anchor = users.indexOfLast { it.rowId != null }
+        val localPrompts = users.drop(anchor + 1).map { it.sent }
         val sendId = sends.begin()
         val again = lastUser.rewritten(replacement, "local$localNamespace:${keys.incrementAndGet()}").copy(rowId = null, delivery = Delivery.SENDING, time = nowSeconds())
         val text = again.sent
@@ -1996,8 +2001,7 @@ class ChatController(
                 rpc("session.undo", buildJsonObject { put("session_id", live); put("intent", "retry") })
                 earlierEpoch.incrementAndGet()
                 if (origin.chat != null && historyScope != null) withContext(NonCancellable) {
-                    session.undoHistory(origin.owner, origin.chat, lastUser.rowId, lastUser.sent, rewriteAfter, historyScope)
-                    lastUser.rowId?.let { rewriteAfter = it }
+                    session.undoHistory(origin.owner, origin.chat, rowId, users.getOrNull(anchor)?.rowId, localPrompts, historyScope)
                 }
                 val index = current.items.indexOfLast { it is ChatItem.User }
                 val kept = if (index >= 0) current.items.subList(0, index) else current.items

@@ -40,7 +40,7 @@ sealed interface NativeResult {
  * caller can mint authority by asking for generation zero.
  */
 class ProfileLifetime private constructor(private val backing: Any) {
-    private data class Bound(val generation: Long, val tokens: Tokens?)
+    private data class Bound(val generation: Long, val tokens: Tokens?, val revoked: Boolean = false)
 
     /** Serializes auth transitions and actual local persistence, never held across network/browser waits. */
     private val gate = Mutex()
@@ -83,7 +83,9 @@ class ProfileLifetime private constructor(private val backing: Any) {
     internal val credentialChanges = MutableStateFlow(0L)
     private fun refreshBinding(profileId: String, at: Long, tokens: Tokens?) {
         if (epochs[profileId] != at) return
-        bindings[profileId] = Bound(at, tokens)
+        val previous = bindings[profileId]
+        val changedAccount = previous?.tokens?.let { it.provider to it.userId } != tokens?.let { it.provider to it.userId }
+        bindings[profileId] = Bound(at, tokens, previous?.revoked == true || changedAccount)
         credentialChanges.value++
     }
 
@@ -121,6 +123,11 @@ class ProfileLifetime private constructor(private val backing: Any) {
     fun credentials(profileId: String, generation: Long): Tokens? = synchronized(guard) {
         if (epochs[profileId] != generation) return null
         bindings[profileId]?.takeIf { it.generation == generation }?.tokens
+    }
+
+    // A refresh may revoke credentials without minting a new WorkOwner. A login mints a fresh one.
+    internal fun revoked(owner: WorkOwner): Boolean = synchronized(guard) {
+        bindings[owner.profileId]?.let { it.generation == owner.generation && it.revoked } == true
     }
 
     /** The credentials a request starting now would send. */
