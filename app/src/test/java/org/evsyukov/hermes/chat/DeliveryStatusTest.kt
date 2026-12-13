@@ -230,7 +230,7 @@ class DeliveryStatusTest {
                 socket.beforeRequestAwait = { if (it == "prompt.submit") release.await() }
                 chat.send("one", emptyList(), fromComposer = true)
                 val send = checkNotNull(chat.submitCompletion)
-                first.await().cancel()
+                check(first.await().close(1001, "lost receipt"))
                 socket.state.first { it == SocketState.DISCONNECTED }
                 val recovery = System.nanoTime()
                 socket.checkAlive()
