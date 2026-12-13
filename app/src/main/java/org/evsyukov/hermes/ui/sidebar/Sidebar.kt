@@ -287,9 +287,11 @@ internal fun ChatRow(
                 Spacer(Modifier.width(6.dp))
                 Box(Modifier.size(8.dp).clip(CircleShape).background(colors.contrast).semantics { contentDescription = unreadMark })
             }
-            if (chat.source.isNotEmpty() && chat.source !in LOCAL_SOURCES) {
+            // The gateway stores gui as desktop and switches its routing source to local after a turn.
+            val badge = if (chat.source == "local" && chat.createdSource == "desktop") "gui" else chat.source
+            if (badge.isNotEmpty() && badge !in LOCAL_SOURCES) {
                 Spacer(Modifier.width(6.dp))
-                Text(chat.source, color = colors.faintText, fontSize = 11.sp)
+                Text(badge, color = colors.faintText, fontSize = 11.sp)
             }
             if (runs.isNotEmpty() && onToggleRuns != null) {
                 val count = runs.size + 1
