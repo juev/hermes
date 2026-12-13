@@ -77,6 +77,22 @@ class StoredMessageTest {
     }
 
     @Test
+    fun `a fenced example survives even when a real snapshot follows it`() {
+        val example = "```text\n\n$closed\n```"
+        assertThat(user(example).text).isEqualTo(example)
+        val quoted = "```\n$closed\n```"
+        assertThat(user("$quoted\n\n$closed").text).isEqualTo(quoted)
+    }
+
+    @Test
+    fun `an older snapshot does not consume a follow-up ending in a status`() {
+        val follow = "Please check the deployment (pending)"
+        for (legacy in listOf(snapshot, "$header\n- [ ] next. Check (pending)")) {
+            assertThat(user("$legacy\n\n$follow").text).isEqualTo(follow)
+        }
+    }
+
+    @Test
     fun `a snapshot in a separate text part keeps the caption and image`() {
         val row = ChatApi.message(buildJsonObject {
             put("role", "user")
@@ -89,6 +105,9 @@ class StoredMessageTest {
         assertThat(row.text).isEqualTo("caption")
         assertThat(row.images).containsExactly("photo")
         assertThat(user("caption\n[image]$closed").text).isEqualTo("caption\n[image]")
+        for (marker in listOf("[screenshot]", "[screenshot detail=high]")) {
+            assertThat(user("caption\n$marker\n$closed").text).isEqualTo("caption\n$marker")
+        }
     }
 
     @Test

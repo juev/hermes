@@ -108,23 +108,19 @@ data class StoredMessage(
     /** The agent may append a snapshot to a real prompt or store it as its own untyped user row. */
     internal fun withoutTaskSnapshot(): StoredMessage {
         if (role != "user" || hidden || displayKind != null || TASK_HEADER !in text) return this
-        val start = taskStart.find(text)?.range?.first ?: return this
+        val start = taskStart.findAll(text).lastOrNull()?.range?.first ?: return this
         // Plain prompts use a blank line; multipart content joins text parts with one newline.
         val prefix = text.substring(0, start)
+        if (codeFence.findAll(prefix).count() % 2 != 0) return this
         val before = when {
             prefix.isEmpty() || prefix.endsWith("[image]") -> prefix
             prefix.endsWith("\n\n") -> prefix.dropLast(2)
-            images.isNotEmpty() && prefix.endsWith('\n') -> prefix.dropLast(1)
+            prefix.endsWith('\n') && (images.isNotEmpty() || imageEnd.containsMatchIn(prefix)) -> prefix.dropLast(1)
             else -> return this
         }
-        val end = taskEnd.find(text, start)
-        val after = if (end == null) {
-            // Older snapshots have no footer. Only strip a recognizable task list at the end.
-            if (!legacyTaskEnd.containsMatchIn(text.substring(start))) return this
-            ""
-        } else {
-            text.substring(end.range.last + 1).removePrefix("\n\n")
-        }
+        // Legacy lists end at the last task (and optional skill reminder), not at the end of the message.
+        val end = taskEnd.find(text, start) ?: legacyTaskEnd.find(text, start) ?: return this
+        val after = text.substring(end.range.last + 1).removePrefix("\n\n")
         val prompt = when {
             before.isEmpty() -> after
             after.isEmpty() -> before
@@ -135,10 +131,12 @@ data class StoredMessage(
 }
 
 private const val TASK_HEADER = "[Your active task list was preserved across context compression]"
+private val codeFence = Regex("""^[ \t]*(?:```|~~~)""", RegexOption.MULTILINE)
+private val imageEnd = Regex("""\[(?:image|screenshot(?: detail=(?:low|high|auto))?)]\n\z""")
 private val taskStart = Regex("""\Q$TASK_HEADER\E\n- \[[>x ~?]\] """)
 private val taskEnd = Regex("""^\[End of preserved task list]$""", RegexOption.MULTILINE)
 private val legacyTaskEnd = Regex(
-    """\((?:pending|in_progress|completed|cancelled)\)(?:\n\n\[Skills pruned during compression — reload before acting on these tasks]\n[^\n]+)?\n?\z""",
+    """\((?:pending|in_progress|completed|cancelled)\)(?:\n\n\[Skills pruned during compression — reload before acting on these tasks]\n[^\n]+)?(?=\n\n|\n?\z)""",
 )
 
 @Serializable
