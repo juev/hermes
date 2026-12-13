@@ -1,6 +1,7 @@
 package org.evsyukov.hermes.data.remote
 
 import com.google.common.truth.Truth.assertThat
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
@@ -73,6 +74,21 @@ class StoredMessageTest {
             put("role", "user"); put("display_kind", "steer"); put("display_content", closed)
         })
         assertThat((transcriptOf(listOf(steer)).single() as ChatItem.User).text).isEqualTo(closed)
+    }
+
+    @Test
+    fun `a snapshot in a separate text part keeps the caption and image`() {
+        val row = ChatApi.message(buildJsonObject {
+            put("role", "user")
+            put("content", buildJsonArray {
+                add(buildJsonObject { put("type", "text"); put("text", "caption") })
+                add(buildJsonObject { put("type", "image_url"); put("image_url", buildJsonObject { put("url", "photo") }) })
+                add(buildJsonObject { put("type", "text"); put("text", closed) })
+            })
+        })
+        assertThat(row.text).isEqualTo("caption")
+        assertThat(row.images).containsExactly("photo")
+        assertThat(user("caption\n[image]$closed").text).isEqualTo("caption\n[image]")
     }
 
     @Test

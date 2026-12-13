@@ -103,6 +103,42 @@ data class StoredMessage(
     val timestamp: Double,
     val hidden: Boolean,
     val images: List<String>,
+    val displayKind: String? = null,
+) {
+    /** The agent may append a snapshot to a real prompt or store it as its own untyped user row. */
+    internal fun withoutTaskSnapshot(): StoredMessage {
+        if (role != "user" || hidden || displayKind != null || TASK_HEADER !in text) return this
+        val start = taskStart.find(text)?.range?.first ?: return this
+        // Plain prompts use a blank line; multipart content joins text parts with one newline.
+        val prefix = text.substring(0, start)
+        val before = when {
+            prefix.isEmpty() || prefix.endsWith("[image]") -> prefix
+            prefix.endsWith("\n\n") -> prefix.dropLast(2)
+            images.isNotEmpty() && prefix.endsWith('\n') -> prefix.dropLast(1)
+            else -> return this
+        }
+        val end = taskEnd.find(text, start)
+        val after = if (end == null) {
+            // Older snapshots have no footer. Only strip a recognizable task list at the end.
+            if (!legacyTaskEnd.containsMatchIn(text.substring(start))) return this
+            ""
+        } else {
+            text.substring(end.range.last + 1).removePrefix("\n\n")
+        }
+        val prompt = when {
+            before.isEmpty() -> after
+            after.isEmpty() -> before
+            else -> "$before\n\n$after"
+        }
+        return copy(text = prompt, hidden = prompt.isBlank() && images.isEmpty())
+    }
+}
+
+private const val TASK_HEADER = "[Your active task list was preserved across context compression]"
+private val taskStart = Regex("""\Q$TASK_HEADER\E\n- \[[>x ~?]\] """)
+private val taskEnd = Regex("""^\[End of preserved task list]$""", RegexOption.MULTILINE)
+private val legacyTaskEnd = Regex(
+    """\((?:pending|in_progress|completed|cancelled)\)(?:\n\n\[Skills pruned during compression — reload before acting on these tasks]\n[^\n]+)?\n?\z""",
 )
 
 @Serializable
@@ -410,7 +446,8 @@ class ChatApi(
                 timestamp = obj.double("timestamp") ?: 0.0,
                 hidden = kind == "hidden" || toModel || oldNotice || obj.bool("_compressed_summary") == true,
                 images = images,
-            )
+                displayKind = kind,
+            ).withoutTaskSnapshot()
         }
 
         /** SQLite keeps flags as 0 and 1; the router turns some of them into booleans. */
