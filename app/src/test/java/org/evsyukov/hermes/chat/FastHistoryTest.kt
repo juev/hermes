@@ -427,11 +427,11 @@ class FastHistoryTest {
         val backend = PagedChat(2)
         val gateway = RestGateway()
         val chat = open(serve(backend), object : GatewayChannel by gateway {
-            override suspend fun call(method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
+            override suspend fun callOn(owner: WorkOwner, transport: Long, method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
                 if (method == "prompt.submit" && params["text"] == kotlinx.serialization.json.JsonPrimitive("rejected")) {
                     throw org.evsyukov.hermes.data.remote.RpcException(400, "refused", null)
                 }
-                return gateway.call(method, params, timeoutMillis)
+                return gateway.callOn(owner, transport, method, params, timeoutMillis)
             }
         })
         chat.settled()
