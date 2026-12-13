@@ -1,6 +1,7 @@
 package org.evsyukov.hermes.data.remote
 
 import com.google.common.truth.Truth.assertThat
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
@@ -28,6 +29,89 @@ class StoredMessageTest {
         ).forEach { text ->
             val row = message(buildJsonObject { put("id", 1); put("role", "user"); put("content", text) }.toString())
             assertThat(row.hidden).isTrue()
+        }
+    }
+
+    private val header = "[Your active task list was preserved across context compression]"
+    private val snapshot = "$header\n- [>] check. Check output (in_progress)\n\n" +
+        "[Skills pruned during compression — reload before acting on these tasks]\nReload instructions"
+    private val closed = "$snapshot\n[End of preserved task list]"
+
+    private fun user(text: String) = ChatApi.message(buildJsonObject {
+        put("id", 7); put("role", "user"); put("content", text)
+    })
+
+    @Test
+    fun `compression snapshots with or without a footer never create a user bubble`() {
+        for (text in listOf(snapshot, closed, "$header\n- [ ] next. Check (pending)")) {
+            val row = user(text)
+            assertThat(row.hidden).isTrue()
+            assertThat(transcriptOf(listOf(row))).isEmpty()
+        }
+    }
+
+    @Test
+    fun `a folded snapshot is excluded from both display and resend without losing the next turn`() {
+        for ((raw, expected) in listOf(
+            "first\n\n$snapshot" to "first",
+            "first\n\n$closed\n\n    next" to "first\n\n    next",
+            "$closed\n\nnext" to "next",
+        )) {
+            val item = transcriptOf(listOf(user(raw))).single() as ChatItem.User
+            assertThat(item.text).isEqualTo(expected)
+            assertThat(item.sent).isEqualTo(expected)
+            assertThat(item.rowId).isEqualTo(7L)
+        }
+    }
+
+    @Test
+    fun `mentions and quoted examples are not compression notices`() {
+        for (text in listOf("Explain $header", "$header\nWhat is this?", "```\n$closed\n```")) {
+            assertThat(user(text).text).isEqualTo(text)
+            assertThat(user(text).hidden).isFalse()
+        }
+        val steer = ChatApi.message(buildJsonObject {
+            put("role", "user"); put("display_kind", "steer"); put("display_content", closed)
+        })
+        assertThat((transcriptOf(listOf(steer)).single() as ChatItem.User).text).isEqualTo(closed)
+    }
+
+    @Test
+    fun `a fenced example survives even when a real snapshot follows it`() {
+        val example = "```text\n\n$closed\n```"
+        assertThat(user(example).text).isEqualTo(example)
+        val quoted = "```\n$closed\n```"
+        assertThat(user("$quoted\n\n$closed").text).isEqualTo(quoted)
+        for (notice in listOf(closed, snapshot, "$header\n- [ ] next. Check (pending)")) {
+            assertThat(user("$notice\n\n$quoted").text).isEqualTo(quoted)
+        }
+        val mixed = "```\n~~~\n\n$closed\n```"
+        assertThat(user(mixed).text).isEqualTo(mixed)
+    }
+
+    @Test
+    fun `an older snapshot does not consume a follow-up ending in a status`() {
+        val follow = "Please check the deployment (pending)"
+        for (legacy in listOf(snapshot, "$header\n- [ ] next. Check (pending)")) {
+            assertThat(user("$legacy\n\n$follow").text).isEqualTo(follow)
+        }
+    }
+
+    @Test
+    fun `a snapshot in a separate text part keeps the caption and image`() {
+        val row = ChatApi.message(buildJsonObject {
+            put("role", "user")
+            put("content", buildJsonArray {
+                add(buildJsonObject { put("type", "text"); put("text", "caption") })
+                add(buildJsonObject { put("type", "image_url"); put("image_url", buildJsonObject { put("url", "photo") }) })
+                add(buildJsonObject { put("type", "text"); put("text", closed) })
+            })
+        })
+        assertThat(row.text).isEqualTo("caption")
+        assertThat(row.images).containsExactly("photo")
+        assertThat(user("caption\n[image]$closed").text).isEqualTo("caption\n[image]")
+        for (marker in listOf("[screenshot]", "[screenshot detail=high]")) {
+            assertThat(user("caption\n$marker\n$closed").text).isEqualTo("caption\n$marker")
         }
     }
 
