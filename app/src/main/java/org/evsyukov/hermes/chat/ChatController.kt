@@ -1980,7 +1980,10 @@ class ChatController(
             .filter { it.generation == origin.owner.generation && it.session == origin.chat }
             .flatMap { it.bindings }.singleOrNull { it.key == lastUser.key && it.admissible }?.userRow
         val anchor = users.indexOfLast { it.rowId != null }
-        val localPrompts = users.drop(anchor + 1).map { it.sent }
+        // Earlier refusals never reached storage. Keep the target and any uncertain deliveries.
+        val localPrompts = users.drop(anchor + 1)
+            .filterNot { it.delivery == Delivery.FAILED && it.key != lastUser.key }
+            .map { it.sent }
         val sendId = sends.begin()
         val again = lastUser.rewritten(replacement, "local$localNamespace:${keys.incrementAndGet()}").copy(rowId = null, delivery = Delivery.SENDING, time = nowSeconds())
         val text = again.sent

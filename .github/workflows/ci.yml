@@ -40,12 +40,6 @@ jobs:
       - name: Test native guards
         run: python3 -B -m unittest discover -s scripts/tests -v
       - run: ./scripts/build-tailnet.sh
-      - name: Check saved history and offline access
-        timeout-minutes: 10
-        run: |
-          ./gradlew --no-daemon --console=plain --no-build-cache :app:testDebugUnitTest \
-            --tests '*FirstHistoryReconciliationTest.R2 identical replies*' --tests '*FastHistoryTest' --tests '*HistoryPagingTest' --tests '*LoadEarlierTest' \
-            --tests '*LocalActionLifetimeTest.H old same-profile deletion*' --tests '*EarlierOnlyPageTest' --tests '*RecoveryNavigationTest.a cold offline launch*'
       - run: ./gradlew assembleDebug testDebugUnitTest lintDebug assembleRelease
       - name: Validate native APKs
         run: |
