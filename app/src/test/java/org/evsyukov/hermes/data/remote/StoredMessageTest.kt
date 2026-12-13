@@ -82,6 +82,9 @@ class StoredMessageTest {
         assertThat(user(example).text).isEqualTo(example)
         val quoted = "```\n$closed\n```"
         assertThat(user("$quoted\n\n$closed").text).isEqualTo(quoted)
+        assertThat(user("$closed\n\n$quoted").text).isEqualTo(quoted)
+        val mixed = "```\n~~~\n\n$closed\n```"
+        assertThat(user(mixed).text).isEqualTo(mixed)
     }
 
     @Test

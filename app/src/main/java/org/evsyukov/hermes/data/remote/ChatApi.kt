@@ -108,17 +108,9 @@ data class StoredMessage(
     /** The agent may append a snapshot to a real prompt or store it as its own untyped user row. */
     internal fun withoutTaskSnapshot(): StoredMessage {
         if (role != "user" || hidden || displayKind != null || TASK_HEADER !in text) return this
-        val start = taskStart.findAll(text).lastOrNull()?.range?.first ?: return this
-        // Plain prompts use a blank line; multipart content joins text parts with one newline.
-        val prefix = text.substring(0, start)
-        if (codeFence.findAll(prefix).count() % 2 != 0) return this
-        val before = when {
-            prefix.isEmpty() || prefix.endsWith("[image]") -> prefix
-            prefix.endsWith("\n\n") -> prefix.dropLast(2)
-            prefix.endsWith('\n') && (images.isNotEmpty() || imageEnd.containsMatchIn(prefix)) -> prefix.dropLast(1)
-            else -> return this
-        }
-        // Legacy lists end at the last task (and optional skill reminder), not at the end of the message.
+        val start = snapshotStart() ?: return this
+        val before = text.substring(0, start)
+        // shortcut: unmarked legacy continuations can be real replies, prefer keeping them until an explicit boundary is available.
         val end = taskEnd.find(text, start) ?: legacyTaskEnd.find(text, start) ?: return this
         val after = text.substring(end.range.last + 1).removePrefix("\n\n")
         val prompt = when {
@@ -128,12 +120,30 @@ data class StoredMessage(
         }
         return copy(text = prompt, hidden = prompt.isBlank() && images.isEmpty())
     }
+
+    private fun snapshotStart(): Int? {
+        var fence: String? = null
+        for (match in taskOrFence.findAll(text)) {
+            val marker = match.groups[1]?.value
+            if (marker != null) {
+                if (fence == null) fence = marker
+                else if (marker.startsWith(fence) && match.groupValues[2].isBlank()) fence = null
+                continue
+            }
+            if (fence != null) continue
+            // Plain prompts use a blank line. Image and text parts may be joined with one newline or none.
+            val at = match.range.first
+            if (at == 0 || text.startsWith("[image]", at - "[image]".length)) return at
+            if (text.startsWith("\n\n", at - 2)) return at - 2
+            if (text[at - 1] == '\n' && (images.isNotEmpty() || imageEnd.containsMatchIn(text.substring(0, at)))) return at - 1
+        }
+        return null
+    }
 }
 
 private const val TASK_HEADER = "[Your active task list was preserved across context compression]"
-private val codeFence = Regex("""^[ \t]*(?:```|~~~)""", RegexOption.MULTILINE)
+private val taskOrFence = Regex("""^[ \t]*(`{3,}|~{3,})(.*)|\Q$TASK_HEADER\E\n- \[[>x ~?]\] """, RegexOption.MULTILINE)
 private val imageEnd = Regex("""\[(?:image|screenshot(?: detail=(?:low|high|auto))?)]\n\z""")
-private val taskStart = Regex("""\Q$TASK_HEADER\E\n- \[[>x ~?]\] """)
 private val taskEnd = Regex("""^\[End of preserved task list]$""", RegexOption.MULTILINE)
 private val legacyTaskEnd = Regex(
     """\((?:pending|in_progress|completed|cancelled)\)(?:\n\n\[Skills pruned during compression — reload before acting on these tasks]\n[^\n]+)?(?=\n\n|\n?\z)""",
