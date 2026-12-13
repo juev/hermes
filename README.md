@@ -90,11 +90,13 @@ drawer, a new chat from the pencil button or by pulling the chat up past its las
   While the permanent connection is on, Settings shows whether battery optimization is on for the
   app and opens the system list to change it. Push needs no exemption: the distributor holds the
   connection.
-- Chats, the chat list and the server screens open with the copy kept on the phone and update
-  when the server answers, so they also show without a network. The cache takes up to 500 MB by
-  default, set under Settings → Data; the least recently used answers go first. Secrets,
-  `config.yaml`, logs and command output are never kept, and signing out or removing a server
-  deletes its copy.
+- Opened conversations stay in private app storage. The phone shows saved messages offline,
+  refreshes the newest page first and fills in missing history automatically. The offline screen
+  lists saved chats. Deleting a chat, signing out or removing a server removes its local history.
+  Clearing the temporary cache does not. The cache limit (500 MB by default under Settings → Data)
+  covers temporary responses, not saved messages. Attachment downloads are cached separately.
+  On upgrade, open a chat online once to populate its history. Old temporary responses are not
+  trusted as transcripts because they cannot identify the original endpoint and account.
 - English interface with a Russian translation; Android 13+ lets the app use its own language.
 
 ## Reaching the server

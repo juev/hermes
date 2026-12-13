@@ -58,7 +58,7 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
     /** Every history request as it came, path and query. */
     val requests = CopyOnWriteArrayList<String>()
 
-    /** Held for the next history request: [Gate.arrived] opens when it comes, the answer waits for [Gate.release]. */
+    /** Held for the next earlier-page request: [Gate.arrived] opens when it comes, the answer waits for [Gate.release]. */
     private val gate = AtomicReference<Gate?>()
 
     class Gate {
@@ -66,7 +66,7 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
         val release = CountDownLatch(1)
     }
 
-    fun holdNext() = Gate().also { gate.set(it) }
+    fun holdEarlier() = Gate().also { gate.set(it) }
 
     /** Answers the next history request with a server error from now on, until cleared. */
     @Volatile
@@ -75,6 +75,7 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
     /** What the detail route of the chat answers; null serves a plain summary. */
     @Volatile
     var summary: String? = null
+    @Volatile var detailGate: Gate? = null
 
     fun row(rowId: Int): String {
         val text = when {
@@ -96,11 +97,12 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
         val path = url.encodedPath
         if (path == "/api/sessions/$id/mutation-snapshot") return json("{}")
         if (path == "/api/sessions/$id") {
+            detailGate?.let { it.arrived.countDown(); check(it.release.await(10, TimeUnit.SECONDS)) }
             return json(summary ?: """{"id": "$id", "title": "Long chat", "last_active": ${total.toDouble()}}""")
         }
         if (path != "/api/sessions/$id/messages") return MockResponse.Builder().code(404).build()
         requests += "$path?${url.encodedQuery}"
-        gate.getAndSet(null)?.let { held ->
+        if (url.queryParameter("offset") != null) gate.getAndSet(null)?.let { held ->
             held.arrived.countDown()
             held.release.await(10, TimeUnit.SECONDS)
         }
@@ -127,11 +129,17 @@ internal class RestGateway : GatewayChannel {
     override val connections: StateFlow<Int> = MutableStateFlow(1)
     override val transport: StateFlow<Long> = MutableStateFlow(1L)
 
+    var holdLookup: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+    var holdResume: kotlinx.coroutines.CompletableDeferred<Unit>? = null
+
     /** Every method the chat asked for, in order. */
     val methods = CopyOnWriteArrayList<String>()
 
     override suspend fun call(method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
         methods += method
+        if (method == "session.active_list") holdLookup?.await()
+        if (method == "session.resume") holdResume?.await()
+        if (method == "session.resume") return JsonObject(mapOf("session_id" to kotlinx.serialization.json.JsonPrimitive("live")))
         return JsonObject(emptyMap())
     }
 
@@ -140,11 +148,7 @@ internal class RestGateway : GatewayChannel {
     override fun respond(id: String, result: JsonElement?, error: String?) = Unit
 }
 
-/**
- * An open reads one bounded newest page of the chat and nothing older; earlier messages come only
- * when the reader asks for them, in order and without gaps, and a page that cannot be joined to what
- * is on the screen is reported without taking the transcript away.
- */
+/** Opening shows the newest page first and fills in missing rows without a tap. */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [36], application = Application::class)
 class FastHistoryTest {
@@ -194,8 +198,404 @@ class FastHistoryTest {
     }
 
     @Test
-    fun `an open reads one bounded newest page and shows a reply after raw row 500`() = runBlocking<Unit> {
+    fun `a long chat is filled automatically and remains complete offline without the response cache`() = runBlocking<Unit> {
+        val backend = PagedChat(total = 120)
+        val server = serve(backend)
+        val chat = open(server)
+        chat.settled()
+        kotlinx.coroutines.withTimeoutOrNull(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 120 } }
+        val keys = (1..120).map { if (it % 2 == 1) "u$it" else "a$it" }
+        assertThat(chat.state.value.items.map { it.key }).containsExactlyElementsIn(keys).inOrder()
+
+        backend.failure = 503
+        chats.remove(chat)
+        chat.close()
+        cache.clear()
+        val reopened = open(server)
+        val offline = withTimeout(10_000) { reopened.state.first { !it.loading && it.error != null } }
+        assertThat(offline.items.map { it.key }).containsExactlyElementsIn(keys).inOrder()
+    }
+
+    @Test
+    fun `a late complete snapshot cannot certify a disconnected newer tail`() = runBlocking<Unit> {
+        val backend = PagedChat(250)
+        val session = session(serve(backend))
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        val api = session.chatFor(owner)
+        val all = api.history("s1")
+        val tail = api.recentHistory("s1")
+        session.retainHistory(owner, ticket, "s1", tail)
+        val late = session.retainHistory(owner, ticket, "s1", all.copy(rows = all.rows.take(120)))
+        assertThat(late.hasEarlier).isTrue()
+        assertThat(tail.including(late).hasEarlier).isTrue()
+        val chat = open(wire)
+        withTimeout(10_000) { chat.state.first { !it.loading && !it.hasEarlier } }
+        assertThat(chat.state.value.items).hasSize(250)
+    }
+
+    @Test
+    fun `a held live lookup does not delay local history or automatic backfill`() = runBlocking<Unit> {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val gateway = RestGateway().apply { holdLookup = gate }
+        val chat = open(serve(PagedChat(120)), gateway)
+        try {
+            withTimeout(10_000) {
+                chat.state.first { it.items.isNotEmpty() }
+                while ("session.active_list" !in gateway.methods) kotlinx.coroutines.delay(5)
+            }
+            kotlinx.coroutines.withTimeoutOrNull(3000) { chat.state.first { it.items.size == 120 } }
+            assertThat(chat.state.value.items).hasSize(120)
+            val session = checkNotNull(lastSession)
+            assertThat(session.savedHistory(session.owner(), "s1")?.second?.rows).hasSize(120)
+        } finally { gate.complete(Unit) }
+    }
+
+    @Test
+    fun `a successful edit retires only the undone turn on disk`() = runBlocking<Unit> {
+        val gateway = RestGateway()
+        val chat = open(serve(PagedChat(4)), gateway)
+        chat.settled()
+        chat.editLast("revision")
+        withTimeout(10_000) { while ("prompt.submit" !in gateway.methods) kotlinx.coroutines.delay(5) }
+        val session = checkNotNull(lastSession)
+        val saved = session.savedHistory(session.owner(), "s1")
+        assertThat(saved?.second?.rows?.map { it.rowId }).containsExactly(1L, 2L).inOrder()
+    }
+
+    @Test
+    fun `authorization loss cannot rebind a pending history to anonymous storage`() = runBlocking<Unit> {
+        val server = serve(PagedChat(4))
+        val session = session(server)
+        val store = checkNotNull(lastStore)
+        store.setTokens(PROFILE, org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "first"))
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        val page = session.chatFor(owner).recentHistory("s1")
+        store.authority.commitRefresh(store, PROFILE, owner.generation, null)
+        session.retainHistory(owner, ticket, "s1", page)
+        assertThat(session.savedChats(owner)).isEmpty()
+    }
+
+    @Test
+    fun `a replacement endpoint cannot display the old cached transcript`() = runBlocking<Unit> {
+        val session = session(serve(PagedChat(4)))
+        val producers = cache.producers
+        session.chatFor(session.owner()).recentHistory("s1")
+        producers.toList().forEach { it.join() }
+        assertThat(cache.read(PROFILE, pageKey)).isNotNull()
+        val other = session(null)
+        checkNotNull(lastStore).save(other.profile)
+        val failed = open(null).settled()
+        assertThat(failed.error).isNotNull()
+        assertThat(failed.items).isEmpty()
+    }
+
+    @Test
+    fun `sign out removes history before a new login can supersede cleanup`() = runBlocking<Unit> {
+        val server = serve(PagedChat(3))
+        val session = session(server)
+        val store = checkNotNull(lastStore)
+        val tokens = org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "same")
+        store.setTokens(PROFILE, tokens)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        assertThat(session.savedChats(owner)).hasSize(1)
+        val oldKey = session.historyPrefix(owner) + "s1"
+        assertThat(db.responses().parts(PROFILE, oldKey)).isNotEmpty()
+        store.authority.beforeCleanupAdmission = { _, _ -> store.setTokens(PROFILE, tokens) }
+        try {
+            session.signOut(PROFILE, owner)
+            val fresh = session(server)
+            assertThat(fresh.savedChats(fresh.owner())).isEmpty()
+            assertThat(db.responses().parts(PROFILE, oldKey)).isEmpty()
+        } finally { store.authority.beforeCleanupAdmission = null }
+    }
+
+    @Test
+    fun `a hidden transcript cannot reappear after credentials are revoked`() = runBlocking<Unit> {
+        val server = serve(PagedChat(4))
+        val session = session(server)
+        val store = checkNotNull(lastStore)
+        store.setTokens(PROFILE, org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "first"))
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val chat = open(server, RestGateway().apply { holdLookup = gate })
+        try {
+            withTimeout(10_000) { chat.state.first { it.items.size == 4 } }
+            chat.setVisible(false)
+            store.authority.commitRefresh(store, PROFILE, session.owner().generation, null)
+        } finally { gate.complete(Unit) }
+        withTimeout(10_000) { chat.loadCompletion!!.await() }
+        assertThat(chat.working.items).isEmpty()
+        chat.setVisible(true)
+        assertThat(chat.state.value.items).isEmpty()
+        assertThat(chat.state.value.title).isEmpty()
+    }
+
+    @Test
+    fun `a renewed owner cannot bind a resume after its credentials were revoked`() = runBlocking<Unit> {
+        val backend = PagedChat(4)
+        val gateway = RestGateway()
+        val chat = open(serve(backend), gateway)
+        chat.settled()
+        val session = checkNotNull(lastSession)
+        val store = checkNotNull(lastStore)
+        val old = session.owner()
+        store.setTokens(PROFILE, org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "second"))
+        assertThat(session.owner()).isNotEqualTo(old)
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        gateway.holdResume = gate
+        backend.summary = """{"id":"s1","is_active":true}"""
+        val bound = kotlinx.coroutines.CompletableDeferred<Unit>()
+        chat.afterLiveBound = { bound.complete(Unit) }
+        chat.reload()
+        try {
+            withTimeout(10_000) { while ("session.resume" !in gateway.methods) kotlinx.coroutines.delay(5) }
+            store.authority.commitRefresh(store, PROFILE, session.owner().generation, null)
+        } finally { gate.complete(Unit) }
+        withTimeout(10_000) { chat.loadCompletion!!.await() }
+        assertThat(bound.isCompleted).isFalse()
+        assertThat(chat.state.value.items).isEmpty()
+    }
+
+    @Test
+    fun `undo of an unsaved identical prompt preserves the previous saved turn`() = runBlocking<Unit> {
+        val backend = PagedChat(2)
+        val gateway = RestGateway()
+        val chat = open(serve(backend), gateway)
+        chat.settled()
+        val session = checkNotNull(lastSession)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        suspend fun sendAndAwait(count: Int) {
+            chat.send("m3", emptyList())
+            withTimeout(10_000) { while (gateway.methods.count { it == "prompt.submit" } < count) kotlinx.coroutines.delay(5) }
+        }
+        sendAndAwait(1)
+        backend.rows += listOf(backend.row(3), backend.row(4))
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        val saved = checkNotNull(session.savedHistory(owner, "s1")).second.rows
+        assertThat(saved).hasSize(4)
+        sendAndAwait(2)
+        chat.editLast("edited second prompt")
+        withTimeout(10_000) { while (gateway.methods.count { it == "prompt.submit" } < 3) kotlinx.coroutines.delay(5) }
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows).isEqualTo(saved)
+    }
+
+    @Test
+    fun `a late detail updates offline metadata without delaying backfill`() = runBlocking<Unit> {
+        val gate = PagedChat.Gate()
+        val backend = PagedChat(120).apply { detailGate = gate }
+        val chat = open(serve(backend))
+        try {
+            assertThat(gate.arrived.await(5, TimeUnit.SECONDS)).isTrue()
+            withTimeout(5_000) { chat.state.first { it.items.size == 120 } }
+        } finally { gate.release.countDown() }
+        withTimeout(10_000) { chat.loadCompletion!!.await() }
+        val session = checkNotNull(lastSession)
+        val saved = checkNotNull(session.savedHistory(session.owner(), "s1"))
+        assertThat(saved.second.rows).hasSize(120)
+        assertThat(saved.first.title).isEqualTo("Long chat")
+    }
+
+    @Test
+    fun `a revoked account cannot bind a delayed live response`() = runBlocking<Unit> {
+        val server = serve(PagedChat(4).apply { summary = """{"id":"s1","is_active":true}""" })
+        val session = session(server)
+        val store = checkNotNull(lastStore)
+        store.setTokens(PROFILE, org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "first"))
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val gateway = RestGateway().apply { holdResume = gate }
+        val chat = open(server, gateway)
+        val bound = kotlinx.coroutines.CompletableDeferred<Unit>()
+        chat.afterLiveBound = { bound.complete(Unit) }
+        try {
+            withTimeout(10_000) {
+                chat.state.first { it.items.size == 4 }
+                while ("session.resume" !in gateway.methods) kotlinx.coroutines.delay(5)
+            }
+            store.authority.commitRefresh(store, PROFILE, session.owner().generation, null)
+        } finally { gate.complete(Unit) }
+        withTimeout(10_000) { chat.loadCompletion!!.await() }
+        assertThat(bound.isCompleted).isFalse()
+        assertThat(chat.state.value.items).isEmpty()
+    }
+
+    @Test
+    fun `undo ignores a rejected prompt before the saved local turn`() = runBlocking<Unit> {
+        val backend = PagedChat(2)
+        val gateway = RestGateway()
+        val chat = open(serve(backend), object : GatewayChannel by gateway {
+            override suspend fun callOn(owner: WorkOwner, transport: Long, method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
+                if (method == "prompt.submit" && params["text"] == kotlinx.serialization.json.JsonPrimitive("rejected")) {
+                    throw org.evsyukov.hermes.data.remote.RpcException(400, "refused", null)
+                }
+                return gateway.callOn(owner, transport, method, params, timeoutMillis)
+            }
+        })
+        chat.settled()
+        chat.send("rejected", emptyList())
+        withTimeout(10_000) { chat.state.first { (it.items.lastOrNull() as? ChatItem.User)?.delivery == Delivery.FAILED } }
+        chat.send("m3", emptyList())
+        withTimeout(10_000) { chat.state.first { state ->
+            val last = state.items.lastOrNull() as? ChatItem.User
+            last?.sent == "m3" && last.delivery == Delivery.SENT
+        } }
+        val session = checkNotNull(lastSession)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        backend.rows += listOf(backend.row(3), backend.row(4))
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows).hasSize(4)
+        chat.editLast("edited")
+        withTimeout(10_000) { while (gateway.methods.count { it == "prompt.submit" } < 2) kotlinx.coroutines.delay(5) }
+        assertThat(gateway.methods).contains("session.undo")
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows?.map { it.rowId }).containsExactly(1L, 2L).inOrder()
+    }
+
+    @Test
+    fun `undo removes a locally submitted turn after it reached disk`() = runBlocking<Unit> {
+        val backend = PagedChat(2)
+        val gateway = RestGateway()
+        val chat = open(serve(backend), gateway)
+        chat.settled()
+        chat.send("m3", emptyList())
+        withTimeout(10_000) { while ("prompt.submit" !in gateway.methods) kotlinx.coroutines.delay(5) }
+        val session = checkNotNull(lastSession)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        backend.rows += listOf(backend.row(3), backend.row(4))
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows).hasSize(4)
+        chat.editLast("edited")
+        withTimeout(10_000) { while (gateway.methods.count { it == "prompt.submit" } < 2) kotlinx.coroutines.delay(5) }
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows?.map { it.rowId }).containsExactly(1L, 2L).inOrder()
+    }
+
+    @Test
+    fun `a second edit retires the newly stored turn not its predecessor`() = runBlocking<Unit> {
+        val backend = PagedChat(4)
+        val gateway = RestGateway()
+        val chat = open(serve(backend), gateway)
+        chat.settled()
+        chat.editLast("m5")
+        withTimeout(10_000) { while ("prompt.submit" !in gateway.methods) kotlinx.coroutines.delay(5) }
+        val session = checkNotNull(lastSession)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        backend.rows = listOf(1, 2, 5, 6).map(backend::row)
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows).hasSize(4)
+        chat.editLast("m7")
+        withTimeout(10_000) { while (gateway.methods.count { it == "prompt.submit" } < 2) kotlinx.coroutines.delay(5) }
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows?.map { it.rowId }).containsExactly(1L, 2L).inOrder()
+    }
+
+    @Test
+    fun `lost credentials remove the already visible stored page`() = runBlocking<Unit> {
+        val server = serve(PagedChat(4))
+        val session = session(server)
+        val store = checkNotNull(lastStore)
+        store.setTokens(PROFILE, org.evsyukov.hermes.data.auth.Tokens("synthetic", userId = "first"))
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val chat = open(server, RestGateway().apply { holdLookup = gate })
+        try {
+            withTimeout(10_000) { chat.state.first { it.items.size == 4 } }
+            store.authority.commitRefresh(store, PROFILE, session.owner().generation, null)
+        } finally { gate.complete(Unit) }
+        withTimeout(10_000) { chat.loadCompletion!!.await() }
+        assertThat(chat.state.value.items).isEmpty()
+        assertThat(chat.state.value.storedHistory).isNull()
+        assertThat(chat.state.value.title).isEmpty()
+    }
+
+    @Test
+    fun `incomplete offline history is marked before live lookup finishes`() = runBlocking<Unit> {
+        val backend = PagedChat(120)
+        val server = serve(backend)
+        val session = session(server)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        backend.failure = 503
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val chat = open(server, RestGateway().apply { holdLookup = gate })
+        try {
+            awaitRequests(server, 2, backend)
+            withTimeout(10_000) { chat.state.first { it.hasEarlier && it.items.size == 50 } }
+            kotlinx.coroutines.withTimeoutOrNull(3000) { chat.state.first { it.earlierError != null } }
+            assertThat(chat.state.value.earlierError).isNotNull()
+        } finally { gate.complete(Unit) }
+    }
+
+    @Test
+    fun `disk history survives a restart and eviction but not sign out`() = runBlocking<Unit> {
+        val backend = PagedChat(total = 3)
+        val server = serve(backend)
+        val first = session(server)
+        val profile = first.profile
+        val store = checkNotNull(lastStore)
+        val owner = first.owner()
+        val ticket = first.observations.capture(PROFILE, first.observationServer, "s1")
+        val page = first.chatFor(owner).recentHistory("s1")
+        val name = "saved-history-test.db"
+        fun database() = Room.databaseBuilder(context, CacheDatabase::class.java, name).build()
+        fun onDisk(db: CacheDatabase, target: ServerProfile = profile) =
+            ServerSession(target, first.client, store, strings, ResponseCache(db.responses(), scope, { 0L }))
+        try {
+            val initial = database()
+            try {
+                onDisk(initial).retainHistory(owner, ticket, "s1", page)
+                val responses = ResponseCache(initial.responses(), scope, { 0L })
+                responses.write(PROFILE, "discard", "temporary")
+                assertThat(responses.read(PROFILE, "discard")).isNull()
+                responses.clear()
+            } finally { initial.close() }
+            val reopened = database()
+            try {
+                val session = onDisk(reopened)
+                assertThat(session.savedHistory(owner, "s1")?.second?.rows).isEqualTo(page.rows)
+                val other = onDisk(reopened, profile.copy(baseUrl = "https://other.example.org"))
+                assertThat(other.savedChats(owner)).isEmpty()
+                assertThat(other.savedHistory(owner, "s1")).isNull()
+                assertThat(session.signOut(PROFILE, owner)).isInstanceOf(org.evsyukov.hermes.data.server.NativeResult.Applied::class.java)
+                assertThat(onDisk(reopened).savedChats(session.owner())).isEmpty()
+            } finally { reopened.close() }
+        } finally { context.deleteDatabase(name) }
+    }
+
+    @Test
+    fun `overlap a gap and a short refresh never remove saved rows or invent receipts`() = runBlocking<Unit> {
+        val backend = PagedChat(total = 60)
+        val server = serve(backend)
+        val chat = open(server)
+        withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 60 } }
+        backend.rows = (1..135).map(backend::row)
+        chat.reload()
+        val full = withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 135 } }
+        assertThat(full.items.map { it.key }.distinct()).hasSize(135)
+        assertThat(backend.requests).hasSize(4)
+        backend.rows = backend.rows.takeLast(3)
+        chat.refreshHistory()
+        val refreshed = withTimeout(10_000) { chat.state.first { it.historyRefresh > 0 } }
+        assertThat(refreshed.items).isEqualTo(full.items)
+        val session = checkNotNull(lastSession)
+        val owner = session.owner()
+        val saved = checkNotNull(session.savedHistory(owner, "s1")).second
+        assertThat(saved.rows.map { it.rowId }).containsExactlyElementsIn(1L..135L).inOrder()
+        assertThat(saved.receiptRows).isEmpty()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        session.forgetChat("s1", owner)
+        session.retainHistory(owner, ticket, "s1", saved)
+        assertThat(session.savedHistory(owner, "s1")).isNull()
+        assertThat(session.savedChats(owner)).isEmpty()
+    }
+
+    @Test
+    fun `an open starts with one bounded newest page and shows a reply after raw row 500`() = runBlocking<Unit> {
         val backend = PagedChat(total = 520)
+        val held = backend.holdEarlier()
         val server = serve(backend)
         val chat = open(server)
 
@@ -204,59 +604,39 @@ class FastHistoryTest {
         assertThat(state.items.filterIsInstance<ChatItem.Assistant>().last().text).isEqualTo("the late answer")
         assertThat(state.items.first().key).isEqualTo("u471")
         assertThat(state.hasEarlier).isTrue()
-        assertThat(backend.requests).hasSize(1)
-        assertThat(backend.requests.single()).contains("limit=50")
-        assertThat(backend.requests.single()).contains("order=latest")
-        assertThat(backend.requests.single()).doesNotContain("offset=")
+        assertThat(backend.requests.first()).contains("limit=50")
+        assertThat(backend.requests.first()).contains("order=latest")
+        assertThat(backend.requests.first()).doesNotContain("offset=")
+        held.release.countDown()
+        withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 520 } }
     }
 
     @Test
-    fun `an open, a reload and a close never ask for the whole history`() = runBlocking<Unit> {
-        val backend = PagedChat(total = 520)
-        val server = serve(backend)
-        val chat = open(server)
-        chat.settled()
-        val opened = chat.state.value.storedHistory
-
-        chat.reload()
-        awaitRequests(server, 2, backend)
-        withTimeout(10_000) { chat.state.first { it.storedHistory !== opened } }
-        // Closed for real here, so the fixture does not close it a second time.
-        chats.remove(chat)
-        chat.close()
-        awaitRequests(server, 3, backend)
-
-        assertThat(backend.requests).hasSize(3)
-        backend.requests.forEach { request ->
-            assertThat(request).contains("order=latest")
-            assertThat(request).doesNotContain("order=oldest")
-            assertThat(request).doesNotContain("limit=500")
-        }
-    }
-
-    @Test
-    fun `older messages load only on demand, in order, without gaps or duplicates`() = runBlocking<Unit> {
+    fun `a reload and a close ask only for the newest page after automatic backfill`() = runBlocking<Unit> {
         val backend = PagedChat(total = 120)
         val server = serve(backend)
         val chat = open(server)
-        chat.settled()
-        assertThat(backend.requests).hasSize(1)
-
-        chat.loadEarlier()
-        withTimeout(10_000) { chat.state.first { !it.earlierLoading && it.items.size == 100 } }
-        assertThat(chat.state.value.hasEarlier).isTrue()
-        chat.loadEarlier()
-        withTimeout(10_000) { chat.state.first { !it.earlierLoading && it.items.size == 120 } }
-
-        val state = chat.state.value
-        assertThat(state.hasEarlier).isFalse()
+        val state = withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 120 } }
         assertThat(state.earlierError).isNull()
-        assertThat(state.items.map { it.key }.distinct()).hasSize(120)
-        assertThat(state.items.map { it.key }.take(3)).containsExactly("u1", "a2", "u3").inOrder()
         assertThat(backend.requests).hasSize(3)
         assertThat(backend.requests[1]).contains("limit=51")
         assertThat(backend.requests[1]).contains("offset=49")
         assertThat(backend.requests[2]).contains("offset=99")
+
+        backend.rows += listOf(backend.row(121), backend.row(122))
+        chat.reload()
+        val refreshed = withTimeout(10_000) { chat.state.first { !it.loading && it.items.size == 122 } }
+        assertThat(refreshed.items.map { it.key }.distinct()).hasSize(122)
+        assertThat(refreshed.hasEarlier).isFalse()
+        chats.remove(chat)
+        chat.close()
+        awaitRequests(server, 5, backend)
+        assertThat(backend.requests).hasSize(5)
+        backend.requests.takeLast(2).forEach { request ->
+            assertThat(request).contains("order=latest")
+            assertThat(request).contains("limit=50")
+            assertThat(request).doesNotContain("offset=")
+        }
     }
 
     @Test
@@ -267,9 +647,10 @@ class FastHistoryTest {
                 this[70] = """{"id":71,"role":"assistant","content":"joined answer","timestamp":71}"""
             }
         }
+        val held = backend.holdEarlier()
         val chat = open(serve(backend))
         assertThat(chat.settled().storedHistory?.map { it.key }).contains("a71")
-        chat.loadEarlier()
+        held.release.countDown()
         val state = withTimeout(10_000) { chat.state.first { it.storedHistory?.any { item -> item.key == "a70" } == true } }
         val assistant = state.items.filterIsInstance<ChatItem.Assistant>().single { it.key == "a70" }
         assertThat(assistant.parts).containsExactly(Part.Reasoning("joined reasoning"), Part.Text("joined answer")).inOrder()
@@ -280,42 +661,36 @@ class FastHistoryTest {
     fun `a history that moved under an earlier page is reported and the transcript stays`() = runBlocking<Unit> {
         val backend = PagedChat(total = 120)
         val server = serve(backend)
+        val held = backend.holdEarlier()
         val chat = open(server)
         val shown = chat.settled()
 
         backend.renumber(from = 1000)
-        chat.loadEarlier()
+        held.release.countDown()
         val failed = withTimeout(10_000) { chat.state.first { !it.earlierLoading && it.earlierError != null } }
 
         assertThat(failed.items).isEqualTo(shown.items)
         assertThat(failed.earlierError).isNotEmpty()
-        // The page is still offered, so the failure left the reader with a way on.
         assertThat(failed.hasEarlier).isTrue()
-
         backend.rows = (1..120).map(backend::row)
-        chat.loadEarlier()
-        withTimeout(10_000) { chat.state.first { !it.earlierLoading && it.earlierError == null && it.items.size == 100 } }
-        assertThat(chat.state.value.items.map { it.key }.distinct()).hasSize(100)
+        chat.reload()
+        withTimeout(10_000) { chat.state.first { !it.earlierLoading && it.earlierError == null && it.items.size == 120 } }
+        assertThat(chat.state.value.items.map { it.key }.distinct()).hasSize(120)
     }
 
     @Test
-    fun `an earlier page answered after a newer load is dropped`() = runBlocking<Unit> {
+    fun `a delayed earlier page cannot overwrite a newer load`() = runBlocking<Unit> {
         val backend = PagedChat(total = 120)
-        val server = serve(backend)
-        val chat = open(server)
-        chat.settled()
-        val page = backend.holdNext()
-        chat.loadEarlier()
+        val page = backend.holdEarlier()
+        val chat = open(serve(backend))
+        val jobs = chat.continuationProducers
         check(page.arrived.await(10, TimeUnit.SECONDS)) { "The earlier page was not asked for" }
-
-        val before = chat.state.value.storedHistory
+        backend.rows += listOf(backend.row(121), backend.row(122))
         chat.reload()
-        withTimeout(10_000) { chat.state.first { it.storedHistory !== before } }
+        withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 122 } }
         page.release.countDown()
-        // Long enough for the released answer to arrive and be dropped.
-        kotlinx.coroutines.delay(300)
-
-        assertThat(chat.state.value.items).hasSize(50)
+        withTimeout(10_000) { jobs.toList().forEach { it.join() } }
+        assertThat(chat.state.value.items.last().key).isEqualTo("a122")
         assertThat(chat.state.value.earlierError).isNull()
         assertThat(chat.state.value.earlierLoading).isFalse()
     }
@@ -330,7 +705,6 @@ class FastHistoryTest {
 
         assertThat(state.error).isNotNull()
         assertThat(state.hasEarlier).isFalse()
-        chat.loadEarlier()
         // Nothing was read, so there is nothing to page: no request goes out for it.
         assertThat(backend.requests).hasSize(1)
     }
@@ -354,6 +728,11 @@ class FastHistoryTest {
     @Test
     fun `an offline open shows the newest page the phone kept`() = runBlocking<Unit> {
         cache.write(PROFILE, pageKey, """{"session_id":"s1","messages":[{"id": 9, "role": "user", "content": "kept page"}]}""")
+        val session = session(null)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).cached!!.recentHistory("s1"))
+        cache.clear()
         val chat = open(server = null)
 
         val state = withTimeout(10_000) { chat.state.first { it.items.isNotEmpty() && it.error != null } }
@@ -374,7 +753,7 @@ class FastHistoryTest {
         chat.settled()
         withTimeout(10_000) { while (chat.completedLoadCycles.get() == 0L) kotlinx.coroutines.delay(5) }
 
-        assertThat(chat.state.value.hasEarlier).isTrue()
+        withTimeout(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 120 } }
         assertThat(reads).isEmpty()
     }
 

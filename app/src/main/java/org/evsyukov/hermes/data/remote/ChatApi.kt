@@ -1,5 +1,7 @@
 package org.evsyukov.hermes.data.remote
 
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -15,6 +17,7 @@ import java.io.IOException
 import java.util.UUID
 
 /** A chat as the list in the sidebar shows it; [id] is the stored id the REST routes take. */
+@Serializable
 data class ChatSummary(
     val id: String,
     val title: String,
@@ -51,21 +54,44 @@ data class ChatSummary(
  * token the model read, cached ones too; [costUsd] is null when the server knows no price for the
  * model, and [included] says the provider bills by subscription, not per token.
  */
+@Serializable
 data class SessionUsage(val input: Long, val output: Long, val costUsd: Double?, val included: Boolean)
 
+@Serializable
 data class HistoryPage(
     val rows: List<StoredMessage>,
     val session: String?,
     val profile: String?,
-    val receiptRows: List<StoredMessage> = rows,
+    @Transient val receiptRows: List<StoredMessage> = rows,
     /** Whether the server may hold rows older than [rows]. */
     val hasEarlier: Boolean = false,
-)
+    /** Last row of a complete saved prefix when more than one new page arrived. */
+    val completeThrough: Long? = null,
+    @Transient val requestScope: String? = null,
+) {
+    /** Saved rows are display data, never fresh receipts or offsets into a changed server page. */
+    internal fun including(saved: HistoryPage?): HistoryPage {
+        if (saved == null || session != saved.session || profile != saved.profile || saved.rows.isEmpty()) return this
+        if (rows.isEmpty()) return saved.copy(receiptRows = emptyList())
+        if (rows.any { it.rowId <= 0 } || saved.rows.any { it.rowId <= 0 }) return this
+        // A late snapshot can only prove coverage up to its own end, not a newer saved tail.
+        val through = if (saved.hasEarlier) saved.completeThrough else saved.rows.last().rowId
+        val connects = through != null && rows.any { row ->
+            row.rowId <= through && saved.rows.binarySearchBy(row.rowId) { it.rowId } >= 0
+        }
+        val prefix = if (!hasEarlier || connects) maxOf(through ?: 0L, rows.last().rowId) else through
+        val missing = prefix == null || prefix < maxOf(rows.last().rowId, saved.rows.last().rowId)
+        val merged = saved.rows.associateByTo(sortedMapOf()) { it.rowId }
+        rows.associateByTo(merged) { it.rowId }
+        return copy(rows = merged.values.toList(), hasEarlier = missing, completeThrough = prefix.takeIf { missing })
+    }
+}
 
 /** A hit of the full-text search with the matching piece of text. */
 data class SearchHit(val chat: ChatSummary, val snippet: String, val role: String?)
 
 /** A message of the history as `GET /api/sessions/{id}/messages` stores it. */
+@Serializable
 data class StoredMessage(
     val rowId: Long,
     val role: String,
@@ -79,12 +105,19 @@ data class StoredMessage(
     val images: List<String>,
 )
 
+@Serializable
 data class ToolCallInfo(val id: String, val name: String, val arguments: String)
 
 class ChatPage(val chats: List<ChatSummary>, val total: Int)
 
 /** The chat routes of the dashboard that work over plain HTTP; the live chat goes through [GatewaySocket]. */
-class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, null, ""), cachedReads: Reads? = null, private val owner: org.evsyukov.hermes.data.server.WorkOwner? = null) {
+class ChatApi(
+    private val http: HermesHttp,
+    reads: Reads = NetworkReads(http, null, ""),
+    cachedReads: Reads? = null,
+    private val owner: org.evsyukov.hermes.data.server.WorkOwner? = null,
+    private val scopeFor: ((String) -> String)? = null,
+) {
     private val rawReads = reads
     /** Whether the answers of this API are the network's, so their rows may serve as receipts. */
     private val networkReceipts = rawReads !is CachedReads
@@ -145,6 +178,7 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
      * [HistoryPage.receiptRows]; a page read from the phone's cache carries none.
      */
     suspend fun recentHistory(id: String): HistoryPage {
+        val scope = scopeFor?.invoke(id)
         val root = reads.kept(
             "api/sessions/$id/messages",
             mapOf("limit" to HISTORY_PAGE, "order" to "latest", "inline_images" to false),
@@ -154,6 +188,7 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
             rows, root.string("session_id"), root.string("profile"),
             if (networkReceipts) rows else emptyList(),
             hasEarlier = rows.size >= HISTORY_PAGE,
+            requestScope = scope,
         )
     }
 
@@ -191,6 +226,7 @@ class ChatApi(private val http: HermesHttp, reads: Reads = NetworkReads(http, nu
             profile = current.profile,
             receiptRows = older + current.receiptRows,
             hasEarlier = page.rows.size == limit,
+            requestScope = current.requestScope,
         )
     }
 

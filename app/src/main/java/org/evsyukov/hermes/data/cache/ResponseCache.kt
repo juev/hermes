@@ -1,5 +1,9 @@
 package org.evsyukov.hermes.data.cache
 
+import kotlinx.serialization.encodeToString
+import org.evsyukov.hermes.data.remote.ChatSummary
+import org.evsyukov.hermes.data.remote.HermesJson
+import org.evsyukov.hermes.data.remote.HistoryPage
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +43,30 @@ class ResponseCache(
 
     suspend fun readOwned(owner: org.evsyukov.hermes.data.server.WorkOwner, lifetime: org.evsyukov.hermes.data.server.ProfileLifetime, request: String): String? =
         lifetime.withOwner(owner) { read(owner.profileId, request) }
+
+    // Part zero is the sidebar entry. Listing saved chats never reads their message bodies.
+    internal suspend fun savedChats(server: String, prefix: String): List<ChatSummary> =
+        dao.savedHeaders(server, prefix).map { HermesJson.decodeFromString<ChatSummary>(it) }.sortedByDescending { it.lastActive }
+
+    // A new login can supersede profile-wide cleanup, but never owns the retired namespace.
+    internal suspend fun forgetRetiredHistory(server: String, historyId: String) {
+        val prefix = "history:$historyId:"
+        if (dao.savedHeaders(server, prefix).isNotEmpty()) dao.deleteStarting(server, prefix)
+    }
+
+    internal suspend fun saved(server: String, key: String): Pair<ChatSummary, HistoryPage>? {
+        val parts = dao.parts(server, key)
+        if (parts.isEmpty()) return null
+        val summary = HermesJson.decodeFromString<ChatSummary>(parts.first())
+        val page = HermesJson.decodeFromString<HistoryPage>(parts.drop(1).joinToString(""))
+        return summary to page.copy(receiptRows = emptyList())
+    }
+
+    internal suspend fun save(server: String, key: String, summary: ChatSummary, page: HistoryPage) {
+        val header = HermesJson.encodeToString(summary)
+        val body = HermesJson.encodeToString(page)
+        dao.put(CachedResponse(server, key, body.toByteArray().size.toLong(), now()), listOf(header) + parts(body))
+    }
 
     /** Keeps [body] in the background while [wanted] holds; the answer it came with does not wait for the disk. */
     fun keep(server: String, request: String, body: String, wanted: () -> Boolean = { true }): Job =

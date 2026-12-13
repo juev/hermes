@@ -1,15 +1,8 @@
 package org.evsyukov.hermes.ui.chat
 
 import android.app.Application
-import androidx.compose.ui.test.assertHasClickAction
-import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.hasScrollToIndexAction
-import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -17,10 +10,7 @@ import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
 import mockwebserver3.MockWebServer
 import okhttp3.OkHttpClient
 import org.evsyukov.hermes.AppStrings
@@ -42,11 +32,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 
-/**
- * A newest page can show nothing at all: the server's own notes are rows the chat does not draw, and
- * a page of them is still a page with rows above it. The screen then offers the messages before it
- * instead of the empty-chat greeting, or the rest of the history could not be reached.
- */
+/** Even a page with no visible rows must start automatic backfill. */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [36], qualifiers = "w411dp-h891dp", application = Application::class)
 class EarlierOnlyPageTest {
@@ -90,27 +76,13 @@ class EarlierOnlyPageTest {
         openLocal = {}, onShown = { controller, visible -> controller.setVisible(visible) }, draft = draft,
     )
 
-    private fun show() {
-        compose.setContent { HermesTheme { Screen(ChatDraft()) } }
-        runBlocking { withTimeout(10_000) { chat.state.first { it.storedHistory != null && !it.loading } } }
-        compose.waitForIdle()
-    }
-
     @Test
-    fun `a newest page that draws nothing still offers the messages above it`() {
-        show()
-        assertThat(chat.state.value.items).isEmpty()
-        assertThat(chat.state.value.hasEarlier).isTrue()
-        // The greeting would stand where the target belongs, and no page could ever be read.
+    fun `a hidden newest page still reaches the first visible message`() {
+        compose.setContent { HermesTheme { Screen(ChatDraft()) } }
+        compose.waitUntil(10_000) { chat.state.value.items.size == 70 }
         assertThat(compose.onAllNodesWithText(app.getString(R.string.chat_empty_title)).fetchSemanticsNodes()).isEmpty()
-
-        compose.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag("load-earlier"))
-        compose.onNodeWithTag("load-earlier").assertIsDisplayed().assertHasClickAction()
-        compose.onNodeWithTag("load-earlier").performClick()
-
-        compose.waitUntil(10_000) { chat.state.value.items.size == 50 }
-        assertThat(chat.state.value.items.first().key).isEqualTo("u21")
-        assertThat(chat.state.value.items.map { it.key }.distinct()).hasSize(50)
+        assertThat(chat.state.value.items.first().key).isEqualTo("u1")
+        assertThat(chat.state.value.items.map { it.key }.distinct()).hasSize(70)
     }
 
     private object PlainCipher : TokenCipher {

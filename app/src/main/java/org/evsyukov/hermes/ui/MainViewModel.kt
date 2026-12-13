@@ -851,7 +851,12 @@ class MainViewModel(
         val captured = container.connection.value ?: return
         val memory = container.drafts.existing(captured.session.profile.id)
         mutate(id, captured) { api, origin, owner ->
+        val historyScope = origin.session.historyScope(owner, id)
         api.delete(id)
+        withContext(kotlinx.coroutines.NonCancellable) {
+            origin.session.forgetHistory(owner, historyScope)
+            origin.session.forgetChat(id, owner, clearSaved = false)
+        }
         beforeChatDeleteAdmission?.invoke()
         val wanted = { container.lifetime.holds(owner.profileId, owner.generation) }
         container.lifetime.withOwner(owner) {
@@ -860,7 +865,6 @@ class MainViewModel(
                 container.drafts.forgetCaptured(owner.profileId, id, memory)
             }
         }
-        origin.session.forgetChat(id, owner, wanted)
         container.lifetime.publish(owner) {
             if (wanted()) {
                 origin.questions.forget(id)
@@ -900,6 +904,7 @@ class MainViewModel(
     private suspend fun executeRemoval(target: ServerProfile, owner: WorkOwner, route: Screen?, memory: ChatDraftMemory?): Boolean {
         return viewModelScope.async {
             if (!container.lifetime.holds(owner.profileId, owner.generation)) return@async false
+            val historyId = container.lifetime.historyId(target.id)
             val applied = when (val removed = container.servers.remove(target.id, owner)) {
                 is NativeResult.Applied -> removed
                 NativeResult.Rejected -> return@async false
@@ -916,7 +921,7 @@ class MainViewModel(
             var cleanupFailed = applied.cleanupError != null || applied.cleanupSuperseded
             val cleaned = container.lifetime.withRemoval(target.id, applied.owner.generation) {
                 try {
-                    container.responses.forget(target.id)
+                    container.lifetime.withHistory { container.responses.forget(target.id) }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -932,6 +937,15 @@ class MainViewModel(
                 try { container.drafts.forgetCaptured(target.id, memory) }
                 catch (cancel: CancellationException) { throw cancel }
                 catch (_: Exception) { cleanupFailed = true }
+            }
+            if (cleaned == null) {
+                try {
+                    container.lifetime.withHistory { container.responses.forgetRetiredHistory(target.id, historyId) }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    return@async false
+                }
             }
             if (cleaned != null && cleanupFailed) {
                 container.lifetime.publishRemoval(applied.owner) {

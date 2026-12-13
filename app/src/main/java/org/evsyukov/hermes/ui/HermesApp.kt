@@ -183,7 +183,7 @@ private fun MainScreen(vm: MainViewModel) {
             key(current) { SignInScreen(vm, current, servers.servers) }
             return
         }
-        Access.OFFLINE -> {
+        Access.OFFLINE -> if (chat?.state?.collectAsStateWithLifecycle()?.value?.storedId == null) {
             val current = connection
             if (current == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
@@ -206,6 +206,8 @@ private fun MainScreen(vm: MainViewModel) {
         }
         Access.OK -> Unit
     }
+
+    BackHandler(enabled = access == Access.OFFLINE && !drawer.isOpen) { vm.newChat() }
 
     val actions = SidebarActions(
         onSearch = { vm.showSearch(); closeDrawer() },
@@ -244,7 +246,7 @@ private fun MainScreen(vm: MainViewModel) {
                 controller = controller,
                 settings = settings,
                 serverName = servers.active?.name ?: "Hermes",
-                connected = socketState?.value != SocketState.DISCONNECTED || access != Access.OK,
+                connected = access != Access.OFFLINE && (socketState?.value != SocketState.DISCONNECTED || access != Access.OK),
                 onMenu = { scope.launch { drawer.open() } },
                 onNewChat = { vm.newChat() },
                 openFile = { path -> vm.openServerFile(path, controller.state.value.storedId) },
@@ -366,6 +368,11 @@ private fun OfflineScreen(
 ) {
     val colors = ChatTheme.colors
     val context = LocalContext.current
+    val saved by androidx.compose.runtime.produceState(emptyList<org.evsyukov.hermes.data.remote.ChatSummary>(), connection) {
+        val owner = connection.session.owner()
+        val chats = runCatching { connection.session.savedChats(owner) }.getOrDefault(emptyList())
+        connection.session.publish(owner) { value = chats }
+    }
     RecoveryScaffold(vm, connection, servers) {
         Text(stringResource(R.string.setup_offline_title), color = colors.text, fontSize = 24.sp, textAlign = TextAlign.Center)
         Spacer(Modifier.height(8.dp))
@@ -385,5 +392,8 @@ private fun OfflineScreen(
         Spacer(Modifier.height(16.dp))
         Button(onClick = vm::checkAccess, colors = ButtonDefaults.buttonColors(containerColor = colors.contrast, contentColor = colors.onContrast)) { Text(stringResource(R.string.setup_retry)) }
         OutlinedButton(onClick = { vm.push(Screen.ServerEdit(connection.session.profile.id)) }) { Text(stringResource(R.string.setup_server_settings)) }
+        saved.forEach { chat ->
+            TextButton(onClick = { vm.openChat(chat.id) }) { Text(chat.label.ifBlank { chat.id }, maxLines = 2) }
+        }
     }
 }

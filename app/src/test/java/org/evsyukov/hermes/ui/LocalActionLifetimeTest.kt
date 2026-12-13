@@ -1659,16 +1659,27 @@ class LocalActionLifetimeTest {
         makeContainer()
         seed(alpha, beta)
         startViewModel(alpha)
+        val session = container.connection.value!!.session
+        val owner = session.owner()
+        val ticket = session.observations.capture(alpha.id, session.observationServer, "shared")
+        alphaServer.messageBodies = mapOf("shared" to """{"messages":[{"id":1,"role":"user","content":"old"}]}""")
+        session.retainHistory(owner, ticket, "shared", session.chatFor(owner).recentHistory("shared"))
+        assertThat(session.savedHistory(owner, "shared")).isNotNull()
         val hold = alphaServer.holdNextDelete()
         val deletion = withContext(mainDispatcher) { vm.deleteChat("shared"); vm.mutationProducer!! }
         try {
             assertThat(hold.entered.await(10, TimeUnit.SECONDS)).isTrue()
             container.servers.setTokens(alpha.id, Tokens("replacement-access"))
             container.reads.markRead(alpha.id, "shared", 88.0)
+            val renewed = session.owner()
+            alphaServer.messageBodies = mapOf("shared" to """{"messages":[{"id":1,"role":"user","content":"old"},{"id":2,"role":"assistant","content":"late"}]}""")
+            session.retainHistory(renewed, ticket, "shared", session.chatFor(renewed).recentHistory("shared"))
+            assertThat(session.savedHistory(renewed, "shared")?.second?.rows).hasSize(2)
             cache.write(alpha.id, "api/sessions/shared/messages", "fresh A bytes")
             hold.release.countDown()
             withTimeout(10_000) { deletion.join() }
             assertThat(container.reads.of(alpha.id)["shared"]).isEqualTo(88.0)
+            assertThat(session.savedHistory(session.owner(), "shared")).isNull()
             assertThat(cache.read(alpha.id, "api/sessions/shared/messages")).isEqualTo("fresh A bytes")
         } finally {
             hold.release.countDown()
@@ -3848,6 +3859,7 @@ class LocalActionLifetimeTest {
         override suspend fun touch(server: String, request: String, used: Long) = delegate.touch(server, request, used)
         override suspend fun total() = delegate.total()
         override suspend fun byUse() = delegate.byUse()
+        override suspend fun savedHeaders(server: String, prefix: String) = delegate.savedHeaders(server, prefix)
         override suspend fun put(response: CachedResponse, parts: List<String>) = delegate.put(response, parts)
         override suspend fun delete(server: String, request: String) = delegate.delete(server, request)
         override suspend fun clear() = delegate.clear()
