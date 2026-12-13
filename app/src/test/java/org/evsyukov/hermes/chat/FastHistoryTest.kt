@@ -505,6 +505,11 @@ class FastHistoryTest {
     @Test
     fun `an offline open shows the newest page the phone kept`() = runBlocking<Unit> {
         cache.write(PROFILE, pageKey, """{"session_id":"s1","messages":[{"id": 9, "role": "user", "content": "kept page"}]}""")
+        val session = session(null)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).cached!!.recentHistory("s1"))
+        cache.clear()
         val chat = open(server = null)
 
         val state = withTimeout(10_000) { chat.state.first { it.items.isNotEmpty() && it.error != null } }

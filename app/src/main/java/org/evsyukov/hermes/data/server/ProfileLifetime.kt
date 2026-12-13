@@ -59,6 +59,13 @@ class ProfileLifetime private constructor(private val backing: Any) {
     /** Guards only short, non-suspending epoch/binding publication and synchronous application. */
     private val guard = Any()
 
+    // A request made before an undo or deletion cannot restore the retired rows.
+    private val historyVersions = ConcurrentHashMap<Pair<String, String>, Long>()
+    internal fun historyVersion(profile: String, key: String) = historyVersions[profile to key] ?: 0L
+    internal fun invalidateHistory(profile: String, key: String) {
+        historyVersions[profile to key] = historyVersion(profile, key) + 1
+    }
+
     private var next = 0L
     private val epochs = HashMap<String, Long>()
     private val bindings = HashMap<String, Bound>()
@@ -310,13 +317,13 @@ class ProfileLifetime private constructor(private val backing: Any) {
      * [NativeResult.Failed]. If the disk shows the clear anyway, the retirement is published.
      * Cleanup that follows belongs to the returned generation and must check it before running.
      */
-    suspend fun retireAndClear(store: ServerStore, profileId: String, expected: WorkOwner = owner(profileId)): NativeResult =
+    suspend fun retireAndClear(store: ServerStore, profileId: String, expected: WorkOwner = owner(profileId), clearHistory: suspend () -> Unit = {}): NativeResult =
         gate.withLock {
             bootstrapLocked(store)
             if (expected.profileId != profileId || !holds(profileId, expected.generation)) return@withLock NativeResult.Rejected
             val generation = synchronized(guard) { ++next }
             withContext(NonCancellable) {
-                try {
+                val result = try {
                     store.writeCredentialsNow(profileId, null)
                     NativeResult.Applied(publishRetired(profileId, generation))
                 } catch (e: CancellationException) {
@@ -332,6 +339,7 @@ class ProfileLifetime private constructor(private val backing: Any) {
                         null -> NativeResult.Failed(e)
                     }
                 }
+                result.clearSaved(clearHistory)
             }
         }
 
@@ -341,12 +349,12 @@ class ProfileLifetime private constructor(private val backing: Any) {
      * reported an error. Once removed, the profile has no generation, so a retained session
      * cannot cache, refresh or sign in against it.
      */
-    suspend fun removeProfile(store: ServerStore, profileId: String, expected: WorkOwner = owner(profileId)): NativeResult =
+    suspend fun removeProfile(store: ServerStore, profileId: String, expected: WorkOwner = owner(profileId), clearHistory: suspend () -> Unit = {}): NativeResult =
         gate.withLock {
             bootstrapLocked(store)
             if (expected.profileId != profileId || !holds(profileId, expected.generation)) return@withLock NativeResult.Rejected
             withContext(NonCancellable) {
-                try {
+                val result = try {
                     store.deleteProfileNow(profileId)
                     NativeResult.Applied(removePublished(profileId))
                 } catch (e: CancellationException) {
@@ -358,8 +366,22 @@ class ProfileLifetime private constructor(private val backing: Any) {
                         NativeResult.Failed(e)
                     }
                 }
+                result.clearSaved(clearHistory)
             }
         }
+
+    // Purge before releasing the gate: a new login can supersede the later cache cleanup.
+    private suspend fun NativeResult.clearSaved(clear: suspend () -> Unit): NativeResult {
+        if (this !is NativeResult.Applied) return this
+        return try {
+            clear()
+            this
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (failure: Exception) {
+            copy(cleanupError = failure)
+        }
+    }
 
     private fun publishFresh(profileId: String, tokens: Tokens): WorkOwner = synchronized(guard) {
         val generation = ++next

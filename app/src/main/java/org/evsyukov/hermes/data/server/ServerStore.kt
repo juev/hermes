@@ -100,8 +100,8 @@ class ServerStore(private val context: Context, private val cipher: TokenCipher,
         state.copy(servers = others + profile, activeId = if (makeActive) profile.id else state.activeId)
     }
 
-    suspend fun remove(id: String, expected: WorkOwner = authority.owner(id)): NativeResult {
-        val result = authority.removeProfile(this, id, expected)
+    suspend fun remove(id: String, expected: WorkOwner = authority.owner(id), clearHistory: suspend () -> Unit = {}): NativeResult {
+        val result = authority.removeProfile(this, id, expected, clearHistory)
         if (result !is NativeResult.Applied) return result
         var error: Exception? = result.cleanupError
         val cleaned = authority.withRemoval(id, result.owner.generation) {

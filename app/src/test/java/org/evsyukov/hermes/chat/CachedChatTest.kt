@@ -63,6 +63,11 @@ class CachedChatTest {
             """{"messages": [{"id": 1, "role": "user", "content": "hello"}]}""",
         )
 
+        val owner = session.owner()
+        val ticket = session.observations.capture("home", session.observationServer, "s1")
+        val cached = session.chatFor(owner).cached!!
+        session.retainHistory(owner, ticket, "s1", cached.history("s1"), cached.get("s1"))
+        cache.clear()
         val chat = ChatController(session, resources.socket(GatewaySocket(session.http, scope, strings)), scope, strings, "s1")
         val failed = withTimeout(10_000) { chat.state.first { it.error != null } }
         chat.close()

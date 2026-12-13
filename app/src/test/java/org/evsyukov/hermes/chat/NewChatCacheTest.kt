@@ -78,9 +78,11 @@ class NewChatCacheTest {
 
     private fun json(body: String) = MockResponse.Builder().addHeader("Content-Type", "application/json").body(body).build()
 
+    private lateinit var session: ServerSession
+
     private fun controller(storedId: String?, url: String = server.url("/").toString()): ChatController {
         val profile = ServerProfile("home", "Home", url)
-        val session = ServerSession(profile, OkHttpClient(), resources.store(context, PlainCipher, scope, profile), strings, cache)
+        session = ServerSession(profile, OkHttpClient(), resources.store(context, PlainCipher, scope, profile), strings, cache)
         return ChatController(session, resources.socket(GatewaySocket(session.http, scope, strings)), scope, strings, storedId)
     }
 
@@ -103,7 +105,7 @@ class NewChatCacheTest {
         val url = server.url("/").toString()
         val chat = controller(null)
         chat.send("hello", emptyList())
-        withTimeout(10_000) { while (cache.read("home", messagesKey) == null) delay(20) }
+        withTimeout(10_000) { while (session.savedHistory(session.owner(), "s1") == null) delay(20) }
         chat.close()
         server.close()
         serverClosed = true

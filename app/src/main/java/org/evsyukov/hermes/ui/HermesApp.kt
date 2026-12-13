@@ -183,7 +183,7 @@ private fun MainScreen(vm: MainViewModel) {
             key(current) { SignInScreen(vm, current, servers.servers) }
             return
         }
-        Access.OFFLINE -> if (chat?.state?.value?.storedId == null) {
+        Access.OFFLINE -> if (chat?.state?.collectAsStateWithLifecycle()?.value?.storedId == null) {
             val current = connection
             if (current == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }

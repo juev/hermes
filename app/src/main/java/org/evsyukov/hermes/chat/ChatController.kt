@@ -41,7 +41,7 @@ import org.evsyukov.hermes.background.TurnHold
 import org.evsyukov.hermes.data.remote.GatewayEvent
 import org.evsyukov.hermes.data.remote.GatewayChannel
 import org.evsyukov.hermes.data.remote.HistoryPage
-import org.evsyukov.hermes.data.remote.NotCachedException
+import org.evsyukov.hermes.data.remote.ChatSummary
 import org.evsyukov.hermes.data.remote.RpcException
 import org.evsyukov.hermes.data.remote.ServerRequest
 import org.evsyukov.hermes.data.remote.SessionUsage
@@ -819,10 +819,13 @@ class ChatController(
                 edit { it.copy(loading = true, error = null, earlierLoading = false, earlierError = null) }
             }
         }
+        val historyScope = session.historyScope(owner, id)
         val saved = try { session.savedHistory(owner, id) }
         catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { null }
-        if (current.items.isEmpty()) showCached(id, owner, saved)
+        if (saved != null && current.items.isEmpty()) publish(owner) {
+            if (session.historyScope(owner, id) == historyScope) showCached(saved.first, saved.second)
+        }
         try {
             coroutineScope {
                 val head = async { runCatching { chat.get(id) } }
@@ -845,7 +848,19 @@ class ChatController(
                 val shownEarly = if (origin.historyItemsAtAction == null) async {
                     val read = history.await()
                     (read.exceptionOrNull() as? CancellationException)?.let { throw it }
-                    read.getOrNull()?.let { showRecent(owner, it.including(saved?.second), beforeHistory, pageRevision) }
+                    read.getOrNull()?.let { recent ->
+                        if (historyScope != session.historyScope(owner, id)) return@async null
+                        val shown = recent.including(saved?.second)
+                        showRecent(owner, shown, beforeHistory, pageRevision)
+                        val page = retain(origin, id, recent, saved?.second, head.await().getOrNull())
+                        publish(owner) { synchronized(lock) {
+                            if (!closed && visiblePage === shown && historyScope == session.historyScope(owner, id)) {
+                                visiblePage = page
+                                fillHistory(origin, recent, page)
+                            }
+                        } }
+                        page
+                    }
                 } else null
                 val summary = head.await().getOrElse { if (it is CancellationException) throw it; null }
                 if (!holds(owner)) return@coroutineScope
@@ -895,14 +910,20 @@ class ChatController(
                 }
                 // The early publication is complete before this one: the join reconciles the transcript
                 // already on the screen instead of racing it.
-                shownEarly?.await()
+                val earlyPage = shownEarly?.await()
                 val read = history.await()
                 (read.exceptionOrNull() as? CancellationException)?.let { throw it }
                 if (!holds(owner)) return@coroutineScope
                 if (read.isSuccess) {
                     val recent = read.getOrThrow()
-                    val page = retain(origin, id, recent, saved?.second, summary)
+                    val initial = earlyPage ?: retain(origin, id, recent, saved?.second, summary)
                     publish(owner) { synchronized(lock) {
+                        if (historyScope != session.historyScope(owner, id)) {
+                            edit { it.copy(loading = false) }
+                            return@synchronized
+                        }
+                        // Paging may already have finished while the live join was suspended.
+                        val page = if (earlyPage != null) visiblePage ?: initial else initial
                         observedHistory = page
                         visiblePage = page
                         val historyItems = transcriptOf(page.rows)
@@ -922,14 +943,12 @@ class ChatController(
                             else state.copy(historyRefresh = state.historyRefresh + 1)
                         }
                         syncObservations()
+                        if (earlyPage == null && !closed) fillHistory(origin, recent, page)
                     } }
-                    // What is on the screen now is read: a mark in the sidebar clears, and a new
-                    // answer after this will mark it again. The mark names the newest answer the page
-                    // holds, so an answer above it or not in the page stays unread.
-                    displayedReadAt(page)?.let { at -> tellRead(id, at, owner) }
-                    if (!closed && publicationEligible(origin)) fillHistory(origin, recent, page)
+                    if (historyScope == session.historyScope(owner, id)) displayedReadAt(initial)?.let { tellRead(id, it, owner) }
                 } else {
-                    publish(owner) { edit { it.copy(loading = false, error = read.exceptionOrNull()?.message) } }
+                    publish(owner) { edit { it.copy(loading = false, error = read.exceptionOrNull()?.message,
+                        earlierError = if (it.hasEarlier) strings.get(R.string.chat_earlier_failed) else null) } }
                 }
                 joined?.getOrNull()?.let { (joinAnswer, generation) -> adopt(joinAnswer, id, starting = false, generation) }
                 joined?.exceptionOrNull()?.let { throw it }
@@ -964,7 +983,7 @@ class ChatController(
         retireLive: Set<String> = emptySet(),
     ) {
         edit { state ->
-            fun ChatState.withEarlier(): ChatState = if (hasEarlier == null) this else copy(hasEarlier = hasEarlier, earlierLoading = false, earlierError = null)
+            fun ChatState.withEarlier(): ChatState = if (hasEarlier == null) this else copy(hasEarlier = hasEarlier)
             fun ChatState.finished(): ChatState = copy(loading = if (keepLoading) loading else false)
             // A stored read cannot end a live answer merely because no delta arrived during it.
             // A fresh idle join newer than the local send may still restore authoritative history.
@@ -1108,7 +1127,7 @@ class ChatController(
         val id = origin.chat ?: return
         if (!shown.hasEarlier || !recent.hasEarlier) return
         val epoch = earlierEpoch.get()
-        fun current() = !closed && earlierEpoch.get() == epoch && publicationEligible(origin)
+        fun current() = !closed && earlierEpoch.get() == epoch && publicationEligible(origin) && session.currentHistory(origin.owner, id, recent)
         val chat = session.chatFor(origin.owner)
         edit(flush = false) { it.copy(earlierLoading = true) }
         launchOwned(origin) {
@@ -1144,7 +1163,7 @@ class ChatController(
 
     private suspend fun retain(
         origin: Work, id: String, page: HistoryPage, shown: HistoryPage?,
-        summary: org.evsyukov.hermes.data.remote.ChatSummary? = null, wanted: () -> Boolean = { !closed },
+        summary: ChatSummary? = null, wanted: () -> Boolean = { !closed },
     ): HistoryPage = try {
         session.retainHistory(origin.owner, origin.observationTicket ?: observationRecoveryTicket, id, page, summary, wanted)
     } catch (cancel: CancellationException) {
@@ -1167,26 +1186,13 @@ class ChatController(
         it.copy(items = stored + it.items.filterNot { item -> item.key in storedKeys }, storedHistory = stored)
     }
 
-    private suspend fun showCached(id: String, owner: WorkOwner, saved: Pair<org.evsyukov.hermes.data.remote.ChatSummary, HistoryPage>?) {
-        val cached = session.chatFor(owner).cached ?: return
-        try {
-            // Before durable history the app cached only a bounded response under one of two queries.
-            val page = saved?.second ?: try { cached.recentHistory(id) } catch (_: NotCachedException) { cached.history(id) }
-            val history = transcriptOf(page.rows)
-            val summary = saved?.first ?: runCatching { cached.get(id) }.getOrNull()
-            publish(owner) { edit {
-                if (it.items.isEmpty()) {
-                    visiblePage = page
-                    historyShown = true
-                    it.copy(items = history, title = summary?.title.orEmpty(), model = summary?.model, usage = summary?.usage, hasEarlier = page.hasEarlier)
-                } else it
-            } }
-            // Cached content has no auth-generation provenance; only the admitted live load reports activity.
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // Not on the phone yet, or unreadable: the server's answer fills the chat.
-        }
+    private fun showCached(summary: ChatSummary, page: HistoryPage) = edit {
+        if (it.items.isEmpty()) {
+            visiblePage = page
+            historyShown = true
+            it.copy(items = transcriptOf(page.rows), title = summary.title, model = summary.model,
+                usage = summary.usage, hasEarlier = page.hasEarlier)
+        } else it
     }
 
     /** Joins the live session; [starting] a turn, the chat stays running whatever the session was doing. */
@@ -1957,10 +1963,15 @@ class ChatController(
                 synchronized(lock) { persistObservations() }
                 val live = ensureLive()
                 if (_state.value.running) rpc("session.interrupt", buildJsonObject { put("session_id", live) })
+                val historyScope = origin.chat?.let { session.historyScope(origin.owner, it) }
                 rpc("session.undo", buildJsonObject { put("session_id", live); put("intent", "retry") })
+                earlierEpoch.incrementAndGet()
+                if (origin.chat != null && historyScope != null) withContext(NonCancellable) {
+                    session.undoHistory(origin.owner, origin.chat, lastUser.rowId, historyScope)
+                }
                 val index = current.items.indexOfLast { it is ChatItem.User }
                 val kept = if (index >= 0) current.items.subList(0, index) else current.items
-                edit { it.copy(items = kept + again, running = true, error = null) }
+                edit { it.copy(items = kept + again, storedHistory = kept, earlierLoading = false, running = true, error = null) }
                 awaitingStart = true
                 hold = onTurnStart().also { it.live(live) }
                 sends.submitted(sendId)

@@ -852,6 +852,7 @@ class MainViewModel(
         val memory = container.drafts.existing(captured.session.profile.id)
         mutate(id, captured) { api, origin, owner ->
         api.delete(id)
+        origin.session.forgetChat(id, owner)
         beforeChatDeleteAdmission?.invoke()
         val wanted = { container.lifetime.holds(owner.profileId, owner.generation) }
         container.lifetime.withOwner(owner) {
@@ -860,7 +861,6 @@ class MainViewModel(
                 container.drafts.forgetCaptured(owner.profileId, id, memory)
             }
         }
-        origin.session.forgetChat(id, owner, wanted)
         container.lifetime.publish(owner) {
             if (wanted()) {
                 origin.questions.forget(id)
@@ -900,7 +900,7 @@ class MainViewModel(
     private suspend fun executeRemoval(target: ServerProfile, owner: WorkOwner, route: Screen?, memory: ChatDraftMemory?): Boolean {
         return viewModelScope.async {
             if (!container.lifetime.holds(owner.profileId, owner.generation)) return@async false
-            val applied = when (val removed = container.servers.remove(target.id, owner)) {
+            val applied = when (val removed = container.servers.remove(target.id, owner) { container.responses.clearHistory(target.id) }) {
                 is NativeResult.Applied -> removed
                 NativeResult.Rejected -> return@async false
                 is NativeResult.Failed -> {

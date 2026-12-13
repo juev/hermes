@@ -252,7 +252,7 @@ class SessionUsageChatTest {
     }
 
     @Test
-    fun `a history refresh without concurrent transcript changes still replaces history`() = runBlocking<Unit> {
+    fun `a short refresh without concurrent changes adds the new answer without losing history`() = runBlocking<Unit> {
         val base = dispatcher(gateway)
         val changed = java.util.concurrent.atomic.AtomicBoolean()
         val refreshedRequest = java.util.concurrent.atomic.AtomicBoolean()
@@ -271,8 +271,8 @@ class SessionUsageChatTest {
             changed.set(true)
             chat.reload()
             withTimeout(10_000) { read.await() }
-            assertThat(chat.state.value.items).hasSize(1)
-            assertThat((chat.state.value.items.single() as ChatItem.Assistant).text).isEqualTo("refreshed")
+            assertThat(chat.state.value.items.map { it.key }).containsExactly("u1", "a2", "a9").inOrder()
+            assertThat((chat.state.value.items.last() as ChatItem.Assistant).text).isEqualTo("refreshed")
         } finally { chat.close() }
     }
 
