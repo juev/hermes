@@ -423,6 +423,38 @@ class FastHistoryTest {
     }
 
     @Test
+    fun `undo ignores a rejected prompt before the saved local turn`() = runBlocking<Unit> {
+        val backend = PagedChat(2)
+        val gateway = RestGateway()
+        val chat = open(serve(backend), object : GatewayChannel by gateway {
+            override suspend fun call(method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
+                if (method == "prompt.submit" && params["text"] == kotlinx.serialization.json.JsonPrimitive("rejected")) {
+                    throw org.evsyukov.hermes.data.remote.RpcException(400, "refused", null)
+                }
+                return gateway.call(method, params, timeoutMillis)
+            }
+        })
+        chat.settled()
+        chat.send("rejected", emptyList())
+        withTimeout(10_000) { chat.state.first { (it.items.lastOrNull() as? ChatItem.User)?.delivery == Delivery.FAILED } }
+        chat.send("m3", emptyList())
+        withTimeout(10_000) { chat.state.first { state ->
+            val last = state.items.lastOrNull() as? ChatItem.User
+            last?.sent == "m3" && last.delivery == Delivery.SENT
+        } }
+        val session = checkNotNull(lastSession)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        backend.rows += listOf(backend.row(3), backend.row(4))
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows).hasSize(4)
+        chat.editLast("edited")
+        withTimeout(10_000) { while (gateway.methods.count { it == "prompt.submit" } < 2) kotlinx.coroutines.delay(5) }
+        assertThat(gateway.methods).contains("session.undo")
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows?.map { it.rowId }).containsExactly(1L, 2L).inOrder()
+    }
+
+    @Test
     fun `undo removes a locally submitted turn after it reached disk`() = runBlocking<Unit> {
         val backend = PagedChat(2)
         val gateway = RestGateway()
