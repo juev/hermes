@@ -1727,12 +1727,10 @@ class ChatController(
                     } catch (e: Exception) {
                         if (e is CancellationException && e !is TimeoutCancellationException) throw e
                         hold.release()
-                        awaitingStart = false
                         Log.w(TAG, "Send failed", e)
                         val delivery = deliveryFor(e, submitted)
                         val error = if (delivery == Delivery.UNKNOWN) strings.get(R.string.error_send_unknown) else e.message ?: strings.get(R.string.error_send_failed)
-                        failDelivery(sendId, key, delivery, error)
-                publish(origin.owner) { synchronized(lock) { observationBook.failed(observationId, _state.value.items, error); syncObservations() } }
+                        failDelivery(sendId, observationId, key, delivery, error)
                     }
                 }
                 submitCompletion = submit
@@ -1887,19 +1885,34 @@ class ChatController(
         publish(operation().owner) { synchronized(lock) { observationBook.delivery(key, delivery); syncObservations() } }
     }
 
-    /** The submission did not go through: the message keeps its place with the outcome, in one update. */
-    private fun failDelivery(sendId: Long, key: String, delivery: Delivery, error: String) {
+    private fun failDelivery(sendId: Long, observationId: String, key: String, delivery: Delivery, error: String) {
         sends.finish(sendId)
-        // A stop that waited for this send's join has no session left to interrupt: it must not
-        // reach a later join of the chat.
-        synchronized(lock) { stopPending = false }
-        edit { state ->
-            state.copy(
-                items = state.items.map { item -> if (item is ChatItem.User && item.key == key) item.copy(delivery = delivery) else item },
+        val origin = operation()
+        session.publish(origin.owner) { synchronized(lock) {
+            if (!holds(origin.owner) || !observationProducerEligible(origin)) return@synchronized
+            if (!publicationEligible(origin)) {
+                // A rejoin can beat the old waiter. Settle only its local row, never the new turn.
+                val writer = observationWrites[observationId] ?: return@synchronized
+                if (writer.owner != origin.owner || !session.observations.valid(writer.ticket, _state.value.storedId.orEmpty())) return@synchronized
+                observationBook.delivery(key, delivery)
+                editNow(false) { state -> state.copy(
+                    items = state.items.map { if (it is ChatItem.User && it.key == key) it.copy(delivery = delivery) else it },
+                    observations = observationBook.snapshot(),
+                ) }
+                stageObservations()
+                persistObservations()
+                return@synchronized
+            }
+            awaitingStart = false
+            stopPending = false
+            edit { state -> state.copy(
+                items = state.items.map { if (it is ChatItem.User && it.key == key) it.copy(delivery = delivery) else it },
                 running = false,
                 error = error,
-            )
-        }
+            ) }
+            observationBook.failed(observationId, _state.value.items, error)
+            syncObservations()
+        } }
     }
 
     /** Pictures go to the vision queue of the next turn; other files land in the workspace and are named in the prompt. */
@@ -2021,11 +2034,9 @@ class ChatController(
             } catch (e: Exception) {
                 if (e is CancellationException && e !is TimeoutCancellationException) throw e
                 hold?.release()
-                awaitingStart = false
                 val delivery = deliveryFor(e, submitted)
                 val error = if (delivery == Delivery.UNKNOWN) strings.get(R.string.error_send_unknown) else e.message ?: strings.get(R.string.error_failed)
-                failDelivery(sendId, again.key, delivery, error)
-                publish(origin.owner) { synchronized(lock) { observationBook.failed(observationId, _state.value.items, error); syncObservations() } }
+                failDelivery(sendId, observationId, again.key, delivery, error)
             }
         }.invokeOnCompletion { cause ->
             if (cause != null) {
