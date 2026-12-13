@@ -194,6 +194,25 @@ class FastHistoryTest {
     }
 
     @Test
+    fun `a long chat is filled automatically and remains complete offline without the response cache`() = runBlocking<Unit> {
+        val backend = PagedChat(total = 120)
+        val server = serve(backend)
+        val chat = open(server)
+        chat.settled()
+        kotlinx.coroutines.withTimeoutOrNull(10_000) { chat.state.first { !it.hasEarlier && it.items.size == 120 } }
+        val keys = (1..120).map { if (it % 2 == 1) "u$it" else "a$it" }
+        assertThat(chat.state.value.items.map { it.key }).containsExactlyElementsIn(keys).inOrder()
+
+        backend.failure = 503
+        chats.remove(chat)
+        chat.close()
+        cache.clear()
+        val reopened = open(server)
+        val offline = withTimeout(10_000) { reopened.state.first { !it.loading && it.error != null } }
+        assertThat(offline.items.map { it.key }).containsExactlyElementsIn(keys).inOrder()
+    }
+
+    @Test
     fun `an open reads one bounded newest page and shows a reply after raw row 500`() = runBlocking<Unit> {
         val backend = PagedChat(total = 520)
         val server = serve(backend)
