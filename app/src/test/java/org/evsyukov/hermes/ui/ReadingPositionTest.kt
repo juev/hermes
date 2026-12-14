@@ -29,15 +29,18 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.jsonObject
 import org.evsyukov.hermes.AppStrings
 import org.evsyukov.hermes.MainActivity
 import org.evsyukov.hermes.background.Notifications
 import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.ChatItem
+import org.evsyukov.hermes.chat.Delivery
 import org.evsyukov.hermes.chat.LiveGateway
 import org.evsyukov.hermes.chat.LiveServer
 import org.evsyukov.hermes.chat.TranscriptRow
 import org.evsyukov.hermes.data.cache.ReadingPosition
+import org.evsyukov.hermes.data.remote.HermesJson
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.settings.Settings
 import org.evsyukov.hermes.ui.chat.ChatDraft
@@ -67,7 +70,11 @@ class ReadingPositionTest {
         assertThat(listOf(stored, live).readingIndex(saved)).isEqualTo(0)
     }
 
-    @Test fun `reopen inside a completed live answer after another turn`() {
+    @Test fun `reopen inside a completed live answer after another turn`() = liveAnswer(retained = false)
+
+    @Test fun `an incoming card keeps the reader on the retained live copy`() = liveAnswer(retained = true)
+
+    private fun liveAnswer(retained: Boolean) {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val gateway = LiveGateway()
         val server = LiveServer(gateway)
@@ -83,12 +90,13 @@ class ReadingPositionTest {
                 gateway.complete()
             }
             val first = controller()
+            val draft = ChatDraft()
             var current by mutableStateOf<ChatController?>(first)
             compose.setContent {
                 val chat = current ?: return@setContent
                 HermesTheme {
                     ChatScreen(chat, Settings(), "Home", true, {}, {}, {}, { null }, { error("not opened") },
-                        {}, { c, shown -> c.setVisible(shown) }, remember(chat) { ChatDraft() })
+                        {}, { c, shown -> c.setVisible(shown) }, remember(chat) { if (chat === first) draft else ChatDraft() })
                 }
             }
             val answer = "Long reply" + " more words".repeat(400)
@@ -96,6 +104,11 @@ class ReadingPositionTest {
                 withTimeout(10_000) {
                     first.state.first { !it.loading && it.items.lastOrNull()?.key == "a2" }
                     gateway.awaitEventCollector()
+                    if (retained) {
+                        // LiveGateway acknowledges the submit without a row ID, so both copies survive reload.
+                        first.send("Next", emptyList())
+                        first.state.first { (it.items.lastOrNull() as? ChatItem.User)?.delivery == Delivery.SENT }
+                    }
                     gateway.start("Next")
                     gateway.delta(answer)
                     gateway.complete(receipt = true)
@@ -106,6 +119,14 @@ class ReadingPositionTest {
                 }
             }
             val list = compose.onNodeWithTag("transcript")
+            val liveKey = first.state.value.items.last().key
+            fun index(key: String) = list.fetchSemanticsNode().config[SemanticsProperties.IndexForKey](key)
+            if (retained) {
+                first.reload()
+                compose.waitUntil(10_000) { !first.state.value.loading && index("a4") >= 0 }
+                assertThat(index(liveKey)).isEqualTo(0)
+                assertThat(index("a4")).isGreaterThan(0)
+            }
             val text = compose.onNodeWithText("Long reply", substring = true)
             fun offset(): Float {
                 compose.waitUntil(10_000) { text.isDisplayed() }
@@ -117,6 +138,26 @@ class ReadingPositionTest {
             compose.waitForIdle()
             val expected = offset()
             assertThat(expected).isNotEqualTo(before)
+            if (retained) {
+                assertThat(first.readingPosition).isEqualTo(ReadingPosition("a4", 137))
+                val card = HermesJson.parseToJsonElement("""{"op_id":"op9","seq":1,"deadline_at":1800000000,"timeout_seconds":600,"tool_call_id":"call_9","targets":[
+                    {"name":"mail","kind":"connector","action":"connect","state":"initiated","connect_url":"https://connect.example/mail"}]}""")
+                runBlocking {
+                    gateway.event("connection.request", card.jsonObject)
+                    gateway.deliver()
+                }
+                compose.waitUntil(10_000) { index("connection:op9") == 0 }
+                assertThat(offset()).isEqualTo(expected)
+                val liveIndex = index(liveKey)
+                assertThat(liveIndex).isEqualTo(1)
+                assertThat(index("a4")).isGreaterThan(liveIndex)
+                compose.runOnIdle { first.close(); current = null }
+                compose.waitForIdle()
+                // Same text and offset on the other copy would mask a jump. Check the actual list row too.
+                assertThat(draft.scrollIndex).isEqualTo(liveIndex)
+                assertThat(draft.scrollOffset).isEqualTo(137)
+                return
+            }
             compose.runOnIdle { first.close(); current = null }
             compose.waitForIdle()
             runBlocking {
