@@ -198,11 +198,13 @@ fun ChatScreen(
         val storedKeys = storedHistory.mapTo(HashSet()) { it.key }
         val working = state.items.associateBy { it.key }
         // A server echo can arrive before the completion receipt. Keep the local evidence intact.
-        val submissions = storedHistory.mapNotNullTo(HashSet()) { (it as? ChatItem.User)?.submissionId }
-        storedHistory.map { working[it.key] ?: it } + state.items.filterNot {
-            it.key in storedKeys || it is ChatItem.User && it.rowId == null && it.delivery == Delivery.SENT &&
-                it.submissionId != null && it.submissionId in submissions
-        }
+        val local = state.items.filterIsInstance<ChatItem.User>()
+            .filter { it.rowId == null && it.submissionId != null }.associateBy { it.submissionId }
+        storedHistory.map { item ->
+            val echo = if (item is ChatItem.User && item.submissionId != null) local[item.submissionId] else null
+            if (echo != null) storedKeys += echo.key
+            echo?.takeUnless { it.delivery == Delivery.SENT } ?: working[item.key] ?: item
+        } + state.items.filterNot { it.key in storedKeys }
     }
     val reversed = remember(displayedItems, state.questions, state.subagents) {
         transcriptRows(displayedItems, questions = state.questions, subagents = state.subagents).asReversed()

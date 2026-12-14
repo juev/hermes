@@ -243,6 +243,9 @@ class FastHistoryTest {
         val expected = listOf("u64") + (2..59).map { if (it % 2 == 1) "u$it" else "a$it" } + "a65"
         assertThat(state.items.map { it.key }).containsExactlyElementsIn(expected).inOrder()
         assertThat((state.items.first() as ChatItem.User).attachments.single().path).isEqualTo("sample.png")
+        val saved = checkNotNull(session.savedHistory(owner, "s1")).second
+        assertThat(saved.rows.map { it.rowId }).containsExactlyElementsIn(listOf(64L) + (2L..59L) + listOf(63L, 65L)).inOrder()
+        assertThat(saved.receiptRows).isEmpty()
         chats.remove(chat)
         chat.close()
         backend.failure = 503

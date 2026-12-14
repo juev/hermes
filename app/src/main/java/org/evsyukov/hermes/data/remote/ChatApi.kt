@@ -90,28 +90,41 @@ data class HistoryPage(
 
     // DISPLAY order is logical: copying the very first prompt can give it the largest physical id.
     private fun mergeDisplay(saved: HistoryPage): HistoryPage {
-        val old = saved.rows.associateBy { it.rowId }
         val fresh = rows.associateBy { it.rowId }
         val legacy = saved.rows.any { it.uid == null }
-        val overlaps = rows.any { it.rowId in old }
-        // Only a complete, overlapping server projection of a compressed chat can retire unknown
-        // legacy ids. A short page, a cache hit and a late backfill cannot establish that boundary.
-        val rebuild = legacy && displayComplete && overlaps && rows.any { it.compacted } &&
-            rows.all { it.uid != null } && saved.rows.maxOf { it.rowId } <= rows.maxOf { it.rowId }
+        val older = rows.maxOf { it.rowId } < saved.rows.maxOf { it.rowId }
+        // An old unversioned write must not bring retired physical ids back after migration.
+        if (!legacy && !saved.hasEarlier && older && rows.all { it.uid == null }) {
+            return saved.copy(receiptRows = receiptRows, requestScope = requestScope)
+        }
+        // Only an end-to-end DISPLAY read of a compressed chat can retire unidentifiable copies.
+        val rebuild = legacy && !older && displayComplete && rows.any { it.compacted } && rows.all { it.uid != null }
         val previous = saved.rows.filterNot { rebuild && it.uid == null }.map { fresh[it.rowId] ?: it }
-        val identities = rows.mapTo(HashSet()) { it.identity }
+        val positions = previous.withIndex().associate { it.value.identity to it.index }
+        val incoming = rows.mapTo(HashSet()) { it.identity }
+        val overlap = incoming.any { it in positions }
         val merged = linkedMapOf<String, StoredMessage>()
-        // Keep the first position of each logical message; never turn the saved prefix into receipts.
-        if (displayComplete && previous.all { it.identity in identities }) {
-            rows.associateByTo(merged) { it.identity }
-        } else {
-            previous.associateByTo(merged) { it.identity }
-            for (row in rows) {
-                val prior = merged[row.identity]
-                if (prior == null || prior.rowId <= row.rowId) merged[row.identity] = row
+        var cursor = 0
+        fun keepUntil(end: Int) {
+            while (cursor < end) {
+                val row = previous[cursor++]
+                if (row.identity !in incoming) merged[row.identity] = row
             }
         }
-        val missing = hasEarlier && (legacy || saved.hasEarlier || !overlaps)
+        // Weave missing rows around common anchors. Numeric ids identify rows, not display order.
+        if (!overlap && !older) keepUntil(previous.size)
+        for (row in rows) {
+            val position = positions[row.identity]
+            if (position != null) keepUntil(position)
+            val prior = position?.let { previous[it] }
+            merged[row.identity] = if (prior != null && prior.rowId > row.rowId) prior else row
+        }
+        keepUntil(previous.size)
+        val missing = when {
+            rebuild -> false
+            older -> saved.hasEarlier && (hasEarlier || !positions.keys.all { it in incoming })
+            else -> hasEarlier && (legacy || saved.hasEarlier || !overlap)
+        }
         return copy(rows = merged.values.toList(), hasEarlier = missing, completeThrough = null)
     }
 }
@@ -307,9 +320,10 @@ class ChatApi(
         val at = page.rows.indexOfFirst { it.rowId == anchor.rowId }
         if (at < 0) throw IOException("History of $id moved while paging: row ${anchor.rowId} is not in the previous page")
         if (at == 0) {
-            // Nothing older than the anchor came back. A short answer means the backend reached
-            // the start of the history; a full one means new rows outran the window.
-            if (page.rows.size < limit && more(root) != true) return current.copy(hasEarlier = false, displayComplete = more(root) == false)
+            // Older servers omit has_more, so only a short page proves the end there.
+            if (!(more(root) ?: (page.rows.size == limit))) {
+                return current.copy(hasEarlier = false, displayComplete = more(root) == false)
+            }
             throw IOException("History of $id moved while paging: no row older than ${anchor.rowId}")
         }
         val older = page.rows.subList(0, at)

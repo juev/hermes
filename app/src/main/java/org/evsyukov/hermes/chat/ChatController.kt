@@ -1097,7 +1097,7 @@ class ChatController(
             val localPrompt = state.items.any { it is ChatItem.User && it.rowId == null }
             if (!before.second && join?.boundRevision != null && !localPrompt && liveTail != null && storedTail != null && liveTail.key !in stored && liveTail.key.startsWith("live")) {
                 val currentTools = liveTail.parts.filterIsInstance<Part.Tool>().mapTo(HashSet()) { it.run.id }
-                val context = storedTail.parts.filter { (it !is Part.Text || it.interim) && (it !is Part.Tool || it.run.id !in currentTools) }
+                val context = storedTail.parts.filter { it !is Part.Text && (it !is Part.Tool || it.run.id !in currentTools) }
                 return@edit state.copy(items = history.dropLast(1) + liveTail.copy(parts = context + liveTail.parts), storedHistory = history).finished().withEarlier()
             }
             val known = history.mapTo(HashSet()) { it.key }

@@ -270,6 +270,7 @@ fun replyText(text: String): String {
     return if (prose.isSilentReply()) "" else prose
 }
 
+private val SPACES = Regex("""\s+""")
 private val CONTEXT_KEYS = listOf("command", "query", "url", "path", "file_path", "pattern", "name", "action", "goal", "task", "question")
 
 /** A short hint of what a tool call did, from its JSON arguments: the command, the query, the URL. */
@@ -375,7 +376,8 @@ fun reduce(items: List<ChatItem>, event: GatewayEvent, keyOf: () -> String, now:
                 val tail = parts.lastOrNull() as? Part.Text
                 when {
                     !streamed -> parts + Part.Text(text, interim = true)
-                    tail != null && tail.text.trim() == text.trim() -> parts.dropLast(1) + tail.copy(interim = true)
+                    tail != null && tail.text.trim().replace(SPACES, " ") == text.trim().replace(SPACES, " ") ->
+                        parts.dropLast(1) + tail.copy(interim = true)
                     else -> parts
                 }
             }
