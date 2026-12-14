@@ -21,8 +21,11 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import org.evsyukov.hermes.MainActivity
 import org.evsyukov.hermes.background.Notifications
+import org.evsyukov.hermes.data.cache.ReadingPosition
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.settings.Settings
 import org.evsyukov.hermes.ui.chat.ChatScreen
@@ -146,6 +149,34 @@ class ReadingPositionTest {
             server.messages = history(50)
             open(cold, vm, 50)
             assertThat(vm.chat.value).isSameInstanceAs(reading)
+            assertThat(offset()).isEqualTo(expected)
+
+            // A failed read must not erase the anchor, and retrying the same rows must restore it.
+            compose.runOnIdle { check(vm.newChat()) }
+            compose.waitForIdle()
+            val session = checkNotNull(cold.container.connection.value).session
+            val place = session.ReadingPlace(session.owner(), "s1")
+            lateinit var position: ReadingPosition
+            cold.onMain { position = checkNotNull(place.read()) }
+            val database = cold.container.cacheDatabase
+            runBlocking(Dispatchers.IO) {
+                database.openHelper.writableDatabase.execSQL(
+                    "UPDATE parts SET text = '{' WHERE server = ? AND request GLOB 'history:*:position:*:s1'",
+                    arrayOf(profile.id),
+                )
+            }
+            open(cold, vm, 50)
+            visible("Message 50")
+            val retry = checkNotNull(vm.chat.value)
+            assertThat(retry.state.value.error).isNotNull()
+            cold.onMain {
+                place.save(position)
+                retry.reload()
+            }
+            compose.waitUntil(10_000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                retry.readingPosition == position
+            }
             assertThat(offset()).isEqualTo(expected)
 
             list.performScrollToIndex(0)

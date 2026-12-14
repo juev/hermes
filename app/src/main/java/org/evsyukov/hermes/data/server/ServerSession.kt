@@ -107,17 +107,30 @@ class ServerSession(
     internal fun currentHistory(owner: WorkOwner, id: String, page: HistoryPage) =
         page.requestScope == null || page.requestScope == historyScope(owner, id)
 
+    // A failed final write must outlive its controller. Only retry under the same history gate and scope.
+    private val pendingPositions = mutableMapOf<String, Pair<String, ReadingPosition?>>()
+
     internal inner class ReadingPlace(val owner: WorkOwner, val id: String) {
         val scope = historyScope(owner, id)
         private val key = scope.substringAfter(':')
         fun current() = keepsLocalData && holds(owner) && !revoked(owner) && scope == historyScope(owner, id)
 
         suspend fun read(): ReadingPosition? = authority.withHistory {
-            if (current()) cache?.position(profile.id, key) else null
+            if (!current()) return@withHistory null
+            val pending = pendingPositions[key]
+            if (pending?.first != scope) return@withHistory cache?.position(profile.id, key)
+            write(pending.second)
+            pending.second
         }
 
         suspend fun save(position: ReadingPosition?) = authority.withHistory {
-            if (current()) cache?.savePosition(profile.id, key, position)
+            if (current()) write(position)
+        }
+
+        private suspend fun write(position: ReadingPosition?) {
+            pendingPositions[key] = scope to position
+            cache?.savePosition(profile.id, key, position)
+            pendingPositions.remove(key)
         }
     }
 
@@ -131,6 +144,7 @@ class ServerSession(
             if (!holds(owner) || scope != historyScope(owner, id)) return@withHistory
             val key = historyPrefix(owner) + id
             authority.invalidateHistory(profile.id, key)
+            pendingPositions.remove(key)
             onInvalidated(ReadingPlace(owner, id))
             val (header, saved) = cache.saved(profile.id, key) ?: return@withHistory
             val at = saved.rows.indexOfLast { it.role == "user" && !it.hidden }
@@ -206,6 +220,7 @@ class ServerSession(
         val key = scope.substringAfter(':')
         val version = scope.substringBefore(':').toLong()
         if (owner.profileId == profile.id && authority.invalidateHistory(profile.id, key, deleting = version)) {
+            pendingPositions.remove(key)
             cache?.dropHistory(profile.id, key)
         }
     }
