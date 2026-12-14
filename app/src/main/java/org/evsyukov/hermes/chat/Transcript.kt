@@ -244,8 +244,8 @@ fun mediaPaths(text: String): List<String> = MEDIA_INLINE.findAll(text)
     .distinct()
     .toList()
 
-/** The answer text with the `MEDIA:` lines removed; the files show as cards under it. */
-fun stripMedia(text: String): String = text.replace(MEDIA_LINE, "").trim()
+/** Visible answer text; files from `MEDIA:` lines have their own cards. */
+fun replyText(text: String): String = stripCitations(text.replace(MEDIA_LINE, "")).trim()
 
 private val CONTEXT_KEYS = listOf("command", "query", "url", "path", "file_path", "pattern", "name", "action", "goal", "task", "question")
 

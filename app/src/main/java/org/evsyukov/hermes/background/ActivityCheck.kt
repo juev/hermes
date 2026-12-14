@@ -28,7 +28,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.evsyukov.hermes.HermesApplication
 import org.evsyukov.hermes.R
-import org.evsyukov.hermes.chat.stripMedia
+import org.evsyukov.hermes.chat.replyText
 import org.evsyukov.hermes.data.remote.ChatSummary
 import org.evsyukov.hermes.data.server.ServerSession
 import java.util.concurrent.TimeUnit
@@ -120,7 +120,7 @@ class ActivityCheck(private val context: Context) {
                         announce(
                             chat.id,
                             chat.label.ifBlank { context.getString(R.string.common_new_chat) },
-                            stripMedia(reply.text).take(400).ifBlank { context.getString(R.string.notify_new_message) },
+                            replyText(reply.text).take(400).ifBlank { context.getString(R.string.notify_new_message) },
                             chat.source == ANDROID,
                         )
                         shown++

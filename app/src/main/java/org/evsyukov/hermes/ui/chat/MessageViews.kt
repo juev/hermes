@@ -87,7 +87,8 @@ import org.evsyukov.hermes.chat.Invocation
 import org.evsyukov.hermes.chat.Part
 import org.evsyukov.hermes.chat.ToolRun
 import org.evsyukov.hermes.chat.formatDay
-import org.evsyukov.hermes.chat.stripMedia
+import org.evsyukov.hermes.chat.replyText
+import org.evsyukov.hermes.chat.stripCitations
 import org.evsyukov.hermes.ui.common.MarkdownText
 import org.evsyukov.hermes.ui.common.keepLineBreaks
 import org.evsyukov.hermes.ui.theme.ChatTheme
@@ -204,7 +205,8 @@ fun CronReportMessage(item: ChatItem.CronReport) {
             Spacer(Modifier.width(6.dp))
             Text(item.job, color = colors.secondaryText, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (item.text.isNotBlank()) SelectionContainer { MarkdownText(keepLineBreaks(item.text), Modifier.fillMaxWidth().padding(vertical = 4.dp)) }
+        val text = remember(item.text) { stripCitations(item.text) }
+        if (text.isNotBlank()) SelectionContainer { MarkdownText(keepLineBreaks(text), Modifier.fillMaxWidth().padding(vertical = 4.dp)) }
     }
 }
 
@@ -288,7 +290,7 @@ fun AssistantMessage(
         blocks.forEachIndexed { index, block ->
             when (block) {
                 is Block.Text -> {
-                    val text = stripMedia(block.text)
+                    val text = remember(block.text) { replyText(block.text) }
                     if (text.isNotBlank()) SelectionContainer { MarkdownText(keepLineBreaks(text), Modifier.fillMaxWidth().padding(vertical = 4.dp)) }
                 }
                 is Block.Work -> WorkLine(block, streaming = item.streaming && index == blocks.lastIndex, showReasoning = showReasoning)
@@ -331,11 +333,11 @@ private fun ActionBar(item: ChatItem.Assistant, last: Boolean, actions: MessageA
     }
     Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         SmallAction(if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy, stringResource(R.string.common_copy), tint) {
-            actions.copy(stripMedia(item.text))
+            actions.copy(replyText(item.text))
             copied = true
         }
-        SmallAction(Icons.AutoMirrored.Outlined.VolumeUp, stringResource(R.string.chat_read_aloud), tint) { actions.speak(stripMedia(item.text)) }
-        SmallAction(Icons.Outlined.Share, stringResource(R.string.common_share), tint) { actions.share(stripMedia(item.text)) }
+        SmallAction(Icons.AutoMirrored.Outlined.VolumeUp, stringResource(R.string.chat_read_aloud), tint) { actions.speak(replyText(item.text)) }
+        SmallAction(Icons.Outlined.Share, stringResource(R.string.common_share), tint) { actions.share(replyText(item.text)) }
         val regenerate = actions.regenerate
         if (last && regenerate != null) SmallAction(Icons.Outlined.Refresh, stringResource(R.string.chat_regenerate), tint, regenerate)
     }

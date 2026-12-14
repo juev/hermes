@@ -18,6 +18,18 @@ class TranscriptDaysTest {
     private val second = LocalDate.of(2026, 10, 31)
 
     @Test
+    fun `empty and silent messages do not open a day but real content still does`() {
+        val blank = ChatItem.Assistant("a", emptyList(), streaming = false, time = at(first, 8))
+        val silent = blank.copy(key = "b", parts = listOf(Part.Text(" [SILENT]\n")))
+        val report = ChatItem.CronReport("c", "daily", "[SILENT]", time = at(first, 9))
+        val user = user("[SILENT]", at(second, 9))
+        val answer = blank.copy(key = "d", parts = listOf(Part.Text("Use [SILENT] here")), time = null)
+        assertThat(transcriptRows(listOf(blank, silent, report, user, answer), zone)).containsExactly(
+            TranscriptRow.Day(second), TranscriptRow.Message(user), TranscriptRow.Message(answer),
+        ).inOrder()
+    }
+
+    @Test
     fun `a day row stands before the first message of each day and only there`() {
         val a = user("a", at(first, 9))
         val b = ChatItem.Assistant("b", emptyList(), streaming = false, time = at(first, 23))

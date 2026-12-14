@@ -19,6 +19,27 @@ class TranscriptTest {
         events.fold(start) { items, e -> reduce(items, e, keys) }
 
     @Test
+    fun `citation removal preserves autolinks and cannot create Markdown images or join code spans`() {
+        val marker = "\uE200cite\uE202turn1view0\uE201"
+        val url = "<https://example.org/?q=$marker>"
+        val link = "[Guide](https://example.org/guide)"
+        assertThat(replyText("$url !$marker$link `a`$marker`b`")).isEqualTo("$url ! $link `a` `b`")
+    }
+
+    @Test
+    fun `reopening a native image message restores attachments without leaking paths into prose`() {
+        val dir = "/profile/cache/documents/native-inputs"
+        val one = "$dir/${"a".repeat(64)}/one.jpg"
+        val two = "$dir/${"b".repeat(64)}/two.png"
+        val raw = "Фото\n\n[Image attached at: $one]\n[Image attached at: $two]\n[screenshot]\n[screenshot]"
+        val row = StoredMessage(1, "user", raw, null, emptyList(), null, null, 1.0, false, emptyList())
+        val user = transcriptOf(listOf(row)).single() as ChatItem.User
+        assertThat(user.text).isEqualTo("Фото")
+        assertThat(user.attachments).containsExactly(Attachment(one, "one.jpg", true), Attachment(two, "two.png", true)).inOrder()
+        assertThat(user.sent).isEqualTo(raw)
+    }
+
+    @Test
     fun `a streamed turn keeps reasoning, tools and text in order`() {
         val items = play(
             event("message.start"),
@@ -217,10 +238,19 @@ class TranscriptTest {
     }
 
     @Test
+    fun `citation cleanup preserves code, real links and unrelated text`() {
+        val marker = "\uE200cite\uE202turn1search0\uE201"
+        val example = "`$marker`\n\n~~~text\n$marker\n~~~"
+        val other = "turn1search0 \uE200cite\uE202unfinished \uE000"
+        val link = "[Ссылка](https://example.org/docs)"
+        assertThat(replyText("$example\n\n$link $marker.\n$other")).isEqualTo("$example\n\n$link.\n$other")
+    }
+
+    @Test
     fun `media directives are found and removed from the text`() {
         val text = "Готово.\nMEDIA:/opt/data/out/chart.png\nСм. также `MEDIA:/tmp/report.pdf`."
         assertThat(mediaPaths(text)).containsExactly("/opt/data/out/chart.png", "/tmp/report.pdf").inOrder()
-        assertThat(stripMedia(text)).doesNotContain("chart.png")
+        assertThat(replyText(text)).doesNotContain("chart.png")
     }
 
     @Test
