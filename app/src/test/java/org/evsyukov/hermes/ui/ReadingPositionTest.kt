@@ -36,11 +36,13 @@ import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.ChatItem
 import org.evsyukov.hermes.chat.LiveGateway
 import org.evsyukov.hermes.chat.LiveServer
+import org.evsyukov.hermes.chat.TranscriptRow
 import org.evsyukov.hermes.data.cache.ReadingPosition
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.settings.Settings
 import org.evsyukov.hermes.ui.chat.ChatDraft
 import org.evsyukov.hermes.ui.chat.ChatScreen
+import org.evsyukov.hermes.ui.chat.readingIndex
 import org.evsyukov.hermes.ui.theme.HermesTheme
 import org.junit.Rule
 import org.junit.Test
@@ -54,6 +56,16 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [36], qualifiers = "w411dp-h891dp", application = Application::class)
 class ReadingPositionTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun `exact server row takes priority over a retained live copy`() {
+        val answer = ChatItem.Assistant("a11", emptyList(), streaming = false)
+        val stored = TranscriptRow.Message(answer)
+        val live = TranscriptRow.Message(answer.copy(key = "live:1", alternateRowIds = listOf(11L)))
+        val saved = ReadingPosition("a11", 37)
+        assertThat(listOf(live).readingIndex(saved)).isEqualTo(0)
+        assertThat(listOf(live, stored).readingIndex(saved)).isEqualTo(1)
+        assertThat(listOf(stored, live).readingIndex(saved)).isEqualTo(0)
+    }
 
     @Test fun `reopen inside a completed live answer after another turn`() {
         val app = ApplicationProvider.getApplicationContext<Application>()

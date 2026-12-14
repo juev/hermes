@@ -305,11 +305,7 @@ fun ChatScreen(
         var pending = false
         if (!listState.isScrollInProgress) {
             if (saved != null && !sent) {
-                val index = reversed.indexOfFirst { row ->
-                    val item = (row as? TranscriptRow.Message)?.item
-                    item?.key == saved.key || (item is ChatItem.Assistant && saved.key.startsWith('a') &&
-                        saved.key.drop(1).toLong() in item.alternateRowIds)
-                }
+                val index = reversed.readingIndex(saved)
                 pending = index < 0
                 if (!pending) {
                     val target = leading + index
@@ -721,6 +717,12 @@ private fun EmptyChat(serverName: String, suggestions: Boolean, onSuggestion: (S
             )
         }
     }
+}
+
+internal fun List<TranscriptRow>.readingIndex(saved: ReadingPosition): Int = indexOfFirst { row ->
+    val item = (row as? TranscriptRow.Message)?.item
+    item?.key == saved.key || (item is ChatItem.Assistant && saved.key.startsWith('a') &&
+        saved.key.drop(1).toLong() in item.alternateRowIds)
 }
 
 private fun rowKey(row: TranscriptRow): String = when (row) {
