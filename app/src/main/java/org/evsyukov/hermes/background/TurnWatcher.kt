@@ -20,7 +20,7 @@ import org.evsyukov.hermes.R
 import org.evsyukov.hermes.chat.ApprovalKind
 import org.evsyukov.hermes.chat.approvalOf
 import org.evsyukov.hermes.chat.connectionOf
-import org.evsyukov.hermes.chat.replyText
+import org.evsyukov.hermes.chat.notificationPreview
 import org.evsyukov.hermes.chat.summary
 import org.evsyukov.hermes.data.remote.GatewayEvent
 import org.evsyukov.hermes.data.remote.ServerRequest
@@ -248,11 +248,13 @@ class TurnWatcher(
                 streamed.remove(live)
                 _running.update { it - live }
                 val failed = event.payload.string("status") == "error"
-                val shown = if (failed) event.payload.string("error") ?: context.getString(R.string.notify_model_error) else replyText(text)
                 if (!failed && replyReady != null) {
                     if (showing(stored)) read(stored)
                     origin?.let(replyReady)
-                } else announce(stored, titles[stored] ?: "Hermes", shown, failed)
+                } else {
+                    val shown = if (failed) event.payload.string("error") ?: context.getString(R.string.notify_model_error) else notificationPreview(text)
+                    announce(stored, titles[stored] ?: "Hermes", shown, failed)
+                }
                 settle()
             }
             "request.cancel" -> event.payload.string("id")?.let(notifications::cancelRequest)
