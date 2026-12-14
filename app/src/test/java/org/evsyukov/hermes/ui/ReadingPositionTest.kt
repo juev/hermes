@@ -124,17 +124,27 @@ class ReadingPositionTest {
             val list = compose.onNodeWithTag("transcript")
             val liveKey = first.state.value.items.last().key
             fun index(key: String) = list.fetchSemanticsNode().config[SemanticsProperties.IndexForKey](key)
+            val answers = compose.onAllNodesWithText("Long reply", substring = true)
             if (retained) {
                 first.reload()
                 compose.waitUntil(10_000) { !first.state.value.loading && index("a4") >= 0 }
                 assertThat(index(liveKey)).isEqualTo(0)
                 assertThat(index("a4")).isGreaterThan(0)
-                if (readStored) list.performScrollToIndex(index("a4"))
+                if (readStored) {
+                    // Compose the stored Markdown before placing its measured row at the edge.
+                    list.performScrollToIndex(index("a4"))
+                    compose.waitUntil(10_000) { answers.fetchSemanticsNodes().isNotEmpty() }
+                    list.performScrollToIndex(index("a4"))
+                }
             }
-            val answers = compose.onAllNodesWithText("Long reply", substring = true)
             fun visibleAnswer() = answers.fetchSemanticsNodes().indices.map { answers[it] }.singleOrNull { it.isDisplayed() }
             fun offset(): Float {
-                compose.waitUntil(10_000) { visibleAnswer() != null }
+                try {
+                    compose.waitUntil(10_000) { visibleAnswer() != null }
+                } catch (failure: Throwable) {
+                    val nodes = answers.fetchSemanticsNodes().map { it.boundsInRoot }
+                    throw AssertionError("Expected one visible answer: $nodes, position=${first.readingPosition}", failure)
+                }
                 val text = checkNotNull(visibleAnswer()).assertIsDisplayed()
                 return list.fetchSemanticsNode().boundsInRoot.bottom - text.fetchSemanticsNode().positionInRoot.y
             }
