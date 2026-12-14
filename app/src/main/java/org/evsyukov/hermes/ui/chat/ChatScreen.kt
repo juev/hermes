@@ -308,7 +308,7 @@ fun ChatScreen(
                 val index = reversed.indexOfFirst { row ->
                     val item = (row as? TranscriptRow.Message)?.item
                     item?.key == saved.key || (item is ChatItem.Assistant && saved.key.startsWith('a') &&
-                        saved.key.drop(1).toLong() in item.foldedRows)
+                        saved.key.drop(1).toLong() in item.alternateRowIds)
                 }
                 pending = index < 0
                 if (!pending) {
@@ -333,11 +333,21 @@ fun ChatScreen(
                 controller.rememberPosition(chatId, null)
                 return
             }
-            val row = layout.visibleItemsInfo.firstOrNull {
-                it.index >= listState.firstVisibleItemIndex && it.key is String &&
-                    ReadingPosition.storedKey.matches(it.key as String)
-            } ?: return
-            controller.rememberPosition(chatId, ReadingPosition(row.key as String, -row.offset))
+            for (row in layout.visibleItemsInfo) {
+                if (row.index < listState.firstVisibleItemIndex) continue
+                val item = (reversed.getOrNull(row.index - leading) as? TranscriptRow.Message)?.item ?: continue
+                if (item.key != row.key) continue
+                val key = when {
+                    ReadingPosition.storedKey.matches(item.key) -> item.key
+                    item is ChatItem.Assistant && item.key.startsWith("live") && !item.streaming -> {
+                        val id = item.alternateRowIds.singleOrNull() ?: continue
+                        "a$id"
+                    }
+                    else -> continue
+                }
+                controller.rememberPosition(chatId, ReadingPosition(key, -row.offset))
+                return
+            }
         }
         controller.capturePosition = ::capture
         // A partial page isn't a move to the end. Wait for backfill or a deliberate scroll.

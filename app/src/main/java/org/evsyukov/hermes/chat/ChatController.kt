@@ -1172,7 +1172,7 @@ class ChatController(
      */
     private fun captureLiveProof(origin: WorkOwner, event: GatewayEvent) {
         val tail = _state.value.items.lastOrNull() as? ChatItem.Assistant ?: return
-        if (!tail.key.startsWith("live") || tail.streaming || observationBook.held(tail.key)) return
+        if (!tail.key.startsWith("live") || tail.streaming) return
         val live = liveId ?: return
         val remote = liveRemoteProfile ?: return
         if (event.transport == 0L || event.sessionId != live || event.transport != joinedOn) return
@@ -1180,6 +1180,11 @@ class ChatController(
         val finalRow = proof.finalRow ?: return
         val text = proof.text ?: return
         if (!proof.valid) return
+        // The receipt can anchor reading without changing the list key or retiring a local copy.
+        if (text.isNotBlank() && tail.text == text.trim()) {
+            edit { it.copy(items = it.items.dropLast(1) + tail.copy(alternateRowIds = listOf(finalRow))) }
+        }
+        if (observationBook.held(tail.key)) return
         liveProofs[tail.key] = LiveProof(origin, live, event.transport, remote, tail.key, proof.rows, finalRow, text)
     }
 

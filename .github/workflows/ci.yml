@@ -32,8 +32,6 @@ jobs:
           key: robolectric-${{ hashFiles('gradle/libs.versions.toml', 'app/build.gradle.kts') }}
       - name: Test native guards
         run: python3 -B -m unittest discover -s scripts/tests -v
-      - name: Check completed live answer before the full build
-        run: ./gradlew :app:testDebugUnitTest --rerun --tests '*ReadingPositionTest.reopen inside*'
       # On a miss, a Gradle test result from cache would leave the Maven directory empty.
       - run: ./gradlew assembleDebug testDebugUnitTest ${{ steps.robolectric.outputs.cache-hit != 'true' && '--rerun' || '' }} lintDebug assembleRelease
       - name: Validate native APKs

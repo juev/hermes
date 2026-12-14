@@ -115,8 +115,8 @@ sealed interface ChatItem {
         val error: String? = null,
         val interrupted: Boolean = false,
         override val time: Double? = null,
-        // Backfilling a tool turn can change its first row (and therefore its list key).
-        @kotlinx.serialization.Transient val foldedRows: List<Long> = emptyList(),
+        // Server rows represented by this bubble but not by its Compose key (live or folded).
+        @kotlinx.serialization.Transient val alternateRowIds: List<Long> = emptyList(),
     ) : ChatItem {
         /** The answer without tools and reasoning: what copying and reading aloud take. */
         val text: String get() = parts.filterIsInstance<Part.Text>().joinToString("\n\n") { it.text }.trim()
@@ -332,7 +332,7 @@ fun transcriptOf(messages: List<StoredMessage>): List<ChatItem> {
                     val previous = current
                     current = ChatItem.Assistant(
                         previous?.key ?: "a${m.rowId}", parts, streaming = false, time = previous?.time ?: time,
-                        foldedRows = if (previous == null) emptyList() else previous.foldedRows + m.rowId,
+                        alternateRowIds = if (previous == null) emptyList() else previous.alternateRowIds + m.rowId,
                     )
                 }
             }
