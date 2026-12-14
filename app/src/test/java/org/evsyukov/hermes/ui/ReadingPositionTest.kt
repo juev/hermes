@@ -54,6 +54,8 @@ class ReadingPositionTest {
             }
         }
         val list = compose.onNodeWithTag("transcript")
+        var departure = "initial"
+        var fixtureAtOpen: DraftNavigationTest? = null
         // Markdown can publish its text after the item provider has already indexed the row.
         fun visible(text: String) = compose.onNodeWithText(text, substring = true).also { node ->
             try {
@@ -62,7 +64,20 @@ class ReadingPositionTest {
                 val semantics = list.fetchSemanticsNode().config
                 val scroll = semantics[SemanticsProperties.VerticalScrollAxisRange]
                 val target = semantics[SemanticsProperties.IndexForKey]("u21")
-                throw AssertionError("Not visible: $text; target=$target, scroll=${scroll.value()}/${scroll.maxValue()}", failure)
+                val vm = checkNotNull(active)
+                val controller = checkNotNull(vm.chat.value)
+                val draft = checkNotNull(vm.draftOf(controller))
+                val fixture = checkNotNull(fixtureAtOpen)
+                val session = checkNotNull(fixture.container.connection.value).session
+                val place = session.ReadingPlace(session.owner(), "s1")
+                var disk = "unknown"
+                fixture.onMain { disk = place.read().toString() }
+                val visible = semantics[SemanticsProperties.IndexForKey]("a44")
+                val messages = (1..48).filter { compose.onNodeWithText("Message $it").isDisplayed() }
+                throw AssertionError("Not visible: $text; target=$target, scroll=${scroll.value()}/${scroll.maxValue()}, " +
+                    "departure=$departure draft=${draft.scrollIndex}:${draft.scrollOffset}, disk=$disk, " +
+                    "current=${place.current()} now=${controller.readingPosition} bound=${controller.capturePosition != null}, " +
+                    "tail=$visible visible=$messages error=${controller.state.value.error != null}", failure)
             }
             node.assertIsDisplayed()
         }
@@ -72,6 +87,7 @@ class ReadingPositionTest {
         }
         val cold = DraftNavigationTest()
         fun open(fixture: DraftNavigationTest, vm: MainViewModel, count: Int) {
+            fixtureAtOpen = fixture
             // Both the sidebar and the notification intent enter openChat with the stored id.
             fixture.onMain {
                 vm.openChat("s1")
@@ -116,7 +132,13 @@ class ReadingPositionTest {
                 compose.waitForIdle()
                 expected = offset()
                 assertThat(expected).isNotEqualTo(before)
-                compose.runOnIdle { vm.newChat() }
+                compose.runOnIdle {
+                    val old = checkNotNull(vm.chat.value)
+                    val bound = old.capturePosition != null
+                    val anchor = old.readingPosition
+                    check(vm.newChat() && old !== vm.chat.value)
+                    departure = "bound=$bound before=$anchor closed=${old.readingPosition} offset=$expected"
+                }
                 compose.waitForIdle()
                 server.messages = history(44)
                 open(first, vm, 44)
