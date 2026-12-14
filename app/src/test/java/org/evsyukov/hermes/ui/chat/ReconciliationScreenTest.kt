@@ -35,6 +35,30 @@ class ReconciliationScreenTest {
         compose.onNodeWithTag("chat-actions").performClick()
         compose.onNodeWithText(app.getString(R.string.chat_local_refresh)).performClick()
     }
+    @Test fun `history echo during a live reply renders one bubble per submission`() {
+        FirstHistoryReconciliationTest().withScreenController({
+            it.seedIdentical()
+            it.holdFirst = true
+            it.captureAfterGate = true
+            it.echoSubmission = true
+            it.autoComplete = false
+        }) { current, backend ->
+            check(backend.firstEntered.await(10, TimeUnit.SECONDS))
+            val load = checkNotNull(current.loadCompletion)
+            current.send("more", emptyList(), fromComposer = true)
+            withTimeout(10_000) { current.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.text == "partial" } }
+            backend.release.countDown()
+            withTimeout(10_000) { load.await() }
+            assertThat(current.state.value.storedHistory?.filterIsInstance<ChatItem.User>()?.map { it.rowId }).containsExactly(1L, 3L)
+            show(current)
+            compose.waitUntil(5_000) { compose.onAllNodes(hasText("partial")).fetchSemanticsNodes().isNotEmpty() }
+            compose.onAllNodes(hasText("more")).assertCountEquals(2)
+            compose.onNodeWithText("partial").assertIsDisplayed()
+            assertThat(current.state.value.observations.single().reconciled).isFalse()
+            assertThat(backend.prompts.get()).isEqualTo(1)
+        }
+    }
+
     @Test fun `ordinary receiptless reply stays in the transcript without copy warnings`() {
         val fixture = FirstHistoryReconciliationTest()
         fixture.withScreenController({ it.holdFirst = true; it.freezeFirst = true; it.toolRich = true }) { current, backend ->
