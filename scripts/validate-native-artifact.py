@@ -263,9 +263,8 @@ def inspect_artifact(path, report):
                         require(data_offset % PAGE == 0, f'{name}: APK ZIP data offset {data_offset} is not divisible by {PAGE}')
             for left, right in zip(sorted(intervals), sorted(intervals)[1:]):
                 require(left[1] <= right[0], 'ZIP overlapping/ambiguous local members')
-            require(native_count > 0, 'empty native inventory')
-            expected = ('jni' if path.suffix.lower() == '.aar' else 'lib')+'/arm64-v8a/libgojni.so'
-            require(any(m['name'] == expected for m in report['members']), f'missing required tailnet member {expected}')
+            require(native_count > 0 or (path.suffix.lower() == '.apk' and
+                    {'androidmanifest.xml', 'classes.dex'} <= files), 'empty native inventory')
 
 
 def check_zipalign(tool, artifact):

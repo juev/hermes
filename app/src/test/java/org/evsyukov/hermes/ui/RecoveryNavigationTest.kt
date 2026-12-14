@@ -15,6 +15,11 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.Density
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -44,6 +49,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -60,10 +66,14 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.evsyukov.hermes.AppContainer
 import org.evsyukov.hermes.Connection
 import org.evsyukov.hermes.R
+import org.evsyukov.hermes.chat.ChatItem
+import org.evsyukov.hermes.chat.LiveGateway
+import org.evsyukov.hermes.chat.LiveServer
+import org.evsyukov.hermes.data.remote.ChatSummary
+import org.evsyukov.hermes.data.remote.HistoryPage
+import org.evsyukov.hermes.data.remote.StoredMessage
 import org.evsyukov.hermes.data.auth.Tokens
 import org.evsyukov.hermes.data.auth.TokenCipher
-import org.evsyukov.hermes.data.server.ProxySettings
-import org.evsyukov.hermes.data.server.ProxyType
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.server.ServerState
 import org.evsyukov.hermes.data.server.ServerStore
@@ -362,21 +372,166 @@ class RecoveryNavigationTest {
     }
 
     @Test
-    fun `switching signed-out servers drops the route and the error of the old one`() {
+    fun `cold upgrade reads saved chat offline then exchanges messages over the confirmed socket`() = runBlocking<Unit> {
+        val wire = LiveServer(LiveGateway())
+        dependencies += AutoCloseable { wire.close() }
+        val address = wire.http.url("/").toString()
+        val file = java.io.File.createTempFile("upgrade-", ".preferences_pb", context.cacheDir)
+        dependencies += AutoCloseable { check(!file.exists() || file.delete()) }
+        val data = PreferenceDataStoreFactory.create(scope = scope, produceFile = { file })
+        data.edit {
+            it[stringPreferencesKey("state")] = """{
+                "servers":[{"id":"old","name":"Old","baseUrl":"$address","proxy":{"type":"HTTP"}}],
+                "activeId":"old","tokens":{"old":{"accessToken":"saved-access"}},"historyIds":{"old":"saved-id"}
+            }"""
+        }
+        val db = androidx.room.Room.inMemoryDatabaseBuilder(context, org.evsyukov.hermes.data.cache.CacheDatabase::class.java).allowMainThreadQueries().build()
+        dependencies += AutoCloseable { db.close() }
+        val cache = org.evsyukov.hermes.data.cache.ResponseCache(db.responses(), scope, { Long.MAX_VALUE })
+        val row = StoredMessage(1, "user", "saved question", null, emptyList(), null, null, 1.0, false, emptyList())
+        val summary = ChatSummary("s1", "Local mail", "", "gui", null, 1.0, 1.0, 1, false, false, false)
+        cache.save("old", """history:saved-id:[true,"$address","",""]:s1""", summary, HistoryPage(listOf(row), "s1", null))
+        val app = AppContainer(context, PlainCipher, responseCache = cache, serverData = data)
+        container = app
+        val vm = model(app)
+        viewModel = vm
+        show()
+        waitForText("Local mail")
+        compose.onNodeWithText("Local mail").performScrollTo().performClick()
+        waitForText("saved question")
+        assertThat(wire.requests).isEmpty()
+        assertThat(app.connection.value).isNull()
+        compose.onNodeWithText(context.getString(R.string.common_back)).performClick()
+        compose.onNodeWithText(context.getString(R.string.setup_server_settings)).performScrollTo().performClick()
+        waitForText(context.getString(R.string.setup_confirm_direct))
+        assertThat(wire.requests).isEmpty()
+        compose.onNodeWithText(context.getString(R.string.setup_confirm_direct)).performScrollTo().performClick()
+        compose.waitUntil(15_000) { vm.access.value == Access.OK }
+        assertThat(app.servers.load().tokens["old"]?.accessToken).isEqualTo("saved-access")
+        compose.waitUntil(15_000) { current(app).socket.connections.value > 0 }
+        assertThat(wire.requests.any { it.url.encodedPath == "/api/auth/ws-ticket" && it.headers["Authorization"] == "Bearer saved-access" }).isTrue()
+        compose.runOnIdle { vm.openChat("s1") }
+        val chat = checkNotNull(vm.chat.value)
+        compose.waitUntil(15_000) { chat.state.value.storedId == "s1" && chat.completedLoadCycles.get() > 0L }
+        compose.runOnIdle { chat.send("hello", emptyList(), fromComposer = true) }
+        compose.waitUntil(15_000) { chat.submitCompletion?.isCompleted == true }
+        assertThat(wire.submittedPrompts.get()).isEqualTo(1)
+        wire.sendEvent("message.complete", kotlinx.serialization.json.JsonObject(mapOf("text" to kotlinx.serialization.json.JsonPrimitive("wire reply"))))
+        compose.waitUntil(15_000) { (chat.state.value.items.lastOrNull() as? ChatItem.Assistant)?.text == "wire reply" }
+    }
+
+    @Test
+    fun `a notification before disk load cannot open a chat on a newly added server`() = coldNotification(addServer = true)
+
+    @Test
+    fun `a notification at first profile publication opens on that server after consent`() = coldNotification(addServer = false)
+
+    private fun coldNotification(addServer: Boolean) = runBlocking<Unit> {
+        val original = RecoveryDispatcher()
+        val other = RecoveryDispatcher()
+        val address = server(original).url("/")
+        val file = java.io.File.createTempFile("notification-", ".preferences_pb", context.cacheDir)
+        dependencies += AutoCloseable { check(!file.exists() || file.delete()) }
+        val backing = PreferenceDataStoreFactory.create(scope = scope, produceFile = { file })
+        backing.edit {
+            it[stringPreferencesKey("state")] = """{"servers":[{"id":"old","name":"Old","baseUrl":"$address","proxy":{"type":"SOCKS5"}}]}"""
+        }
+        val release = CompletableDeferred<Unit>()
+        val delayed = object : DataStore<Preferences> by backing {
+            override val data = backing.data.onStart { release.await() }
+        }
+        val app = AppContainer(context, PlainCipher, serverData = delayed)
+        container = app
+        val vm = model(app)
+        viewModel = vm
+        assertThat(app.servers.state.value.loaded).isFalse()
+        if (addServer) vm.openChat("private-chat")
+        val first = async(Dispatchers.Unconfined) {
+            val snapshot = app.servers.state.first { it.loaded }
+            if (!addServer) vm.openChat("private-chat")
+            checkNotNull(snapshot.active)
+        }
+        release.complete(Unit)
+        val pending = withTimeout(10_000) { first.await() }
+        assertThat(pending.requiresDirectConfirmation).isTrue()
+        assertThat(original.paths).isEmpty()
+        if (!addServer) {
+            app.servers.confirmDirect(pending)
+            awaitProfile(app, pending.id)
+            awaitAccess(vm, Access.OK)
+            assertThat(vm.chat.value?.state?.value?.storedId).isEqualTo("private-chat")
+            assertThat(other.paths).isEmpty()
+            return@runBlocking
+        }
+        app.servers.save(profile("new", "New", server(other)))
+        awaitProfile(app, "new")
+        awaitAccess(vm, Access.OK)
+        assertThat(original.paths).isEmpty()
+        assertThat(vm.chat.value?.state?.value?.storedId).isNotEqualTo("private-chat")
+        assertThat(other.paths.none { it.contains("private-chat") }).isTrue()
+    }
+
+    @Test
+    fun `a pending server can sign out locally and a notification never follows a switch`() = runBlocking<Unit> {
+        val old = RecoveryDispatcher()
+        val other = RecoveryDispatcher()
+        val pending = profile("old", "Old", server(old)).copy(requiresDirectConfirmation = true)
+        val direct = profile("direct", "Direct", server(other))
+        val app = start(listOf(direct, pending), direct.id, mapOf(pending.id to Tokens("old-token")))
+        val vm = requireNotNull(viewModel)
+        vm.switchServer(pending.id)
+        awaitGoneServer(app, vm)
+        vm.openChat("private-chat")
+        assertThat(vm.signOut(pending)).isTrue()
+        assertThat(app.servers.load().tokens).doesNotContainKey(pending.id)
+        assertThat(old.paths).isEmpty()
+        vm.openChat("private-chat")
+        vm.switchServer(direct.id)
+        awaitProfile(app, direct.id)
+        awaitAccess(vm, Access.OK)
+        assertThat(vm.chat.value?.state?.value?.storedId).isNotEqualTo("private-chat")
+        assertThat(other.paths.none { it.contains("private-chat") }).isTrue()
+    }
+
+    @Test
+    fun `a routed server stays disconnected until confirmed and can then sign in`() = runBlocking<Unit> {
+        val dispatcher = RecoveryDispatcher(signIn = true)
+        val legacy = context.filesDir.resolve("tailnet")
+        legacy.mkdirs()
+        legacy.resolve("node-state").writeText("obsolete")
+        val pending = profile("old", "Old", server(dispatcher)).copy(requiresDirectConfirmation = true)
+        val other = profile("other", "Other", server(RecoveryDispatcher(signIn = true)))
+        val app = start(listOf(other, pending), active = other.id)
+        val vm = requireNotNull(viewModel)
+        awaitAccess(vm, Access.SIGN_IN)
+        show()
+        vm.switchServer(pending.id)
+        awaitGoneServer(app, vm)
+        waitForText(context.getString(R.string.setup_direct_notice))
+        compose.onNodeWithText(context.getString(R.string.setup_server_settings)).performScrollTo().performClick()
+        waitForText(context.getString(R.string.setup_confirm_direct))
+        assertThat(dispatcher.paths).isEmpty()
+        withTimeout(5_000) { await { !legacy.exists() } }
+        compose.onNodeWithText(context.getString(R.string.setup_confirm_direct)).performScrollTo().performClick()
+        waitForText(context.getString(R.string.setup_signin_title, pending.name))
+        assertThat(current(app).session.profile.id).isEqualTo(pending.id)
+        signIn(vm, current(app), browser(CopyOnWriteArrayList())).await()
+        compose.waitUntil(15_000) { vm.access.value == Access.OK }
+        assertThat(dispatcher.tokensIssued).isEqualTo(1)
+        assertThat(app.servers.load().active).isEqualTo(pending.copy(requiresDirectConfirmation = false))
+    }
+
+    @Test
+    fun `switching signed-out servers drops the error of the old one`() {
         val dispatcherA = RecoveryDispatcher(signIn = true)
-        val proxy = server(dispatcherA)
-        // The first server signs in inside the app, through its proxy; the second is reached directly.
-        val profileA = ServerProfile(
-            "a", "Alpha", "http://alpha.invalid",
-            ProxySettings(ProxyType.HTTP, proxy.hostName, proxy.port),
-        )
+        val profileA = profile("a", "Alpha", server(dispatcherA))
         val profileB = profile("b", "Beta", server(RecoveryDispatcher(signIn = true)))
         val app = start(listOf(profileA, profileB), active = profileA.id)
 
         show()
 
         waitForText(context.getString(R.string.setup_signin_title, profileA.name))
-        compose.onNodeWithText(context.getString(R.string.setup_signin_inapp_hint)).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.setup_signin_browser_hint)).assertIsDisplayed()
 
         // A failed sign-in leaves its error on the screen of the first server.
         dispatcherA.failing = true
@@ -389,7 +544,6 @@ class RecoveryNavigationTest {
         waitForText(context.getString(R.string.setup_signin_title, profileB.name))
 
         compose.onNodeWithText(context.getString(R.string.setup_signin_browser_hint)).assertIsDisplayed()
-        compose.onNodeWithText(context.getString(R.string.setup_signin_inapp_hint)).assertDoesNotExist()
         assertThat(compose.onAllNodes(hasText("500", substring = true)).fetchSemanticsNodes()).isEmpty()
         assertThat(app.connection.value?.session?.profile?.id).isEqualTo(profileB.id)
     }

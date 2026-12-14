@@ -96,15 +96,7 @@ class ServerSession(
     internal val credentialChanges get() = authority.credentialChanges
     internal fun revoked(owner: WorkOwner) = authority.revoked(owner)
 
-    internal fun historyPrefix(owner: WorkOwner): String {
-        val account = authority.credentials(profile.id, owner.generation)
-        return "history:${authority.historyId(profile.id)}:" + kotlinx.serialization.json.buildJsonArray {
-            add(JsonPrimitive(account != null))
-            add(JsonPrimitive(observationServer))
-            add(JsonPrimitive(account?.provider))
-            add(JsonPrimitive(account?.userId))
-        } + ":"
-    }
+    internal fun historyPrefix(owner: WorkOwner) = authority.historyPrefix(owner, observationServer)
 
     internal fun historyScope(owner: WorkOwner, id: String): String {
         val key = historyPrefix(owner) + id
@@ -289,31 +281,8 @@ class ServerSession(
      * its exact generation still stands, so a later authorization is not erased by this cleanup.
      */
     suspend fun signOut(profileId: String, expected: WorkOwner = owner(), clearDrafts: () -> Unit = {}, clearReads: suspend () -> Unit = {}): NativeResult {
-        if (profileId != profile.id) return NativeResult.Rejected
-        val historyId = authority.historyId(profile.id)
-        val result = authority.retireAndClear(store, profile.id, expected)
-        if (result !is NativeResult.Applied) return result
-        var failure: Exception? = result.cleanupError
-        suspend fun obligation(block: suspend () -> Unit) {
-            try { block() }
-            catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
-            catch (error: Exception) {
-                val first = failure
-                if (first == null) failure = error else if (first !== error) first.addSuppressed(error)
-            }
-        }
-        val cleaned = authority.withRetirement(profile.id, result.owner.generation) {
-            retireLocalData()
-            obligation { authority.withHistory { cache?.forget(profile.id) } }
-            obligation { observations.clearAdmitted(profile.id) }
-            obligation(clearReads)
-            obligation { clearDrafts() }
-            true
-        }
-        if (cleaned == null) obligation {
-            authority.withHistory { cache?.forgetRetiredHistory(profile.id, historyId) }
-        }
-        return result.copy(cleanupError = failure, cleanupSuperseded = cleaned == null)
+        if (profileId != profile.id || expected.profileId != profileId) return NativeResult.Rejected
+        return store.signOutLocal(expected, cache, clearDrafts, clearReads, ::retireLocalData)
     }
 
     /** True when the server answers an authenticated call; a 401 means the sign-in is needed. */
@@ -325,4 +294,46 @@ class ServerSession(
     } catch (e: HermesException) {
         if (e.status == 401) false else throw e
     }
+}
+
+internal fun ProfileLifetime.historyPrefix(owner: WorkOwner, address: String): String {
+    val account = credentials(owner.profileId, owner.generation)
+    return "history:${historyId(owner.profileId)}:" + kotlinx.serialization.json.buildJsonArray {
+        add(JsonPrimitive(account != null))
+        add(JsonPrimitive(address))
+        add(JsonPrimitive(account?.provider))
+        add(JsonPrimitive(account?.userId))
+    } + ":"
+}
+
+/** Pending profiles have no network session but still own credentials and local data. */
+internal suspend fun ServerStore.signOutLocal(
+    expected: WorkOwner, cache: ResponseCache?, clearDrafts: () -> Unit, clearReads: suspend () -> Unit,
+    retireLocalData: () -> Unit = {},
+): NativeResult {
+    val profileId = expected.profileId
+    val historyId = authority.historyId(profileId)
+    val result = authority.retireAndClear(this, profileId, expected)
+    if (result !is NativeResult.Applied) return result
+    var failure: Exception? = result.cleanupError
+    suspend fun obligation(block: suspend () -> Unit) {
+        try { block() }
+        catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+        catch (error: Exception) {
+            val first = failure
+            if (first == null) failure = error else if (first !== error) first.addSuppressed(error)
+        }
+    }
+    val cleaned = authority.withRetirement(profileId, result.owner.generation) {
+        retireLocalData()
+        obligation { authority.withHistory { cache?.forget(profileId) } }
+        obligation { observations.clearAdmitted(profileId) }
+        obligation(clearReads)
+        obligation { clearDrafts() }
+        true
+    }
+    if (cleaned == null) obligation {
+        authority.withHistory { cache?.forgetRetiredHistory(profileId, historyId) }
+    }
+    return result.copy(cleanupError = failure, cleanupSuperseded = cleaned == null)
 }

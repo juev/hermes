@@ -89,16 +89,10 @@ aboutLibraries {
     }
 }
 
-// The Licenses screen reads the license of the app and, when the tailnet node is built in, the
-// licenses of its Go modules, which scripts/build-tailnet.sh writes next to the node.
 abstract class LegalAssetsTask : DefaultTask() {
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val license: RegularFileProperty
-
-    @get:InputFiles
-    @get:PathSensitive(PathSensitivity.NAME_ONLY)
-    abstract val tailnet: ConfigurableFileCollection
 
     @get:OutputDirectory
     abstract val outputDir: DirectoryProperty
@@ -110,7 +104,6 @@ abstract class LegalAssetsTask : DefaultTask() {
     fun copy() {
         fs.sync {
             from(license) { into("legal") }
-            from(tailnet) { into("legal") }
             into(outputDir)
         }
     }
@@ -118,8 +111,6 @@ abstract class LegalAssetsTask : DefaultTask() {
 
 val legalAssets = tasks.register<LegalAssetsTask>("legalAssets") {
     license.set(rootProject.layout.projectDirectory.file("LICENSE"))
-    // A tree, so a build without the node simply has no such file.
-    tailnet.from(fileTree("libs/licenses") { include("tailnet.json") })
 }
 
 androidComponents {
@@ -136,8 +127,6 @@ kotlin {
 }
 
 dependencies {
-    // The Tailscale node, built by scripts/build-tailnet.sh; the app runs without it.
-    implementation(fileTree("libs") { include("*.aar") })
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)

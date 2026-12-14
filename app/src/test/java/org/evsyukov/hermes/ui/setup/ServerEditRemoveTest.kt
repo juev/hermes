@@ -27,10 +27,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CompletableDeferred
 import org.evsyukov.hermes.R
-import org.evsyukov.hermes.data.server.ProxySettings
-import org.evsyukov.hermes.data.server.ProxyType
 import org.evsyukov.hermes.data.server.ServerProfile
-import org.evsyukov.hermes.tailnet.TailnetStatus
 import org.evsyukov.hermes.ui.theme.HermesTheme
 import org.junit.Rule
 import org.junit.Test
@@ -62,7 +59,6 @@ class ServerEditRemoveTest {
         id = id,
         name = name,
         baseUrl = "https://$id.example.org",
-        proxy = ProxySettings(ProxyType.NONE),
     )
 
     private val alpha = profile("alpha", "Alpha")
@@ -82,7 +78,6 @@ class ServerEditRemoveTest {
                     existing = existing,
                     draft = null,
                     servers = servers,
-                    tailnetStatus = TailnetStatus(available = false),
                     onCheck = onCheck,
                     onSave = onSave,
                     onDelete = onDelete,
@@ -211,7 +206,6 @@ class ServerEditRemoveTest {
                     existing = current,
                     draft = null,
                     servers = listOf(alpha, beta),
-                    tailnetStatus = TailnetStatus(available = false),
                     onCheck = { "" },
                     onSave = {},
                     onDelete = { deleted += it; true },
@@ -244,7 +238,6 @@ class ServerEditRemoveTest {
                     existing = current,
                     draft = null,
                     servers = listOf(alpha, beta),
-                    tailnetStatus = TailnetStatus(available = false),
                     onCheck = { "" },
                     onSave = {},
                     onDelete = { deleted += it; gate.await(); true },
@@ -309,7 +302,6 @@ class ServerEditRemoveTest {
                 HermesTheme {
                 ServerEditContent(
                     existing = alpha, draft = null, servers = listOf(alpha, beta),
-                    tailnetStatus = TailnetStatus(available = false),
                     onCheck = { "" }, onSave = {}, onSaved = {}, onBack = { backs++ },
                     onDelete = { captured ->
                         calls += captured

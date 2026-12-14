@@ -229,6 +229,36 @@ class ConnectionChatTest {
         withTimeout(5_000) { this@target.state.first { s -> s.connections.single().targets.any { it.name == name && it.state == state } } }
 
     @Test
+    fun `a new direct profile exchanges messages`() = exerciseDirectChat()
+
+    @Test
+    fun `a confirmed profile exchanges messages`() = exerciseDirectChat(afterUpgrade = true)
+
+    private fun exerciseDirectChat(afterUpgrade: Boolean = false) = runBlocking<Unit> {
+        if (afterUpgrade) {
+            val pending = home.copy(requiresDirectConfirmation = true)
+            store.save(pending)
+            assertThat(store.load().active?.url).isNull()
+            store.confirmDirect(pending)
+        }
+        home = checkNotNull(store.load().active)
+        gateway.pending = false
+        gateway.running = false
+        val chat = openChatFor("s2")
+        try {
+            chat.send("another message", emptyList())
+            assertThat(next("prompt.submit").string("text")).isEqualTo("another message")
+            gateway.send("message.start", "live2", "{}")
+            gateway.send("message.delta", "live2", """{"text":"reply"}""")
+            withTimeout(5_000) {
+                chat.state.first { state -> state.items.any { it is ChatItem.Assistant && it.text == "reply" } }
+            }
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
     fun `a card left open comes back when the chat opens, and the server moves its rows`() = runBlocking<Unit> {
         val chat = openChat()
         val card = chat.state.value.connections.single()
