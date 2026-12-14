@@ -210,6 +210,48 @@ class HistoryPagingTest {
     }
 
     @Test
+    fun `a late UID prefix leaves a gap until the intervening page lands`() = runBlocking<Unit> {
+        fun window(ids: IntRange) = ids.map { id ->
+            user(id.toLong(), id.toDouble(), "same").dropLast(1) + ""","message_uid":"m$id"}"""
+        }
+        server.dispatcher = Answers(page(window(101..150)), page(window(1..49)), page(window(1..150)))
+        val tail = api.recentHistory("s")
+        val late = api.recentHistory("s").including(tail)
+        assertThat(late.hasEarlier).isTrue()
+        assertThat(ids(late)).containsExactlyElementsIn((1L..49L).toList() + (101L..150L)).inOrder()
+        assertThat(tail.including(late).hasEarlier).isTrue()
+        val complete = api.history("s").including(late)
+        assertThat(ids(complete)).containsExactlyElementsIn(1L..150L).inOrder()
+    }
+
+    @Test
+    fun `a fully copied legacy tail needs no surviving physical id`() = runBlocking<Unit> {
+        val legacy = rows(50, first = 101L)
+        val display = (1..150).map { i ->
+            val id = if (i <= 100) i else i + 100
+            user(id.toLong(), i.toDouble(), "same").dropLast(1) + ""","message_uid":"m$i","compacted":${i <= 100}}"""
+        }
+        server.dispatcher = Answers(
+            page(legacy), page(display.takeLast(50)), page(display.subList(50, 101)),
+            page(display.take(51)).dropLast(1) + ""","pagination":{"has_more":false}}""",
+        )
+        val old = api.recentHistory("s")
+        val recent = api.recentHistory("s")
+        val complete = api.earlierHistory("s", api.earlierHistory("s", recent))
+        val repaired = complete.including(recent.including(old))
+        assertThat(ids(repaired)).containsExactlyElementsIn((1L..100L).toList() + (201L..250L)).inOrder()
+        assertThat(ids(old.including(repaired))).isEqualTo(ids(repaired))
+    }
+
+    @Test
+    fun `a full page with the first anchor can explicitly end history`() = runBlocking<Unit> {
+        server.dispatcher = Answers(page(rows(50)), page(rows(51)).dropLast(1) + ""","pagination":{"has_more":false}}""")
+        val page = api.earlierHistory("s", api.recentHistory("s"))
+        assertThat(page.hasEarlier).isFalse()
+        assertThat(ids(page)).isEqualTo((1L..50L).toList())
+    }
+
+    @Test
     fun `a previous page of another session is not joined`() = runBlocking<Unit> {
         val all = rows(120)
         server.dispatcher = Answers(

@@ -35,12 +35,16 @@ class ReconciliationScreenTest {
         compose.onNodeWithTag("chat-actions").performClick()
         compose.onNodeWithText(app.getString(R.string.chat_local_refresh)).performClick()
     }
-    @Test fun `history echo during a live reply renders one bubble per submission`() {
+    @Test fun `history echo during a live reply renders one bubble per submission`() = echoDuringReply(false)
+    @Test fun `history echo before acknowledgement keeps one pending prompt`() = echoDuringReply(true)
+
+    private fun echoDuringReply(ackLast: Boolean) {
         FirstHistoryReconciliationTest().withScreenController({
             it.seedIdentical()
             it.holdFirst = true
             it.captureAfterGate = true
             it.echoSubmission = true
+            it.ackLast = ackLast
             it.autoComplete = false
         }) { current, backend ->
             check(backend.firstEntered.await(10, TimeUnit.SECONDS))
@@ -52,7 +56,11 @@ class ReconciliationScreenTest {
             assertThat(current.state.value.storedHistory?.filterIsInstance<ChatItem.User>()?.map { it.rowId }).containsExactly(1L, 3L)
             show(current)
             compose.waitUntil(5_000) { compose.onAllNodes(hasText("partial")).fetchSemanticsNodes().isNotEmpty() }
-            compose.onAllNodes(hasText("more")).assertCountEquals(2)
+            try {
+                compose.onAllNodes(hasText("more")).assertCountEquals(2)
+            } finally {
+                backend.ackRelease.countDown()
+            }
             compose.onNodeWithText("partial").assertIsDisplayed()
             assertThat(current.state.value.observations.single().reconciled).isFalse()
             assertThat(backend.prompts.get()).isEqualTo(1)

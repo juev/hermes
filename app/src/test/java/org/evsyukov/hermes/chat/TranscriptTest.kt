@@ -30,6 +30,17 @@ class TranscriptTest {
     }
 
     @Test
+    fun `an already streamed progress block survives normalized whitespace`() {
+        val answer = play(
+            event("message.delta", """{"text":"one\ntwo"}"""),
+            event("message.interim", """{"text":"one two","already_streamed":true}"""),
+            event("message.complete", """{"text":"done"}"""),
+        ).single() as ChatItem.Assistant
+        assertThat(answer.parts.filterIsInstance<Part.Text>().map { it.text }).containsExactly("one\ntwo", "done").inOrder()
+        assertThat(answer.text).isEqualTo("done")
+    }
+
+    @Test
     fun `citations before emphasis keep heading and list separators`() {
         val marker = "\uE200cite\uE202turn4view0\uE201"
         val text = "# $marker**Title**\n\n- $marker*item*\n- More $marker**details**"
