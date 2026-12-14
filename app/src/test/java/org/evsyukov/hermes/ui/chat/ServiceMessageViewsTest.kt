@@ -26,6 +26,14 @@ class ServiceMessageViewsTest {
     private val actions = MessageActions({}, {}, {}, {}, {}, {}, { null })
 
     @Test
+    fun `a cron report hides a trailing citation ID`() {
+        val report = ChatItem.CronReport("c1", "daily", "Готово. \uE200cite\uE202turn2view1\uE201")
+        compose.setContent { HermesTheme { CronReportMessage(report) } }
+        waitFor("Готово")
+        compose.onNodeWithText("Готово.").assertExists()
+    }
+
+    @Test
     fun `a cron report shows the name of its job and its text without the prefix`() {
         compose.setContent { HermesTheme { CronReportMessage(ChatItem.CronReport("c1", "hermes-experiment", "Новых гипотез **нет**.")) } }
         waitFor("Новых гипотез")

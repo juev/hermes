@@ -20,8 +20,8 @@ import org.evsyukov.hermes.R
 import org.evsyukov.hermes.chat.ApprovalKind
 import org.evsyukov.hermes.chat.approvalOf
 import org.evsyukov.hermes.chat.connectionOf
+import org.evsyukov.hermes.chat.replyText
 import org.evsyukov.hermes.chat.summary
-import org.evsyukov.hermes.chat.stripMedia
 import org.evsyukov.hermes.data.remote.GatewayEvent
 import org.evsyukov.hermes.data.remote.ServerRequest
 import org.evsyukov.hermes.data.remote.bool
@@ -248,7 +248,7 @@ class TurnWatcher(
                 streamed.remove(live)
                 _running.update { it - live }
                 val failed = event.payload.string("status") == "error"
-                val shown = if (failed) event.payload.string("error") ?: context.getString(R.string.notify_model_error) else stripMedia(text).take(400)
+                val shown = if (failed) event.payload.string("error") ?: context.getString(R.string.notify_model_error) else replyText(text).take(400)
                 if (!failed && replyReady != null) {
                     if (showing(stored)) read(stored)
                     origin?.let(replyReady)

@@ -308,6 +308,7 @@ fun ChatScreen(
         },
     )
 
+    val localFiles = remember(state.observations) { state.observations.flatMap { it.files }.groupBy { it.userKey } }
     val actions = MessageActions(
         copy = { text -> scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Hermes", text))) } },
         share = { text -> context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), null)) },
@@ -328,6 +329,7 @@ fun ChatScreen(
         edit = { editing = it },
         openFile = openFile,
         loadFile = loadFile,
+        openLocal = openLocal,
     )
 
     Column(Modifier.fillMaxSize().background(colors.background).statusBarsPadding().imePadding()) {
@@ -353,7 +355,7 @@ fun ChatScreen(
         if (state.loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
 
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            if (displayedItems.isEmpty() && state.questions.isEmpty() && state.subagents.isEmpty() &&
+            if (reversed.isEmpty() && !state.awaitingAnswer && cardsOf[null].isNullOrEmpty() &&
                 !state.observationStorageError && !state.loading && !state.hasEarlier) {
                 // A suggestion would replace what was shared, so the quick actions stand in for them.
                 // A page of hidden rows is not an empty chat while earlier messages are loading.
@@ -388,7 +390,7 @@ fun ChatScreen(
                             is TranscriptRow.Subagent -> SubagentCardView(row.card)
                             is TranscriptRow.Message -> Column {
                                 when (val item = row.item) {
-                                is ChatItem.User -> UserBubble(item, last = item.key == lastUser, actions = actions)
+                                is ChatItem.User -> UserBubble(item, last = item.key == lastUser, actions = actions, files = localFiles[item.key].orEmpty())
                                 is ChatItem.CronReport -> CronReportMessage(item)
                                 is ChatItem.Command -> CommandCard(item)
                                 is ChatItem.Assistant -> AssistantMessage(

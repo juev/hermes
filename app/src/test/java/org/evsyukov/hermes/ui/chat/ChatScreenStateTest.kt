@@ -107,6 +107,18 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `a sent image stays a preview while waiting for the server`() {
+        val chat = chat(null)
+        val draft = ChatDraft()
+        compose.setContent { HermesTheme { Screen(chat, draft) } }
+        val image = java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP471AEAAPzAbLX/rGNAAAAAElFTkSuQmCC")
+        chat.send("Photo caption", listOf(LocalAttachment("photo.png", "image/png", image)))
+        compose.waitUntil(5_000) { compose.onAllNodes(hasText("Photo caption")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithContentDescription("photo.png").assertExists()
+        compose.onNodeWithText("photo.png").assertDoesNotExist()
+    }
+
+    @Test
     fun `the words, the files and the place in a chat survive a screen over it`() {
         val chat = runBlocking {
             gateway.connect()

@@ -54,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -76,7 +77,10 @@ import coil3.compose.AsyncImage
 import org.evsyukov.hermes.R
 import java.io.File
 import java.time.LocalDate
+import java.util.Base64
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import org.evsyukov.hermes.chat.Attachment
 import org.evsyukov.hermes.chat.ChatItem
 import org.evsyukov.hermes.chat.CommandState
@@ -84,10 +88,13 @@ import org.evsyukov.hermes.chat.ConnectionOp
 import org.evsyukov.hermes.chat.DayLabel
 import org.evsyukov.hermes.chat.Delivery
 import org.evsyukov.hermes.chat.Invocation
+import org.evsyukov.hermes.chat.LocalAttachment
+import org.evsyukov.hermes.chat.ObservationFile
 import org.evsyukov.hermes.chat.Part
 import org.evsyukov.hermes.chat.ToolRun
 import org.evsyukov.hermes.chat.formatDay
-import org.evsyukov.hermes.chat.stripMedia
+import org.evsyukov.hermes.chat.isSilentReply
+import org.evsyukov.hermes.chat.stripCitations
 import org.evsyukov.hermes.ui.common.MarkdownText
 import org.evsyukov.hermes.ui.common.keepLineBreaks
 import org.evsyukov.hermes.ui.theme.ChatTheme
@@ -103,18 +110,22 @@ class MessageActions(
     val openFile: (String) -> Unit,
     /** Downloads a file of the server for an inline picture; null while it cannot. */
     val loadFile: suspend (String) -> File?,
+    val openLocal: (LocalAttachment) -> Unit = {},
 )
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun UserBubble(item: ChatItem.User, last: Boolean, actions: MessageActions) {
+fun UserBubble(item: ChatItem.User, last: Boolean, actions: MessageActions, files: List<ObservationFile> = emptyList()) {
     val colors = ChatTheme.colors
     val haptics = LocalHapticFeedback.current
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(start = 48.dp, end = 16.dp, top = 8.dp, bottom = 8.dp), horizontalAlignment = Alignment.End) {
         if (item.attachments.isNotEmpty()) {
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                item.attachments.forEach { AttachmentThumb(it, actions) }
+                item.attachments.forEachIndexed { index, attachment ->
+                    val local = files.getOrNull(index)
+                    key(attachment.path, index, local) { AttachmentThumb(attachment, actions, local) }
+                }
             }
             Spacer(Modifier.size(6.dp))
         }
@@ -197,6 +208,7 @@ private fun InvocationChip(invocation: Invocation) {
 /** A cron report the server filed into the chat: on the side of the agent, under the name of the job. */
 @Composable
 fun CronReportMessage(item: ChatItem.CronReport) {
+    if (item.text.isSilentReply()) return
     val colors = ChatTheme.colors
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -204,7 +216,8 @@ fun CronReportMessage(item: ChatItem.CronReport) {
             Spacer(Modifier.width(6.dp))
             Text(item.job, color = colors.secondaryText, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        if (item.text.isNotBlank()) SelectionContainer { MarkdownText(keepLineBreaks(item.text), Modifier.fillMaxWidth().padding(vertical = 4.dp)) }
+        val text = remember(item.text) { stripCitations(item.text) }
+        if (text.isNotBlank()) SelectionContainer { MarkdownText(keepLineBreaks(text), Modifier.fillMaxWidth().padding(vertical = 4.dp)) }
     }
 }
 
@@ -236,8 +249,24 @@ fun CommandCard(item: ChatItem.Command) {
 }
 
 @Composable
-private fun AttachmentThumb(attachment: Attachment, actions: MessageActions) {
+private fun AttachmentThumb(attachment: Attachment, actions: MessageActions, local: ObservationFile?) {
     val colors = ChatTheme.colors
+    if (attachment.image && local != null && local.name == attachment.name && local.mime?.startsWith("image/") == true) {
+        val image by produceState<LocalAttachment?>(null, local) {
+            value = withContext(Dispatchers.Default) {
+                try {
+                    LocalAttachment(local.name, local.mime, Base64.getDecoder().decode(local.base64))
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+            }
+        }
+        AsyncImage(
+            image?.bytes, attachment.name, contentScale = ContentScale.Crop,
+            modifier = Modifier.size(96.dp).clip(RoundedCornerShape(14.dp)).clickable(enabled = image != null) { image?.let(actions.openLocal) },
+        )
+        return
+    }
     val onServer = attachment.path.startsWith("/") || attachment.path.contains('/')
     if (attachment.image && onServer) {
         val file by produceState<File?>(null, attachment.path) { value = actions.loadFile(attachment.path) }
@@ -284,11 +313,11 @@ fun AssistantMessage(
         if (item.parts.isEmpty() && item.streaming) {
             TypingDot(status)
         }
-        val blocks = blocksOf(item.parts)
+        val blocks = remember(item.parts) { blocksOf(item.parts) }
         blocks.forEachIndexed { index, block ->
             when (block) {
                 is Block.Text -> {
-                    val text = stripMedia(block.text)
+                    val text = block.text
                     if (text.isNotBlank()) SelectionContainer { MarkdownText(keepLineBreaks(text), Modifier.fillMaxWidth().padding(vertical = 4.dp)) }
                 }
                 is Block.Work -> WorkLine(block, streaming = item.streaming && index == blocks.lastIndex, showReasoning = showReasoning)
@@ -315,12 +344,17 @@ fun AssistantMessage(
             }
         }
         if (item.interrupted) Text(stringResource(R.string.chat_stopped), color = colors.faintText, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
-        if (!item.streaming && item.text.isNotBlank()) ActionBar(item, last, actions)
+        if (!item.streaming) {
+            val text = remember(blocks) {
+                blocks.filterIsInstance<Block.Text>().map { it.text }.filter { it.isNotBlank() }.joinToString("\n\n")
+            }
+            if (text.isNotBlank()) ActionBar(text, last, actions)
+        }
     }
 }
 
 @Composable
-private fun ActionBar(item: ChatItem.Assistant, last: Boolean, actions: MessageActions) {
+private fun ActionBar(text: String, last: Boolean, actions: MessageActions) {
     val tint = ChatTheme.colors.secondaryText
     var copied by remember { mutableStateOf(false) }
     LaunchedEffect(copied) {
@@ -331,11 +365,11 @@ private fun ActionBar(item: ChatItem.Assistant, last: Boolean, actions: MessageA
     }
     Row(Modifier.padding(top = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         SmallAction(if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy, stringResource(R.string.common_copy), tint) {
-            actions.copy(stripMedia(item.text))
+            actions.copy(text)
             copied = true
         }
-        SmallAction(Icons.AutoMirrored.Outlined.VolumeUp, stringResource(R.string.chat_read_aloud), tint) { actions.speak(stripMedia(item.text)) }
-        SmallAction(Icons.Outlined.Share, stringResource(R.string.common_share), tint) { actions.share(stripMedia(item.text)) }
+        SmallAction(Icons.AutoMirrored.Outlined.VolumeUp, stringResource(R.string.chat_read_aloud), tint) { actions.speak(text) }
+        SmallAction(Icons.Outlined.Share, stringResource(R.string.common_share), tint) { actions.share(text) }
         val regenerate = actions.regenerate
         if (last && regenerate != null) SmallAction(Icons.Outlined.Refresh, stringResource(R.string.chat_regenerate), tint, regenerate)
     }

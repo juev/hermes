@@ -2,6 +2,7 @@ package org.evsyukov.hermes.ui.chat
 
 import org.evsyukov.hermes.chat.Part
 import org.evsyukov.hermes.chat.ToolRun
+import org.evsyukov.hermes.chat.replyText
 
 /** The words of an answer and the work it did between them, as the desktop app shows a turn. */
 internal sealed interface Block {
@@ -26,7 +27,7 @@ internal fun blocksOf(parts: List<Part>): List<Block> {
         if (part is Part.Text) {
             if (work.isNotEmpty()) blocks += Block.Work(work)
             work = mutableListOf()
-            blocks += Block.Text(part.text)
+            blocks += Block.Text(replyText(part.text))
         } else {
             work += part
         }

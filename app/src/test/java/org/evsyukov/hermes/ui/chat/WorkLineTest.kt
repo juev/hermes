@@ -3,6 +3,7 @@ package org.evsyukov.hermes.ui.chat
 import android.app.Application
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -30,6 +31,21 @@ class WorkLineTest {
 
     private fun show(vararg parts: Part) = compose.setContent {
         HermesTheme { AssistantMessage(ChatItem.Assistant("a1", parts.toList(), streaming = false), last = false, showReasoning = false, status = null, actions = actions) }
+    }
+
+    @Test
+    fun `silent completion keeps tool history without reply actions`() {
+        show(call("c1", "terminal"), Part.Text("[SILENT]"))
+        compose.onNodeWithText("1 tool run", substring = true).assertExists()
+        compose.onNodeWithContentDescription("Read aloud").assertDoesNotExist()
+        compose.onNodeWithText("[SILENT]").assertDoesNotExist()
+    }
+
+    @Test
+    fun `a reply hides grouped citation IDs without losing the following link`() {
+        show(Part.Text("Цена. \uE200cite\uE202turn1view0\uE202turn1view4\uE201 [Источник](https://example.org)"))
+        waitFor("Источник")
+        compose.onNodeWithText("Цена. Источник").assertExists()
     }
 
     @Test
