@@ -204,6 +204,11 @@ class DraftNavigationTest {
         acquireContainer()
         // A profile left in the shared synthetic DataStore must not become this case's fallback.
         runBlocking { container.servers.clearSyntheticServers() }
+        return resume(profile)
+    }
+
+    internal fun resume(profile: ServerProfile): MainViewModel {
+        acquireContainer()
         connect(profile)
         return MainViewModel(container).also { model ->
             vm = model

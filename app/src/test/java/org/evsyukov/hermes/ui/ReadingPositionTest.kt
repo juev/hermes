@@ -1,0 +1,96 @@
+package org.evsyukov.hermes.ui
+
+import android.app.Application
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.google.common.truth.Truth.assertThat
+import org.evsyukov.hermes.data.server.ServerProfile
+import org.evsyukov.hermes.data.settings.Settings
+import org.evsyukov.hermes.ui.chat.ChatScreen
+import org.evsyukov.hermes.ui.theme.HermesTheme
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [36], qualifiers = "w411dp-h891dp", application = Application::class)
+class ReadingPositionTest {
+    @get:Rule val compose = createComposeRule()
+
+    private fun history(count: Int) = (1..count).joinToString(",", """{"session_id":"s1","messages":[""", "]}") { id ->
+        val role = if (id % 2 == 0) "assistant" else "user"
+        val text = if (id == 21) "Reading here " + "long message ".repeat(15) else "Message $id"
+        """{"id":$id,"role":"$role","content":"$text","timestamp":$id}"""
+    }
+
+    @Test fun `reopen the same visible message and offset after new replies and a cold start`() {
+        var active by mutableStateOf<MainViewModel?>(null)
+        compose.setContent {
+            val vm = active ?: return@setContent
+            val chat by vm.chat.collectAsState()
+            val controller = chat ?: return@setContent
+            val draft = vm.draftOf(controller) ?: return@setContent
+            HermesTheme {
+                ChatScreen(controller, Settings(), "Home", true, {}, {}, {}, { null }, { error("not opened") },
+                    {}, vm::chatShown, draft)
+            }
+        }
+        val list = compose.onNodeWithTag("transcript")
+        fun offset(): Float {
+            val row = compose.onNodeWithText("Reading here", substring = true).assertIsDisplayed()
+            return list.fetchSemanticsNode().boundsInRoot.bottom - row.fetchSemanticsNode().boundsInRoot.top
+        }
+        fun open(vm: MainViewModel, count: Int) {
+            // Both the sidebar and the notification intent enter openChat with the stored id.
+            compose.runOnIdle { active = vm; vm.openChat("s1") }
+            compose.waitUntil(10_000) {
+                vm.chat.value?.state?.value?.let { it.storedHistory?.size == count && !it.loading } == true
+            }
+            compose.waitForIdle()
+        }
+        val cold = DraftNavigationTest()
+        cold.runFixture {
+            val server = cold.server
+            val profile = ServerProfile("reader", "Home", server.http.url("/").toString())
+            val first = DraftNavigationTest()
+            first.resetSharedServers = {} // Leave the same account on disk for the next app instance.
+            var expected = 0f
+            first.runFixture {
+                server.messages = history(40)
+                val vm = first.start(profile)
+                open(vm, 40)
+                compose.onNodeWithText("Message 40", substring = true).assertIsDisplayed()
+                list.performScrollToIndex(19)
+                val before = offset()
+                list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 73f) }
+                compose.waitForIdle()
+                expected = offset()
+                assertThat(expected).isNotEqualTo(before)
+                compose.runOnIdle { vm.newChat() }
+                compose.waitForIdle()
+                server.messages = history(44)
+                open(vm, 44)
+                assertThat(offset()).isEqualTo(expected)
+                compose.runOnIdle { active = null }
+                compose.waitForIdle()
+            }
+            // New app container, draft memory, controller and Room connection, same stored profile.
+            server.messages = history(48)
+            open(cold.resume(profile), 48)
+            assertThat(offset()).isEqualTo(expected)
+            compose.runOnIdle { active = null }
+            compose.waitForIdle()
+        }
+    }
+}
