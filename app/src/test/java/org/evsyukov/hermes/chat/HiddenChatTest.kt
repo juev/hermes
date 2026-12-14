@@ -489,6 +489,8 @@ class HiddenChatTest {
     @Test
     fun `2000 hidden deltas rebuild nothing and publish nothing, and the return publishes all of them once`() = runBlocking<Unit> {
         val chat = openMidTurn()
+        // The visible prefix can precede adoption, which can still flush buffered text.
+        awaitLoad(chat)
         chat.setVisible(false)
         val published = chat.state.value
         val working = chat.working.items
