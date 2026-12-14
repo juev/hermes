@@ -53,9 +53,22 @@ class ReadingPositionTest {
         }
         fun open(vm: MainViewModel, count: Int) {
             // Both the sidebar and the notification intent enter openChat with the stored id.
-            compose.runOnIdle { active = vm; vm.openChat("s1") }
-            compose.waitUntil(10_000) {
-                vm.chat.value?.state?.value?.let { it.storedHistory?.size == count && !it.loading } == true
+            compose.runOnIdle {
+                active = vm
+                vm.openChat("s1")
+                check(checkNotNull(vm.chat.value).state.value.storedId == "s1")
+            }
+            // HTTP history is visible before a live socket joins. Wait for the requested last row.
+            val chat = checkNotNull(vm.chat.value)
+            try {
+                compose.waitUntil(10_000) {
+                    val state = chat.state.value
+                    (state.storedHistory ?: state.items).lastOrNull()?.key == "a$count"
+                }
+            } catch (failure: AssertionError) {
+                val state = chat.state.value
+                throw AssertionError("Waiting for $count: current=${vm.chat.value === chat}, " +
+                    "items=${state.items.size}, stored=${state.storedHistory?.size}, loading=${state.loading}, error=${state.error}", failure)
             }
             compose.waitForIdle()
         }
@@ -64,7 +77,6 @@ class ReadingPositionTest {
             val server = cold.server
             val profile = ServerProfile("reader", "Home", server.http.url("/").toString())
             val first = DraftNavigationTest()
-            first.resetSharedServers = {} // Leave the same account on disk for the next app instance.
             var expected = 0f
             first.runFixture {
                 server.messages = history(40)
@@ -84,6 +96,7 @@ class ReadingPositionTest {
                 assertThat(offset()).isEqualTo(expected)
                 compose.runOnIdle { active = null }
                 compose.waitForIdle()
+                first.resetSharedServers = {} // Only hand off a successful fixture to the next app.
             }
             // New app container, draft memory, controller and Room connection, same stored profile.
             server.messages = history(48)
