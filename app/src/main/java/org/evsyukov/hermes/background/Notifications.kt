@@ -55,7 +55,7 @@ class Notifications(private val context: Context, private val enabled: () -> Boo
     }
 
     fun answer(chatId: String, title: String, reply: String, error: Boolean) {
-        val text = plainText(reply)
+        val text = if (error) plainText(reply) else reply
         val notification = NotificationCompat.Builder(context, ANSWERS)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title.ifBlank { "Hermes" })
@@ -115,8 +115,7 @@ class Notifications(private val context: Context, private val enabled: () -> Boo
         return PendingIntent.getBroadcast(context, (requestId + choice).hashCode(), intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
-    fun activity(chatId: String, title: String, reply: String) {
-        val text = plainText(reply)
+    fun activity(chatId: String, title: String, text: String) {
         val notification = NotificationCompat.Builder(context, ACTIVITY)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title.ifBlank { "Hermes" })
