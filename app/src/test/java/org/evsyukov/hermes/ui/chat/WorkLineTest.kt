@@ -33,6 +33,13 @@ class WorkLineTest {
     }
 
     @Test
+    fun `a reply hides grouped citation IDs without losing the following link`() {
+        show(Part.Text("Цена. \uE200cite\uE202turn1view0\uE202turn1view4\uE201 [Источник](https://example.org)"))
+        waitFor("Источник")
+        compose.onNodeWithText("Цена. Источник").assertExists()
+    }
+
+    @Test
     fun `a turn with a call and a reasoning shows one line and keeps the reasoning until it is opened`() {
         show(Part.Reasoning("Сначала посмотрю каталог"), call("c1", "terminal"), Part.Text("В каталоге три файла."))
         waitFor("В каталоге три файла")
