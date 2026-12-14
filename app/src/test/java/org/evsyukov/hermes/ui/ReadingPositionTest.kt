@@ -1,6 +1,7 @@
 package org.evsyukov.hermes.ui
 
 import android.app.Application
+import android.os.Looper
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -21,6 +22,7 @@ import org.evsyukov.hermes.ui.theme.HermesTheme
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(AndroidJUnit4::class)
@@ -51,28 +53,32 @@ class ReadingPositionTest {
             val row = compose.onNodeWithText("Reading here", substring = true).assertIsDisplayed()
             return list.fetchSemanticsNode().boundsInRoot.bottom - row.fetchSemanticsNode().boundsInRoot.top
         }
-        fun open(vm: MainViewModel, count: Int) {
+        val cold = DraftNavigationTest()
+        fun open(fixture: DraftNavigationTest, vm: MainViewModel, count: Int) {
             // Both the sidebar and the notification intent enter openChat with the stored id.
-            compose.runOnIdle {
-                active = vm
+            fixture.onMain {
                 vm.openChat("s1")
-                check(checkNotNull(vm.chat.value).state.value.storedId == "s1")
+                val opened = checkNotNull(vm.chat.value)
+                check(opened.state.value.storedId == "s1")
+                vm.chatShown(opened, true)
             }
+            compose.runOnIdle { active = vm }
             // HTTP history is visible before a live socket joins. Wait for the requested last row.
             val chat = checkNotNull(vm.chat.value)
             try {
                 compose.waitUntil(10_000) {
+                    shadowOf(Looper.getMainLooper()).idle()
                     val state = chat.state.value
                     (state.storedHistory ?: state.items).lastOrNull()?.key == "a$count"
                 }
-            } catch (failure: AssertionError) {
+            } catch (failure: Throwable) {
                 val state = chat.state.value
                 throw AssertionError("Waiting for $count: current=${vm.chat.value === chat}, " +
-                    "items=${state.items.size}, stored=${state.storedHistory?.size}, loading=${state.loading}, error=${state.error}", failure)
+                    "items=${state.items.size}, stored=${state.storedHistory?.size}, loading=${state.loading}, " +
+                    "last=${state.items.lastOrNull()?.key}, requests=${cold.server.requests.map { it.url.encodedPath }}", failure)
             }
             compose.waitForIdle()
         }
-        val cold = DraftNavigationTest()
         cold.runFixture {
             val server = cold.server
             val profile = ServerProfile("reader", "Home", server.http.url("/").toString())
@@ -81,7 +87,7 @@ class ReadingPositionTest {
             first.runFixture {
                 server.messages = history(40)
                 val vm = first.start(profile)
-                open(vm, 40)
+                open(first, vm, 40)
                 compose.onNodeWithText("Message 40", substring = true).assertIsDisplayed()
                 list.performScrollToIndex(19)
                 val before = offset()
@@ -92,7 +98,7 @@ class ReadingPositionTest {
                 compose.runOnIdle { vm.newChat() }
                 compose.waitForIdle()
                 server.messages = history(44)
-                open(vm, 44)
+                open(first, vm, 44)
                 assertThat(offset()).isEqualTo(expected)
                 compose.runOnIdle { active = null }
                 compose.waitForIdle()
@@ -100,7 +106,7 @@ class ReadingPositionTest {
             }
             // New app container, draft memory, controller and Room connection, same stored profile.
             server.messages = history(48)
-            open(cold.resume(profile), 48)
+            open(cold, cold.resume(profile), 48)
             assertThat(offset()).isEqualTo(expected)
             compose.runOnIdle { active = null }
             compose.waitForIdle()
