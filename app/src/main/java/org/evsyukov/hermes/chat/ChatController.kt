@@ -5,6 +5,7 @@ import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -38,6 +39,7 @@ import org.evsyukov.hermes.AppStrings
 import org.evsyukov.hermes.R
 import org.evsyukov.hermes.TIMING_TAG
 import org.evsyukov.hermes.background.TurnHold
+import org.evsyukov.hermes.data.cache.ReadingPosition
 import org.evsyukov.hermes.data.remote.GatewayEvent
 import org.evsyukov.hermes.data.remote.GatewayChannel
 import org.evsyukov.hermes.data.remote.HistoryPage
@@ -94,6 +96,8 @@ data class ChatState(
     val observationStorageError: Boolean = false,
     /** Successful explicit history reads, including when a newer live turn prevented replacement. */
     val historyRefresh: Long = 0,
+    /** A successful retry must wake the screen even when the same history was returned. */
+    val readingReady: Boolean = false,
     /** The server may hold rows older than the ones shown; the screen offers them, at the top. */
     val hasEarlier: Boolean = false,
     /** An earlier page is on its way; a second ask waits for it instead of starting another. */
@@ -180,6 +184,7 @@ class ChatController(
     private val _state = MutableStateFlow(
         ChatState(
             storedId = storedId,
+            readingReady = storedId == null,
             // Kept from an earlier visit: shown at once, answered only once this chat's join confirms them.
             questions = questionMemory.cards(storedId.orEmpty()).map { it.copy(confirmed = false) },
         ),
@@ -197,6 +202,45 @@ class ChatController(
         return Work(owner, _state.value.storedId, eligibleTransport, inheritedTicket ?: session.observations.capture(owner.profileId, session.observationServer, _state.value.storedId.orEmpty()), publicObservationProducer, if (showStoredHistory) current.items else null)
     }
     private val initialWork = captureWork(initialOwner)
+
+    @Volatile private var readingPlace = storedId?.let { session.ReadingPlace(initialOwner, it) }
+    @Volatile internal var readingPosition: ReadingPosition? = null
+        private set
+    @Volatile private var retryPosition = false
+    internal var capturePosition: (() -> Unit)? = null
+
+    private suspend fun loadPosition() {
+        val place = readingPlace ?: return
+        if (_state.value.readingReady) return
+        val saved = try { place.read() }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) {
+            edit { it.copy(error = strings.get(R.string.chat_local_unsaved)) }
+            return
+        }
+        if (place === readingPlace && place.current()) {
+            readingPosition = saved
+            edit(flush = false) { it.copy(readingReady = true) }
+        }
+    }
+
+    internal fun rememberPosition(id: String, position: ReadingPosition?) {
+        val place = readingPlace ?: return
+        if (closed || !_state.value.readingReady || place.id != id || !place.current()) return
+        if (position == readingPosition && !retryPosition) return
+        readingPosition = position
+        retryPosition = false
+        // Enter the history mutex in UI order, even if the next controller opens immediately.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try { place.save(position) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) {
+                if (position == readingPosition) retryPosition = true
+                publish(place.owner) { edit { it.copy(error = strings.get(R.string.chat_local_unsaved)) } }
+            }
+        }
+    }
+
     internal val initialWorkOwner: WorkOwner get() = initialWork.owner
 
 
@@ -684,6 +728,9 @@ class ChatController(
     private fun recordContinuation(job: Job) { observedcontinuationProducers?.add(job) }
 
     fun close() {
+        // Navigation closes the controller before Compose disposes the old list, possibly mid-fling.
+        capturePosition?.invoke()
+        capturePosition = null
         val snapshotOwner = liveOwner ?: lastLoadOwner ?: initialWork.owner
         publish(snapshotOwner) { synchronized(lock) { flushStreamed(); observationBook.refreshItems(_state.value.items); stageObservations(); persistObservations() } }
         closed = true
@@ -843,6 +890,7 @@ class ChatController(
             }
         }
         val historyScope = session.historyScope(owner, id)
+        loadPosition()
         val saved = try { session.savedHistory(owner, id) }
         catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { null }
@@ -1124,7 +1172,7 @@ class ChatController(
      */
     private fun captureLiveProof(origin: WorkOwner, event: GatewayEvent) {
         val tail = _state.value.items.lastOrNull() as? ChatItem.Assistant ?: return
-        if (!tail.key.startsWith("live") || tail.streaming || observationBook.held(tail.key)) return
+        if (!tail.key.startsWith("live") || tail.streaming) return
         val live = liveId ?: return
         val remote = liveRemoteProfile ?: return
         if (event.transport == 0L || event.sessionId != live || event.transport != joinedOn) return
@@ -1132,6 +1180,11 @@ class ChatController(
         val finalRow = proof.finalRow ?: return
         val text = proof.text ?: return
         if (!proof.valid) return
+        // The receipt can anchor reading without changing the list key or retiring a local copy.
+        if (text.isNotBlank() && tail.text == text.trim()) {
+            edit { it.copy(items = it.items.dropLast(1) + tail.copy(alternateRowIds = listOf(finalRow))) }
+        }
+        if (observationBook.held(tail.key)) return
         liveProofs[tail.key] = LiveProof(origin, live, event.transport, remote, tail.key, proof.rows, finalRow, text)
     }
 
@@ -1537,6 +1590,9 @@ class ChatController(
         // connection is not such a connection.
         if (!stillCurrent || (!current && socket.connections.value != generation)) rejoinPending.set(Work(joinAnswer.owner, stored, socket.transport.value, operation().observationTicket))
         val storedId = result.string("stored_session_id") ?: stored
+        if (storedId != null && readingPlace == null) {
+            readingPlace = session.ReadingPlace(joinAnswer.owner, storedId)
+        }
         val info = result["info"] as? JsonObject
         val serverRunning = joinAnswer.running == true
         // A join may have been asked before the user sent a message, or after the message entered
@@ -2051,7 +2107,10 @@ class ChatController(
                 rpc("session.undo", buildJsonObject { put("session_id", live); put("intent", "retry") })
                 earlierEpoch.incrementAndGet()
                 if (origin.chat != null && historyScope != null) withContext(NonCancellable) {
-                    session.undoHistory(origin.owner, origin.chat, rowId, users.getOrNull(anchor)?.rowId, localPrompts, historyScope)
+                    session.undoHistory(origin.owner, origin.chat, rowId, users.getOrNull(anchor)?.rowId, localPrompts, historyScope) { next ->
+                        val previous = readingPlace
+                        if (previous?.scope == historyScope && previous.owner == origin.owner) readingPlace = next
+                    }
                 }
                 val index = current.items.indexOfLast { it is ChatItem.User }
                 val kept = if (index >= 0) current.items.subList(0, index) else current.items

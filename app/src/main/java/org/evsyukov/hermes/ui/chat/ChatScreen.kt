@@ -61,6 +61,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -98,6 +99,7 @@ import org.evsyukov.hermes.R
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.ChatItem
@@ -106,6 +108,7 @@ import org.evsyukov.hermes.chat.Part
 import org.evsyukov.hermes.chat.QuestionState
 import org.evsyukov.hermes.chat.TranscriptRow
 import org.evsyukov.hermes.chat.transcriptRows
+import org.evsyukov.hermes.data.cache.ReadingPosition
 import org.evsyukov.hermes.data.remote.ModelChoices
 import org.evsyukov.hermes.data.remote.SessionUsage
 import org.evsyukov.hermes.data.settings.Settings
@@ -140,7 +143,7 @@ fun ChatScreen(
 ) {
     // Below STARTED — the app in the background — the screen takes no new state; it takes the
     // latest when it comes back, not every step in between.
-    val state by controller.state.collectAsStateWithLifecycle()
+    val state by androidx.compose.runtime.key(controller) { controller.state.collectAsStateWithLifecycle() }
     // The chat works on its transcript only while this screen is up in an app in front; a screen
     // over it or another chat disposes this one, and the chat stops as well.
     LifecycleStartEffect(controller) {
@@ -175,15 +178,19 @@ fun ChatScreen(
 
     // The list is laid out from the bottom: a chat opens at its end, and a growing answer or the
     // keyboard keeps the last message in view without scrolling by hand.
-    // The place in the chat comes from its draft, so a screen over the chat brings the reader back to it.
-    val listState = remember(controller) { LazyListState(draft.scrollIndex, draft.scrollOffset) }
+    // Only an unsaved chat has no stable message address yet.
+    val listState = remember(controller) {
+        if (state.storedId == null) LazyListState(draft.scrollIndex, draft.scrollOffset) else LazyListState()
+    }
     DisposableEffect(controller) {
         onDispose {
+            controller.capturePosition?.invoke()
+            controller.capturePosition = null
             draft.scrollIndex = listState.firstVisibleItemIndex
             draft.scrollOffset = listState.firstVisibleItemScrollOffset
         }
     }
-    val atBottom by remember { derivedStateOf { !listState.canScrollBackward } }
+    val atBottom by remember(controller) { derivedStateOf { !listState.canScrollBackward } }
     // The rows are reversed with their day separators, so a separator stays above the messages of its day.
     val storedHistory = state.storedHistory
     val displayedItems = if (storedHistory == null) state.items else {
@@ -203,13 +210,6 @@ fun ChatScreen(
     // at the edge, so a position read after that layout is the kept row, not where the reader was.
     val atEnd: Boolean by remember(controller) { derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 } }
     val wasAtEnd = atEnd
-    val shownRows = state.items.size + state.questions.size + state.subagents.size
-    LaunchedEffect(controller, shownRows) {
-        val seen = draft.shownItems
-        draft.shownItems = shownRows
-        if (seen == shownRows) return@LaunchedEffect
-        if (wasAtEnd || state.items.lastOrNull() is ChatItem.User) listState.scrollToItem(0)
-    }
 
     val threshold = with(LocalDensity.current) { 96.dp.toPx() }
     val pull = remember(controller) {
@@ -290,6 +290,77 @@ fun ChatScreen(
     // The rows before the transcript in the list: the waiting reply and the cards no answer holds.
     val leading = (if (state.awaitingAnswer) 1 else 0) + cardsOf[null].orEmpty().size +
         (if (state.observationStorageError) 1 else 0)
+    val shownRows = reversed.size + leading
+    val chatId = state.storedId
+    // The visible row may have no server ID, or share one with another copy.
+    var screenPosition by remember(controller, chatId) { mutableStateOf<Pair<String, Int>?>(null) }
+    LaunchedEffect(controller, chatId, state.readingReady, reversed, leading) {
+        controller.capturePosition = null
+        if (reversed.isEmpty() || !state.readingReady) return@LaunchedEffect
+        val seen = draft.shownItems
+        draft.shownItems = shownRows
+        val saved = controller.readingPosition
+        val last = displayedItems.lastOrNull()
+        val localPrompt = (last as? ChatItem.User)?.takeIf { it.rowId == null }?.key
+        val sent = localPrompt != null && localPrompt != draft.lastLocalPrompt && seen >= 0
+        draft.lastLocalPrompt = localPrompt
+        var pending = false
+        if (!listState.isScrollInProgress) {
+            val position = screenPosition?.let { (key, offset) ->
+                val index = reversed.indexOfFirst { rowKey(it) == key }
+                if (index >= 0) index to offset else null
+            } ?: saved?.let { reversed.readingIndex(it) to it.offset }
+            if (position != null && !sent) {
+                val (index, offset) = position
+                pending = index < 0
+                if (!pending) {
+                    val target = leading + index
+                    val key = rowKey(reversed[index])
+                    fun anchor() = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target && it.key == key }
+                    // The saved offset can scroll past a Markdown placeholder before its text is measured.
+                    if (anchor() == null) listState.scrollToItem(target)
+                    snapshotFlow { listState.isScrollInProgress || (anchor()?.size ?: 0) > offset }.first { it }
+                    if (!listState.isScrollInProgress && anchor()?.offset != -offset) {
+                        listState.scrollToItem(target, offset)
+                        pending = anchor()?.offset != -offset
+                    }
+                }
+            } else if (sent || wasAtEnd && seen != shownRows) listState.scrollToItem(0)
+        }
+        if (chatId == null) return@LaunchedEffect
+        fun capture() {
+            val layout = listState.layoutInfo
+            if (pending || layout.visibleItemsInfo.isEmpty()) return
+            if (!listState.canScrollBackward) {
+                screenPosition = null
+                controller.rememberPosition(chatId, null)
+                return
+            }
+            for (row in layout.visibleItemsInfo) {
+                if (row.index < listState.firstVisibleItemIndex) continue
+                val entry = reversed.getOrNull(row.index - leading) ?: continue
+                val listKey = rowKey(entry)
+                if (listKey != row.key) continue
+                if (row.index == listState.firstVisibleItemIndex) screenPosition = listKey to -row.offset
+                val item = (entry as? TranscriptRow.Message)?.item ?: continue
+                val key = when {
+                    ReadingPosition.storedKey.matches(item.key) -> item.key
+                    item is ChatItem.Assistant && item.key.startsWith("live") && !item.streaming -> {
+                        val id = item.alternateRowIds.singleOrNull() ?: continue
+                        "a$id"
+                    }
+                    else -> continue
+                }
+                controller.rememberPosition(chatId, ReadingPosition(key, -row.offset))
+                return
+            }
+        }
+        controller.capturePosition = ::capture
+        // A partial page isn't a move to the end. Wait for backfill or a deliberate scroll.
+        snapshotFlow { if (listState.isScrollInProgress) null else listState.layoutInfo }.collect { layout ->
+            if (layout == null) pending = false else capture()
+        }
+    }
     val waitingAt = reversed.indexOfFirst { it is TranscriptRow.Ask && it.card.state == QuestionState.PENDING }.let { if (it < 0) -1 else leading + it }
     // A card settled by its own button gets shorter: its end, with how it ended, stays in view rather
     // than slipping under the edge of the list.
@@ -655,6 +726,17 @@ private fun EmptyChat(serverName: String, suggestions: Boolean, onSuggestion: (S
                     .clickable { onSuggestion(suggestion) }.padding(horizontal = 14.dp, vertical = 10.dp).width(280.dp),
             )
         }
+    }
+}
+
+internal fun List<TranscriptRow>.readingIndex(saved: ReadingPosition): Int {
+    val exact = indexOfFirst { (it as? TranscriptRow.Message)?.item?.key == saved.key }
+    if (exact >= 0 || !saved.key.startsWith('a')) return exact
+    val id = saved.key.drop(1).toLong()
+    // In the reversed list a retained live copy precedes the folded server answer.
+    return indexOfLast { row ->
+        val item = (row as? TranscriptRow.Message)?.item
+        item is ChatItem.Assistant && id in item.alternateRowIds
     }
 }
 

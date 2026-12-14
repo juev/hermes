@@ -63,6 +63,10 @@ class ObservationEvidenceTest {
     @Test fun `wrong remote profile page cannot correlate identical row IDs`() { assertThat(matched(book(), profile = "other")).isFalse() }
     @Test fun `wrong user ID receipt does not bind by nearest event`() { assertThat(matched(book(receipt = completion(user = 9)))).isFalse() }
     @Test fun `conflicting receipts prevent retirement`() { assertThat(matched(book(extra = completion(listOf(10, 11, 12), final = 12)))).isFalse() }
+    @Test fun `one row cannot identify both the prompt and its answer`() {
+        val receipt = completion(ids = listOf(10), final = 10)
+        assertThat(ObservationBook.parseProof(origin, receipt)?.valid).isNotEqualTo(true)
+    }
     @Test fun `malformed duplicate receipt rows prevent retirement`() { assertThat(matched(book(receipt = completion(listOf(10, 10, 11))))).isFalse() }
     @Test fun `queued ACK does not authorize row correlation`() { assertThat(matched(book(binding = ack(status = "queued")))).isFalse() }
     @Test fun `redirected ACK does not authorize row correlation`() { assertThat(matched(book(binding = ack(status = "redirected")))).isFalse() }

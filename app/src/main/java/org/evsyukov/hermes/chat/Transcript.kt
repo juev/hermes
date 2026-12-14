@@ -115,6 +115,8 @@ sealed interface ChatItem {
         val error: String? = null,
         val interrupted: Boolean = false,
         override val time: Double? = null,
+        // Server rows represented by this bubble but not by its Compose key (live or folded).
+        @kotlinx.serialization.Transient val alternateRowIds: List<Long> = emptyList(),
     ) : ChatItem {
         /** The answer without tools and reasoning: what copying and reading aloud take. */
         val text: String get() = parts.filterIsInstance<Part.Text>().joinToString("\n\n") { it.text }.trim()
@@ -327,7 +329,11 @@ fun transcriptOf(messages: List<StoredMessage>): List<ChatItem> {
                     if (m.text.isNotBlank()) parts += Part.Text(m.text)
                     m.toolCalls.forEach { call -> parts += Part.Tool(ToolRun(call.id, call.name, argumentContext(call.arguments), call.arguments, done = true)) }
                     // A turn spans several stored rows and keeps the time of the first of them.
-                    current = ChatItem.Assistant(current?.key ?: "a${m.rowId}", parts, streaming = false, time = current?.time ?: time)
+                    val previous = current
+                    current = ChatItem.Assistant(
+                        previous?.key ?: "a${m.rowId}", parts, streaming = false, time = previous?.time ?: time,
+                        alternateRowIds = if (previous == null) emptyList() else previous.alternateRowIds + m.rowId,
+                    )
                 }
             }
             "tool" -> {

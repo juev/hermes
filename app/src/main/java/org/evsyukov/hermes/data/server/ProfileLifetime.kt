@@ -66,10 +66,17 @@ class ProfileLifetime private constructor(private val backing: Any) {
     internal suspend fun <T> withHistory(block: suspend () -> T): T = historyGate.withLock { block() }
 
     // A request made before an undo or deletion cannot restore the retired rows.
-    private val historyVersions = ConcurrentHashMap<Pair<String, String>, Long>()
-    internal fun historyVersion(profile: String, key: String) = historyVersions[profile to key] ?: 0L
-    internal fun invalidateHistory(profile: String, key: String) {
-        historyVersions[profile to key] = historyVersion(profile, key) + 1
+    private data class HistoryVersion(val revision: Long = 0L, val lastDelete: Long = 0L)
+    private val historyVersions = ConcurrentHashMap<Pair<String, String>, HistoryVersion>()
+    internal fun historyVersion(profile: String, key: String) = historyVersions[profile to key]?.revision ?: 0L
+
+    // Under historyGate, an undo supersedes reads, but only another DELETE supersedes a DELETE.
+    internal fun invalidateHistory(profile: String, key: String, deleting: Long? = null): Boolean {
+        val previous = historyVersions[profile to key] ?: HistoryVersion()
+        if (deleting != null && deleting !in previous.lastDelete..previous.revision) return false
+        val next = previous.revision + 1
+        historyVersions[profile to key] = HistoryVersion(next, if (deleting == null) previous.lastDelete else next)
+        return true
     }
 
     private var next = 0L

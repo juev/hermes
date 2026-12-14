@@ -18,6 +18,7 @@ import org.evsyukov.hermes.data.auth.CallbackResult
 import org.evsyukov.hermes.data.auth.LoopbackReceiver
 import org.evsyukov.hermes.data.auth.PkceRequest
 import org.evsyukov.hermes.data.auth.authorizeUrl
+import org.evsyukov.hermes.data.cache.ReadingPosition
 import org.evsyukov.hermes.data.cache.ResponseCache
 import org.evsyukov.hermes.data.remote.AdminApi
 import org.evsyukov.hermes.data.remote.CachedReads
@@ -106,8 +107,36 @@ class ServerSession(
     internal fun currentHistory(owner: WorkOwner, id: String, page: HistoryPage) =
         page.requestScope == null || page.requestScope == historyScope(owner, id)
 
+    // A failed final write must outlive its controller. Only retry under the same history gate and scope.
+    private val pendingPositions = mutableMapOf<String, Pair<String, ReadingPosition?>>()
+
+    internal inner class ReadingPlace(val owner: WorkOwner, val id: String) {
+        val scope = historyScope(owner, id)
+        private val key = scope.substringAfter(':')
+        fun current() = keepsLocalData && holds(owner) && !revoked(owner) && scope == historyScope(owner, id)
+
+        suspend fun read(): ReadingPosition? = authority.withHistory {
+            if (!current()) return@withHistory null
+            val pending = pendingPositions[key]
+            if (pending?.first != scope) return@withHistory cache?.position(profile.id, key)
+            write(pending.second)
+            pending.second
+        }
+
+        suspend fun save(position: ReadingPosition?) = authority.withHistory {
+            if (current()) write(position)
+        }
+
+        private suspend fun write(position: ReadingPosition?) {
+            pendingPositions[key] = scope to position
+            cache?.savePosition(profile.id, key, position)
+            pendingPositions.remove(key)
+        }
+    }
+
     internal suspend fun undoHistory(
         owner: WorkOwner, id: String, rowId: Long?, anchor: Long?, localPrompts: List<String>, scope: String,
+        onInvalidated: (ReadingPlace) -> Unit,
     ) {
         if (cache == null || owner.profileId != profile.id) return
         // A stalled observation journal holds the auth gate. Undo only needs the history lock.
@@ -115,6 +144,8 @@ class ServerSession(
             if (!holds(owner) || scope != historyScope(owner, id)) return@withHistory
             val key = historyPrefix(owner) + id
             authority.invalidateHistory(profile.id, key)
+            pendingPositions.remove(key)
+            onInvalidated(ReadingPlace(owner, id))
             val (header, saved) = cache.saved(profile.id, key) ?: return@withHistory
             val at = saved.rows.indexOfLast { it.role == "user" && !it.hidden }
             val user = saved.rows.getOrNull(at) ?: return@withHistory
@@ -187,9 +218,10 @@ class ServerSession(
     // An acknowledged DELETE still owns the old snapshot even after a same-account login.
     internal suspend fun forgetHistory(owner: WorkOwner, scope: String) = authority.withHistory {
         val key = scope.substringAfter(':')
-        if (owner.profileId == profile.id && scope == "${authority.historyVersion(profile.id, key)}:$key") {
-            authority.invalidateHistory(profile.id, key)
-            cache?.drop(profile.id, key)
+        val version = scope.substringBefore(':').toLong()
+        if (owner.profileId == profile.id && authority.invalidateHistory(profile.id, key, deleting = version)) {
+            pendingPositions.remove(key)
+            cache?.dropHistory(profile.id, key)
         }
     }
 
