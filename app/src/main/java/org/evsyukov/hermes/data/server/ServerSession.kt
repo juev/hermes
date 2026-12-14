@@ -204,8 +204,8 @@ class ServerSession(
     // An acknowledged DELETE still owns the old snapshot even after a same-account login.
     internal suspend fun forgetHistory(owner: WorkOwner, scope: String) = authority.withHistory {
         val key = scope.substringAfter(':')
-        if (owner.profileId == profile.id && scope == "${authority.historyVersion(profile.id, key)}:$key") {
-            authority.invalidateHistory(profile.id, key)
+        val version = scope.substringBefore(':').toLong()
+        if (owner.profileId == profile.id && authority.invalidateHistory(profile.id, key, deleting = version)) {
             cache?.dropHistory(profile.id, key)
         }
     }

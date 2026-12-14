@@ -279,6 +279,22 @@ class FastHistoryTest {
     }
 
     @Test
+    fun `a failed reading anchor write is retried on reopen instead of restoring stale data`() = runBlocking<Unit> {
+        val session = session(null)
+        val owner = session.owner()
+        val place = session.ReadingPlace(owner, "s1")
+        val latest = ReadingPosition("u21", 37)
+        place.save(ReadingPosition("u3", 5))
+        val sql = db.openHelper.writableDatabase
+        sql.execSQL("CREATE TRIGGER fail_write BEFORE INSERT ON parts BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        try {
+            assertThat(runCatching { place.save(latest) }.exceptionOrNull()).isNotNull()
+        } finally { sql.execSQL("DROP TRIGGER fail_write") }
+        assertThat(session.ReadingPlace(owner, "s1").read()).isEqualTo(latest)
+        assertThat(cache.position(PROFILE, place.scope.substringAfter(':'))).isEqualTo(latest)
+    }
+
+    @Test
     fun `a successful edit retires only the undone turn on disk`() = runBlocking<Unit> {
         val gateway = RestGateway()
         val chat = open(serve(PagedChat(4)), gateway)

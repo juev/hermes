@@ -210,7 +210,6 @@ fun ChatScreen(
     // at the edge, so a position read after that layout is the kept row, not where the reader was.
     val atEnd: Boolean by remember(controller) { derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0 } }
     val wasAtEnd = atEnd
-    val shownRows = displayedItems.size + state.questions.size + state.subagents.size
 
     val threshold = with(LocalDensity.current) { 96.dp.toPx() }
     val pull = remember(controller) {
@@ -291,6 +290,7 @@ fun ChatScreen(
     // The rows before the transcript in the list: the waiting reply and the cards no answer holds.
     val leading = (if (state.awaitingAnswer) 1 else 0) + cardsOf[null].orEmpty().size +
         (if (state.observationStorageError) 1 else 0)
+    val shownRows = reversed.size + leading
     val chatId = state.storedId
     LaunchedEffect(controller, chatId, reversed, leading) {
         controller.capturePosition = null
