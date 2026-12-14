@@ -292,6 +292,8 @@ fun ChatScreen(
         (if (state.observationStorageError) 1 else 0)
     val shownRows = reversed.size + leading
     val chatId = state.storedId
+    // Two copies can share a server ID. Only this open list knows which one the reader chose.
+    var liveReadingKey by remember(controller, chatId) { mutableStateOf<String?>(null) }
     LaunchedEffect(controller, chatId, state.readingReady, reversed, leading) {
         controller.capturePosition = null
         if (reversed.isEmpty() || !state.readingReady) return@LaunchedEffect
@@ -305,7 +307,8 @@ fun ChatScreen(
         var pending = false
         if (!listState.isScrollInProgress) {
             if (saved != null && !sent) {
-                val index = reversed.readingIndex(saved)
+                val live = liveReadingKey?.let { key -> reversed.indexOfFirst { rowKey(it) == key } } ?: -1
+                val index = if (live >= 0) live else reversed.readingIndex(saved)
                 pending = index < 0
                 if (!pending) {
                     val target = leading + index
@@ -326,6 +329,7 @@ fun ChatScreen(
             val layout = listState.layoutInfo
             if (pending || layout.visibleItemsInfo.isEmpty()) return
             if (!listState.canScrollBackward) {
+                liveReadingKey = null
                 controller.rememberPosition(chatId, null)
                 return
             }
@@ -341,6 +345,7 @@ fun ChatScreen(
                     }
                     else -> continue
                 }
+                liveReadingKey = item.key.takeIf { it != key }
                 controller.rememberPosition(chatId, ReadingPosition(key, -row.offset))
                 return
             }
