@@ -99,6 +99,7 @@ import org.evsyukov.hermes.R
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.ChatItem
@@ -312,10 +313,14 @@ fun ChatScreen(
                 pending = index < 0
                 if (!pending) {
                     val target = leading + index
-                    val visible = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target }
-                    if (visible == null || visible.key != rowKey(reversed[index]) || visible.offset != -saved.offset) {
+                    val key = rowKey(reversed[index])
+                    fun anchor() = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target && it.key == key }
+                    // The saved offset can scroll past a Markdown placeholder before its text is measured.
+                    if (anchor() == null) listState.scrollToItem(target)
+                    snapshotFlow { listState.isScrollInProgress || (anchor()?.size ?: 0) > saved.offset }.first { it }
+                    if (!listState.isScrollInProgress && anchor()?.offset != -saved.offset) {
                         listState.scrollToItem(target, saved.offset)
-                        pending = listState.layoutInfo.visibleItemsInfo.none { it.index == target && it.offset == -saved.offset }
+                        pending = anchor()?.offset != -saved.offset
                     }
                 }
             } else if (sent || wasAtEnd && seen != shownRows) listState.scrollToItem(0)
