@@ -14,6 +14,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -130,10 +131,11 @@ class ReadingPositionTest {
                 assertThat(index("a4")).isGreaterThan(0)
                 if (readStored) list.performScrollToIndex(index("a4"))
             }
-            val text = compose.onNodeWithText("Long reply", substring = true)
+            val answers = compose.onAllNodesWithText("Long reply", substring = true)
+            fun visibleAnswer() = answers.fetchSemanticsNodes().indices.map { answers[it] }.singleOrNull { it.isDisplayed() }
             fun offset(): Float {
-                compose.waitUntil(10_000) { text.isDisplayed() }
-                text.assertIsDisplayed()
+                compose.waitUntil(10_000) { visibleAnswer() != null }
+                val text = checkNotNull(visibleAnswer()).assertIsDisplayed()
                 return list.fetchSemanticsNode().boundsInRoot.bottom - text.fetchSemanticsNode().positionInRoot.y
             }
             val before = offset()
