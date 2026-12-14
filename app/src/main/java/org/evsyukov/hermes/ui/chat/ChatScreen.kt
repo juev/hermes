@@ -292,9 +292,9 @@ fun ChatScreen(
         (if (state.observationStorageError) 1 else 0)
     val shownRows = reversed.size + leading
     val chatId = state.storedId
-    LaunchedEffect(controller, chatId, reversed, leading) {
+    LaunchedEffect(controller, chatId, state.readingReady, reversed, leading) {
         controller.capturePosition = null
-        if (reversed.isEmpty()) return@LaunchedEffect
+        if (reversed.isEmpty() || !state.readingReady) return@LaunchedEffect
         val seen = draft.shownItems
         draft.shownItems = shownRows
         val saved = controller.readingPosition

@@ -96,6 +96,8 @@ data class ChatState(
     val observationStorageError: Boolean = false,
     /** Successful explicit history reads, including when a newer live turn prevented replacement. */
     val historyRefresh: Long = 0,
+    /** A successful retry must wake the screen even when the same history was returned. */
+    val readingReady: Boolean = false,
     /** The server may hold rows older than the ones shown; the screen offers them, at the top. */
     val hasEarlier: Boolean = false,
     /** An earlier page is on its way; a second ask waits for it instead of starting another. */
@@ -182,6 +184,7 @@ class ChatController(
     private val _state = MutableStateFlow(
         ChatState(
             storedId = storedId,
+            readingReady = storedId == null,
             // Kept from an earlier visit: shown at once, answered only once this chat's join confirms them.
             questions = questionMemory.cards(storedId.orEmpty()).map { it.copy(confirmed = false) },
         ),
@@ -203,13 +206,12 @@ class ChatController(
     @Volatile private var readingPlace = storedId?.let { session.ReadingPlace(initialOwner, it) }
     @Volatile internal var readingPosition: ReadingPosition? = null
         private set
-    @Volatile private var positionLoaded = false
     @Volatile private var retryPosition = false
     internal var capturePosition: (() -> Unit)? = null
 
     private suspend fun loadPosition() {
         val place = readingPlace ?: return
-        if (positionLoaded) return
+        if (_state.value.readingReady) return
         val saved = try { place.read() }
         catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) {
@@ -218,13 +220,13 @@ class ChatController(
         }
         if (place === readingPlace && place.current()) {
             readingPosition = saved
-            positionLoaded = true
+            edit(flush = false) { it.copy(readingReady = true) }
         }
     }
 
     internal fun rememberPosition(id: String, position: ReadingPosition?) {
         val place = readingPlace ?: return
-        if (closed || !positionLoaded || place.id != id || !place.current()) return
+        if (closed || !_state.value.readingReady || place.id != id || !place.current()) return
         if (position == readingPosition && !retryPosition) return
         readingPosition = position
         retryPosition = false
@@ -1585,7 +1587,6 @@ class ChatController(
         val storedId = result.string("stored_session_id") ?: stored
         if (storedId != null && readingPlace == null) {
             readingPlace = session.ReadingPlace(joinAnswer.owner, storedId)
-            positionLoaded = true
         }
         val info = result["info"] as? JsonObject
         val serverRunning = joinAnswer.running == true
