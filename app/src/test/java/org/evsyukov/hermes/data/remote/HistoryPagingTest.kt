@@ -20,6 +20,7 @@ import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
 import okhttp3.OkHttpClient
 import org.evsyukov.hermes.AppStrings
+import org.evsyukov.hermes.chat.transcriptOf
 import org.evsyukov.hermes.data.cache.CacheDatabase
 import org.evsyukov.hermes.data.cache.ResponseCache
 import org.evsyukov.hermes.data.remote.FakeHistory.Companion.answer
@@ -63,6 +64,21 @@ class HistoryPagingTest {
     @After
     fun tearDown() {
         server.close()
+    }
+
+    @Test
+    fun `compression copies keep their place without conflating identical sends or receipts`() = runBlocking<Unit> {
+        fun prompt(id: Int, uid: String) =
+            """{"id":$id,"message_uid":"$uid","role":"user","content":"same","timestamp":1}"""
+        fun reply(id: Int, uid: String) =
+            """{"id":$id,"message_uid":"$uid","role":"assistant","content":"ok","timestamp":$id}"""
+        history.rows["s"] = listOf(prompt(1, "first"), reply(2, "first-reply"), prompt(3, "second"), reply(4, "second-reply"))
+        val saved = api.recentHistory("s")
+        history.rows["s"] = listOf(prompt(5, "first"), reply(6, "second-reply"), user(7, 7.0, "same"), user(8, 8.0, "same"))
+        val merged = api.recentHistory("s").including(saved)
+
+        assertThat(transcriptOf(merged.rows).map { it.key }).containsExactly("u5", "a2", "u3", "a6", "u7", "u8").inOrder()
+        assertThat(merged.receiptRows.map { it.rowId }).containsExactly(5L, 6L, 7L, 8L).inOrder()
     }
 
     /** [count] alternating user and assistant rows from [first], a second apart, oldest first. */

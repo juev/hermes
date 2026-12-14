@@ -56,6 +56,8 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
     @Volatile
     var rows: List<String> = (1..total).map(::row)
 
+    var displayRows: List<String>? = null
+
     /** Every history request as it came, path and query. */
     val requests = CopyOnWriteArrayList<String>()
 
@@ -110,9 +112,11 @@ internal class PagedChat(val total: Int, private val id: String = "s1") : Dispat
         failure?.let { code -> return MockResponse.Builder().code(code).body("""{"detail": "boom"}""").build() }
         val limit = url.queryParameter("limit")?.toInt() ?: 500
         val offset = url.queryParameter("offset")?.toInt() ?: 0
-        val latest = rows
+        val display = displayRows?.takeIf { url.queryParameter("include_compacted") == "true" }
+        val latest = display ?: rows
         val page = if (url.queryParameter("order") == "latest") latest.reversed().drop(offset).take(limit).reversed() else latest.drop(offset).take(limit)
-        return json("""{"session_id": "$id", "profile": "synthetic", "messages": [${page.joinToString(",")}]}""")
+        val paging = if (display == null) "" else """, "pagination":{"has_more":${offset + page.size < latest.size}}"""
+        return json("""{"session_id": "$id", "profile": "synthetic", "messages": [${page.joinToString(",")}]$paging}""")
     }
 
     private fun json(body: String) = MockResponse.Builder().addHeader("Content-Type", "application/json").body(body).build()
@@ -215,6 +219,36 @@ class FastHistoryTest {
         val reopened = open(server)
         val offline = withTimeout(10_000) { reopened.state.first { !it.loading && it.error != null } }
         assertThat(offline.items.map { it.key }).containsExactlyElementsIn(keys).inOrder()
+    }
+
+    @Test
+    fun `a saved pre UID thread recovers the display order and images after two compressions even offline`() = runBlocking<Unit> {
+        val backend = PagedChat(60)
+        val server = serve(backend)
+        val session = session(server)
+        val owner = session.owner()
+        val api = session.chatFor(owner)
+        fun prompt(id: Int) = """{"id":$id,"role":"user","content":"photo\n@image:sample.png","timestamp":1}"""
+        fun reply(id: Int) = """{"id":$id,"role":"assistant","content":"done","timestamp":$id}"""
+        val summary = """{"id":63,"role":"assistant","display_kind":"hidden","_compressed_summary":true,"content":"summary"}"""
+        backend.rows = listOf(prompt(1)) + (2..59).map(backend::row) + listOf(reply(60), prompt(61), reply(62), summary, prompt(64), reply(65))
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        session.retainHistory(owner, ticket, "s1", api.history("s1"))
+        fun String.identified(uid: Int, compacted: Int) = dropLast(1) + ""","message_uid":"msg-$uid","compacted":$compacted}"""
+        backend.rows = listOf(prompt(64).identified(1, 0), summary.identified(63, 0), reply(65).identified(60, 0))
+        backend.displayRows = backend.rows.take(1) + (2..59).map { backend.row(it).identified(it, 1) } + backend.rows.drop(1)
+        val chat = open(server)
+        chat.settled()
+        val state = withTimeout(10_000) { chat.state.first { !it.loading && !it.earlierLoading } }
+        val expected = listOf("u64") + (2..59).map { if (it % 2 == 1) "u$it" else "a$it" } + "a65"
+        assertThat(state.items.map { it.key }).containsExactlyElementsIn(expected).inOrder()
+        assertThat((state.items.first() as ChatItem.User).attachments.single().path).isEqualTo("sample.png")
+        chats.remove(chat)
+        chat.close()
+        backend.failure = 503
+        cache.clear()
+        val offline = open(server).settled()
+        assertThat(offline.items).isEqualTo(state.items)
     }
 
     @Test
