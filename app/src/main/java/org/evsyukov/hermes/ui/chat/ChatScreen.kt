@@ -182,8 +182,13 @@ fun ChatScreen(
     val listState = remember(controller) {
         if (state.storedId == null) LazyListState(draft.scrollIndex, draft.scrollOffset) else LazyListState()
     }
+    fun tracePosition(phase: String) {
+        val rows = listState.layoutInfo.visibleItemsInfo.map { "${it.index}:${it.offset}/${it.size}" }
+        println("RP178 $phase first=${listState.firstVisibleItemIndex}:${listState.firstVisibleItemScrollOffset} rows=$rows")
+    }
     DisposableEffect(controller) {
         onDispose {
+            tracePosition("dispose")
             controller.capturePosition?.invoke()
             controller.capturePosition = null
             draft.scrollIndex = listState.firstVisibleItemIndex
@@ -310,6 +315,7 @@ fun ChatScreen(
                 val index = reversed.indexOfFirst { rowKey(it) == key }
                 if (index >= 0) index to offset else null
             } ?: saved?.let { reversed.readingIndex(it) to it.offset }
+            tracePosition("effect leading=$leading target=$position savedOffset=${saved?.offset}")
             if (position != null && !sent) {
                 val (index, offset) = position
                 pending = index < 0
@@ -330,6 +336,7 @@ fun ChatScreen(
         if (chatId == null) return@LaunchedEffect
         fun capture() {
             val layout = listState.layoutInfo
+            tracePosition("capture leading=$leading pending=$pending")
             if (pending || layout.visibleItemsInfo.isEmpty()) return
             if (!listState.canScrollBackward) {
                 screenPosition = null
