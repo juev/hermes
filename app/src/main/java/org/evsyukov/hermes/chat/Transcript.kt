@@ -144,18 +144,26 @@ fun splitUserText(text: String): Pair<String, List<Attachment>> {
     val appended = if (cut == null) emptyList() else text.substring(cut).lines().filter { it.trim().startsWith("@image:") }
     val attachments = mutableListOf<Attachment>()
     val lines = written.trimEnd().lines().filter { it.trim() !in IMAGE_PLACEHOLDERS }
-    // Native image hints form a trailing block, not arbitrary paths embedded in prose.
-    val refs = lines.asReversed().asSequence().map { NATIVE_IMAGE.matchEntire(it)?.groupValues?.get(1) }
-        .takeWhile { it != null && "/../" !in it && "/./" !in it && it.substringAfterLast('.').lowercase() in IMAGE_EXT }
-        .map { "@image:$it" }.toList().asReversed()
-    val kept = (lines.dropLast(refs.size) + refs + appended).filter { line ->
+    val hints = nativeImages(lines)
+    val kept = (lines.dropLast(hints.size) + appended).filter { line ->
         val match = ATTACHMENT_LINE.matchEntire(line.trim()) ?: return@filter true
         val path = match.groupValues[2].trim()
         val name = path.substringAfterLast('/')
         attachments += Attachment(path, name, match.groupValues[1] == "image" || name.substringAfterLast('.').lowercase() in IMAGE_EXT)
         false
     }
-    return kept.joinToString("\n").trim() to attachments.distinctBy { it.path }
+    return kept.joinToString("\n").trim() to (attachments + hints).distinctBy { it.path }
+}
+
+// Accept only a complete block separated from the caption by a blank line.
+private fun nativeImages(lines: List<String>): List<Attachment> {
+    val separator = lines.indexOfLast { it.isEmpty() }
+    if (separator < 0) return emptyList()
+    return lines.drop(separator + 1).map { line ->
+        val path = NATIVE_IMAGE.matchEntire(line)?.groupValues?.get(1) ?: return emptyList()
+        if ("/../" in path || "/./" in path || path.substringAfterLast('.').lowercase() !in IMAGE_EXT) return emptyList()
+        Attachment(path, path.substringAfterLast('/'), image = true)
+    }
 }
 
 // What the server writes into a user message it builds itself, as in its own describer of
@@ -253,7 +261,10 @@ fun mediaPaths(text: String): List<String> = MEDIA_INLINE.findAll(text)
 internal fun String.isSilentReply(): Boolean = isBlank() || trim() == "[SILENT]"
 
 /** Visible answer text; files from `MEDIA:` lines have their own cards. */
-fun replyText(text: String): String = if (text.isSilentReply()) "" else stripCitations(text.replace(MEDIA_LINE, "")).trim()
+fun replyText(text: String): String {
+    val prose = stripCitations(text.replace(MEDIA_LINE, "")).trim()
+    return if (prose.isSilentReply()) "" else prose
+}
 
 private val CONTEXT_KEYS = listOf("command", "query", "url", "path", "file_path", "pattern", "name", "action", "goal", "task", "question")
 

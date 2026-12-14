@@ -40,8 +40,8 @@ class TranscriptTest {
     @Test
     fun `a quoted hint or an unrelated path is not a native attachment`() {
         val dir = "/profile/cache/documents/native-inputs/${"a".repeat(64)}"
-        for (text in listOf("[Image attached at: /other/photo.png]", "[Image attached at: $dir/../photo.png]",
-            "[Image attached at: $dir/photo.png]\nExample", "[Image attached at: $dir/notes.txt]")) {
+        for (text in listOf("Caption\n\n[Image attached at: /other/photo.png]", "Caption\n\n[Image attached at: $dir/../photo.png]",
+            "[Image attached at: $dir/photo.png]\nExample", "Caption\n\n[Image attached at: $dir/notes.txt]")) {
             assertThat(splitUserText(text)).isEqualTo(text to emptyList<Attachment>())
         }
     }

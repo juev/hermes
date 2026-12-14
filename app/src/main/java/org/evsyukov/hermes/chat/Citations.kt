@@ -30,7 +30,9 @@ internal fun stripCitations(text: String): String {
         when {
             literal < literals.size && match.range.first in literals[literal] -> match.value
             previous == null || previous.isWhitespace() || next == null || next.isWhitespace() -> ""
-            // Never glue Markdown tokens together (for example, turning a link into an image).
+            // Keep emphasis tight, but do not join code spans or turn a link into an image.
+            next in "*_~" && previous != next -> ""
+            previous in "*_~" && !match.value.startsWith(' ') -> ""
             next in ".,;:!?)]" && (previous.isLetterOrDigit() || match.value.startsWith(' ')) -> ""
             else -> " "
         }
