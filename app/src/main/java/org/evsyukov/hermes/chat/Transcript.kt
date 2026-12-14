@@ -38,7 +38,7 @@ data class ToolRun(
 @Serializable
 sealed interface Part {
     @Serializable
-    data class Text(val text: String) : Part
+    data class Text(val text: String, val interim: Boolean = false) : Part
     @Serializable
     data class Reasoning(val text: String) : Part
     @Serializable
@@ -80,13 +80,15 @@ sealed interface ChatItem {
          */
         val delivery: Delivery = Delivery.SENT,
         override val time: Double? = null,
+        val submissionId: String? = null,
     ) : ChatItem {
         /**
          * The message as it goes again under [key]: regenerate sends what the server got, with the
          * skills it invoked; an edit sends the [replacement] alone.
          */
         fun rewritten(replacement: String?, key: String): User =
-            if (replacement == null) copy(key = key) else copy(key = key, text = replacement, sent = replacement, invocation = null, quote = null)
+            if (replacement == null) copy(key = key, submissionId = null)
+            else copy(key = key, text = replacement, sent = replacement, invocation = null, quote = null, submissionId = null)
     }
 
     /** The report of a cron job the server filed into the chat that scheduled the job. */
@@ -119,7 +121,7 @@ sealed interface ChatItem {
         @kotlinx.serialization.Transient val alternateRowIds: List<Long> = emptyList(),
     ) : ChatItem {
         /** The answer without tools and reasoning: what copying and reading aloud take. */
-        val text: String get() = parts.filterIsInstance<Part.Text>().joinToString("\n\n") { it.text }.trim()
+        val text: String get() = parts.filterIsInstance<Part.Text>().filterNot { it.interim }.joinToString("\n\n") { it.text }.trim()
         val media: List<String> get() = mediaPaths(text)
     }
 }
@@ -289,7 +291,9 @@ fun transcriptOf(messages: List<StoredMessage>): List<ChatItem> {
         current?.let { items += it }
         current = null
     }
+    val seen = hashSetOf<String>()
     for (m in messages) {
+        if (m.uid != null && !seen.add(m.identity)) continue
         if (m.hidden) continue
         // The parser gives 0.0 to a row the server wrote without a time.
         val time = m.timestamp.takeIf { it != 0.0 }
@@ -311,7 +315,7 @@ fun transcriptOf(messages: List<StoredMessage>): List<ChatItem> {
                 val (text, attachments) = splitUserText(written)
                 items += ChatItem.User(
                     "u${m.rowId}", text, attachments + m.images.map { Attachment(it, "image", true) }, m.rowId,
-                    quote = quote, invocation = invocation?.first, sent = body, time = time,
+                    quote = quote, invocation = invocation?.first, sent = body, time = time, submissionId = m.submissionId,
                 )
             }
             "assistant" -> {
@@ -319,13 +323,14 @@ fun transcriptOf(messages: List<StoredMessage>): List<ChatItem> {
                 // channel keeps reasoning and tools out of the transcript, so the work between them no
                 // longer draws a line, and the row of the second one starts a block of its own the way
                 // a user row starts a turn.
-                val addsWork = m.reasoning?.isNotBlank() == true || m.toolCalls.isNotEmpty()
+                val addsWork = m.reasoning?.isNotBlank() == true || m.toolCalls.isNotEmpty() || m.commentary.isNotEmpty()
                 if (m.text.isNotBlank() && !addsWork && current?.parts?.lastOrNull() is Part.Text) {
                     flush()
                     current = ChatItem.Assistant("a${m.rowId}", listOf(Part.Text(m.text)), streaming = false, time = time)
                 } else {
                     val parts = (current?.parts ?: emptyList()).toMutableList()
                     m.reasoning?.takeIf { it.isNotBlank() }?.let { parts += Part.Reasoning(it) }
+                    m.commentary.forEach { parts += Part.Text(it, interim = true) }
                     if (m.text.isNotBlank()) parts += Part.Text(m.text)
                     m.toolCalls.forEach { call -> parts += Part.Tool(ToolRun(call.id, call.name, argumentContext(call.arguments), call.arguments, done = true)) }
                     // A turn spans several stored rows and keeps the time of the first of them.
@@ -366,7 +371,14 @@ fun reduce(items: List<ChatItem>, event: GatewayEvent, keyOf: () -> String, now:
         "message.interim" -> {
             val text = payload.string("text").orEmpty()
             val streamed = payload["already_streamed"]?.let { (it as? JsonPrimitive)?.content == "true" } ?: false
-            if (streamed || text.isBlank()) items else updateOpen(openAnswer(items, keyOf, now)) { it + Part.Text(text) }
+            if (text.isBlank()) items else updateOpen(openAnswer(items, keyOf, now)) { parts ->
+                val tail = parts.lastOrNull() as? Part.Text
+                when {
+                    !streamed -> parts + Part.Text(text, interim = true)
+                    tail != null && tail.text.trim() == text.trim() -> parts.dropLast(1) + tail.copy(interim = true)
+                    else -> parts
+                }
+            }
         }
         "reasoning.delta" -> {
             val text = payload.string("text") ?: return items
@@ -420,10 +432,11 @@ fun reduce(items: List<ChatItem>, event: GatewayEvent, keyOf: () -> String, now:
             var parts = last.parts.map { if (it is Part.Tool && !it.run.done) Part.Tool(it.run.copy(done = true)) else it }
             // The final text replaces what streamed, which may lack the rendering the server applied at the end.
             if (final != null) {
-                val streamed = parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
+                val output = parts.filterIsInstance<Part.Text>().filterNot { it.interim }
+                val streamed = output.joinToString("") { it.text }
                 if (streamed.trim() != final.trim()) {
-                    val lastText = parts.indexOfLast { it is Part.Text }
-                    parts = if (lastText >= 0 && parts.count { it is Part.Text } == 1) {
+                    val lastText = parts.indexOfLast { it is Part.Text && !it.interim }
+                    parts = if (lastText >= 0 && output.size == 1) {
                         parts.toMutableList().also { it[lastText] = Part.Text(final) }
                     } else if (streamed.isBlank()) {
                         parts + Part.Text(final)
@@ -456,7 +469,7 @@ fun resumeTurn(items: List<ChatItem>, streamed: String, keyOf: () -> String, now
     val last = items.lastOrNull()
     if (last is ChatItem.Assistant && last.streaming && !updateStreaming) return items
     val tail = last as? ChatItem.Assistant
-    val stored = tail?.parts?.filterIsInstance<Part.Text>()?.joinToString("") { it.text }.orEmpty()
+    val stored = tail?.parts?.filterIsInstance<Part.Text>()?.filterNot { it.interim }?.joinToString("") { it.text }.orEmpty()
     // A turn writes one message at a time and the stored answer is the previous one when the running
     // message has not been written down yet: text that does not continue it opens a block of its own,
     // as the stored rows of the channel keep the messages apart.
@@ -483,7 +496,7 @@ private fun updateOpen(items: List<ChatItem>, change: (List<Part>) -> List<Part>
 
 private fun appendPart(parts: List<Part>, text: String, grow: (String) -> Part): List<Part> {
     val last = parts.lastOrNull()
-    return if (last is Part.Text) parts.dropLast(1) + grow(last.text) else parts + Part.Text(text)
+    return if (last is Part.Text && !last.interim) parts.dropLast(1) + grow(last.text) else parts + Part.Text(text)
 }
 
 /**

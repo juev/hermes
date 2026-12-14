@@ -103,6 +103,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.ChatItem
+import org.evsyukov.hermes.chat.Delivery
 import org.evsyukov.hermes.chat.LocalAttachment
 import org.evsyukov.hermes.chat.Part
 import org.evsyukov.hermes.chat.QuestionState
@@ -196,7 +197,12 @@ fun ChatScreen(
     val displayedItems = if (storedHistory == null) state.items else {
         val storedKeys = storedHistory.mapTo(HashSet()) { it.key }
         val working = state.items.associateBy { it.key }
-        storedHistory.map { working[it.key] ?: it } + state.items.filterNot { it.key in storedKeys }
+        // A server echo can arrive before the completion receipt. Keep the local evidence intact.
+        val submissions = storedHistory.mapNotNullTo(HashSet()) { (it as? ChatItem.User)?.submissionId }
+        storedHistory.map { working[it.key] ?: it } + state.items.filterNot {
+            it.key in storedKeys || it is ChatItem.User && it.rowId == null && it.delivery == Delivery.SENT &&
+                it.submissionId != null && it.submissionId in submissions
+        }
     }
     val reversed = remember(displayedItems, state.questions, state.subagents) {
         transcriptRows(displayedItems, questions = state.questions, subagents = state.subagents).asReversed()

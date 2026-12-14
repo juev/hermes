@@ -282,7 +282,14 @@ a reconnect whose previous join answer never arrived.
   newest 50 rows independently of live attachment and keeps that page for offline use. The reader
   can ask for earlier pages; a one-row overlap verifies the boundary by stored row ID and rejects
   pages from a changed transcript instead of stitching across a gap. An offset is not a cursor:
-  if the boundary disappears, refresh the chat before paging again.
+  if the boundary disappears, refresh the chat before paging again. Transcript reads request
+  `include_compacted=true` on every page: the default is the active model context, not the entire
+  conversation. Preserve display order. A `message_uid` can survive a change of numeric `id`;
+  the latter still anchors pagination and receipts. When supplied, `pagination.has_more` marks
+  whether the reader has reached the beginning. Keep the raw page length for offsets.
+- A composer submission may reappear under `display_metadata.submission_id` before completion.
+  This links its optimistic bubble to its history row for display only, not for delivery proofs.
+  Different submissions with identical words remain separate.
 - `GET /api/sessions/search?q=&limit=` answers `{results: [...]}` — no `total`, so a client asks for a
   limit and shows what came back. A hit repeats the session fields beside the match, under both `id`
   and `session_id`, and adds `snippet` — the text around the match as it was, newlines included — and
@@ -342,6 +349,11 @@ parameters a client sends; the shapes were observed on v0.22.5 against the dashb
 2026-10-30 and captured in `docs/fixtures/sessions/`.
 
 ## 7. Streaming a turn
+
+- `display_commentary` holds public interim blocks even when `content` is empty. Use the projected
+  `display_reasoning` when present, including an empty projection. Interim blocks are not final
+  answers, read receipts or notification candidates. A `message.complete` replaces streamed
+  answer text, not progress updates. Never infer public updates from raw provider items.
 
 - A stored row of `GET /api/sessions/{id}/messages` carries `role` (`user`, `assistant`, `tool`, and a
   `session_meta` row that is empty and skipped), `content` (a plain string in all 773 rows sampled; the

@@ -189,7 +189,7 @@ class FastHistoryTest {
     }
 
     /** The query an open reads the newest page with, and the cache key it is kept under. */
-    private val pageKey get() = cacheKey("api/sessions/s1/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false))
+    private val pageKey get() = cacheKey("api/sessions/s1/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false, "include_compacted" to true))
 
     private fun open(server: MockWebServer?, gateway: GatewayChannel = RestGateway(), onRead: (String, Double, WorkOwner) -> Unit = { _, _, _ -> }): ChatController =
         ChatController(session(server), gateway, scope, strings, "s1", onRead = onRead).also { chats += it }

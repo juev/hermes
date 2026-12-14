@@ -274,7 +274,7 @@ class HistoryPagingTest {
             val cachedApi = ChatApi(http, network, CachedReads(cache, "home"))
             history.rows["s"] = rows(60)
             val online = cachedApi.recentHistory("s")
-            val key = cacheKey("api/sessions/s/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false))
+            val key = cacheKey("api/sessions/s/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false, "include_compacted" to true))
             withTimeout(5_000) { while (cache.read("home", key) == null) delay(20) }
 
             val offline = cachedApi.cached!!.recentHistory("s")

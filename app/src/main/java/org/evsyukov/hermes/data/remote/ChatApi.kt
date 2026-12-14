@@ -68,12 +68,14 @@ data class HistoryPage(
     /** Last row of a complete saved prefix when more than one new page arrived. */
     val completeThrough: Long? = null,
     @Transient val requestScope: String? = null,
+    @Transient val displayComplete: Boolean = false,
 ) {
     /** Saved rows are display data, never fresh receipts or offsets into a changed server page. */
     internal fun including(saved: HistoryPage?): HistoryPage {
         if (saved == null || session != saved.session || profile != saved.profile || saved.rows.isEmpty()) return this
         if (rows.isEmpty()) return saved.copy(receiptRows = emptyList())
         if (rows.any { it.rowId <= 0 } || saved.rows.any { it.rowId <= 0 }) return this
+        if (rows.any { it.uid != null } || saved.rows.any { it.uid != null }) return mergeDisplay(saved)
         // A late snapshot can only prove coverage up to its own end, not a newer saved tail.
         val through = if (saved.hasEarlier) saved.completeThrough else saved.rows.last().rowId
         val connects = through != null && rows.any { row ->
@@ -84,6 +86,33 @@ data class HistoryPage(
         val merged = saved.rows.associateByTo(sortedMapOf()) { it.rowId }
         rows.associateByTo(merged) { it.rowId }
         return copy(rows = merged.values.toList(), hasEarlier = missing, completeThrough = prefix.takeIf { missing })
+    }
+
+    // DISPLAY order is logical: copying the very first prompt can give it the largest physical id.
+    private fun mergeDisplay(saved: HistoryPage): HistoryPage {
+        val old = saved.rows.associateBy { it.rowId }
+        val fresh = rows.associateBy { it.rowId }
+        val legacy = saved.rows.any { it.uid == null }
+        val overlaps = rows.any { it.rowId in old }
+        // Only a complete, overlapping server projection of a compressed chat can retire unknown
+        // legacy ids. A short page, a cache hit and a late backfill cannot establish that boundary.
+        val rebuild = legacy && displayComplete && overlaps && rows.any { it.compacted } &&
+            rows.all { it.uid != null } && saved.rows.maxOf { it.rowId } <= rows.maxOf { it.rowId }
+        val previous = saved.rows.filterNot { rebuild && it.uid == null }.map { fresh[it.rowId] ?: it }
+        val identities = rows.mapTo(HashSet()) { it.identity }
+        val merged = linkedMapOf<String, StoredMessage>()
+        // Keep the first position of each logical message; never turn the saved prefix into receipts.
+        if (displayComplete && previous.all { it.identity in identities }) {
+            rows.associateByTo(merged) { it.identity }
+        } else {
+            previous.associateByTo(merged) { it.identity }
+            for (row in rows) {
+                val prior = merged[row.identity]
+                if (prior == null || prior.rowId <= row.rowId) merged[row.identity] = row
+            }
+        }
+        val missing = hasEarlier && (legacy || saved.hasEarlier || !overlaps)
+        return copy(rows = merged.values.toList(), hasEarlier = missing, completeThrough = null)
     }
 }
 
@@ -104,7 +133,13 @@ data class StoredMessage(
     val hidden: Boolean,
     val images: List<String>,
     val displayKind: String? = null,
+    val commentary: List<String> = emptyList(),
+    val uid: String? = null,
+    val compacted: Boolean = false,
+    val submissionId: String? = null,
 ) {
+    internal val identity: String get() = if (uid == null) "row:$rowId" else "$role:$uid"
+
     /** The agent may append a snapshot to a real prompt or store it as its own untyped user row. */
     internal fun withoutTaskSnapshot(): StoredMessage {
         if (role != "user" || hidden || displayKind != null || TASK_HEADER !in text) return this
@@ -238,13 +273,14 @@ class ChatApi(
         val scope = scopeFor?.invoke(id)
         val root = reads.kept(
             "api/sessions/$id/messages",
-            mapOf("limit" to HISTORY_PAGE, "order" to "latest", "inline_images" to false),
+            mapOf("limit" to HISTORY_PAGE, "order" to "latest", "inline_images" to false, "include_compacted" to true),
         ).jsonObject
         val rows = parseRows(root)
         return HistoryPage(
             rows, root.string("session_id"), root.string("profile"),
             if (networkReceipts) rows else emptyList(),
-            hasEarlier = rows.size >= HISTORY_PAGE,
+            hasEarlier = more(root) ?: (rows.size >= HISTORY_PAGE),
+            displayComplete = networkReceipts && more(root) == false,
             requestScope = scope,
         )
     }
@@ -264,7 +300,7 @@ class ChatApi(
         val offset = (current.rows.size - EARLIER_OVERLAP).coerceAtLeast(0)
         val root = reads.fresh(
             "api/sessions/$id/messages",
-            mapOf("limit" to limit, "offset" to offset, "order" to "latest", "inline_images" to false),
+            mapOf("limit" to limit, "offset" to offset, "order" to "latest", "inline_images" to false, "include_compacted" to true),
         ).jsonObject
         val page = HistoryPage(parseRows(root), root.string("session_id"), root.string("profile"))
         if (!sameLineage(current, page)) throw IOException("History of $id changed while paging")
@@ -273,7 +309,7 @@ class ChatApi(
         if (at == 0) {
             // Nothing older than the anchor came back. A short answer means the backend reached
             // the start of the history; a full one means new rows outran the window.
-            if (page.rows.size < limit) return current.copy(hasEarlier = false)
+            if (page.rows.size < limit && more(root) != true) return current.copy(hasEarlier = false, displayComplete = more(root) == false)
             throw IOException("History of $id moved while paging: no row older than ${anchor.rowId}")
         }
         val older = page.rows.subList(0, at)
@@ -282,10 +318,13 @@ class ChatApi(
             session = current.session,
             profile = current.profile,
             receiptRows = older + current.receiptRows,
-            hasEarlier = page.rows.size == limit,
+            hasEarlier = more(root) ?: (page.rows.size == limit),
+            displayComplete = more(root) == false,
             requestScope = current.requestScope,
         )
     }
+
+    private fun more(root: JsonObject): Boolean? = (root["pagination"] as? JsonObject)?.bool("has_more")
 
     private fun parseRows(root: JsonObject): List<StoredMessage> =
         (root["messages"] as? JsonArray ?: root["data"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::message) }.orEmpty()
@@ -463,7 +502,11 @@ class ChatApi(
                 rowId = obj.long("id") ?: 0,
                 role = role,
                 text = shown,
-                reasoning = obj.string("reasoning") ?: obj.string("reasoning_content"),
+                reasoning = if ("display_reasoning" in obj) obj.string("display_reasoning")
+                    else obj.string("reasoning") ?: obj.string("reasoning_content"),
+                commentary = (obj["display_commentary"] as? JsonArray)?.mapNotNull {
+                    (it as? JsonPrimitive)?.takeIf { part -> part.isString }?.content?.takeIf(String::isNotBlank)
+                }.orEmpty(),
                 toolCalls = calls,
                 toolName = obj.string("tool_name"),
                 toolCallId = obj.string("tool_call_id"),
@@ -471,6 +514,9 @@ class ChatApi(
                 hidden = kind == "hidden" || toModel || oldNotice || obj.bool("_compressed_summary") == true,
                 images = images,
                 displayKind = kind,
+                uid = (obj["message_uid"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank),
+                compacted = obj.flag("compacted"),
+                submissionId = (obj["display_metadata"] as? JsonObject)?.string("submission_id"),
             ).withoutTaskSnapshot()
         }
 

@@ -346,7 +346,7 @@ class HiddenChatTest {
         chat.close()
         withTimeout(10_000) { chat.continuationProducers.toList().forEach { it.join() }; cache.producers.toList().forEach { it.join() } }
         // A close keeps the same bounded newest page an open reads, never the whole history.
-        val key = org.evsyukov.hermes.data.remote.cacheKey("api/sessions/s1/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false))
+        val key = org.evsyukov.hermes.data.remote.cacheKey("api/sessions/s1/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false, "include_compacted" to true))
         assertThat(cache.read(home.id, key)).isEqualTo(gateway.storedHistory())
     }
 
