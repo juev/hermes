@@ -204,13 +204,18 @@ class ChatController(
     @Volatile internal var readingPosition: ReadingPosition? = null
         private set
     @Volatile private var positionLoaded = false
+    @Volatile private var retryPosition = false
+    internal var capturePosition: (() -> Unit)? = null
 
     private suspend fun loadPosition() {
         val place = readingPlace ?: return
         if (positionLoaded) return
         val saved = try { place.read() }
         catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { null }
+        catch (_: Exception) {
+            edit { it.copy(error = strings.get(R.string.chat_local_unsaved)) }
+            return
+        }
         if (place === readingPlace && place.current()) {
             readingPosition = saved
             positionLoaded = true
@@ -219,13 +224,16 @@ class ChatController(
 
     internal fun rememberPosition(id: String, position: ReadingPosition?) {
         val place = readingPlace ?: return
-        if (closed || !positionLoaded || place.id != id || position == readingPosition || !place.current()) return
+        if (closed || !positionLoaded || place.id != id || !place.current()) return
+        if (position == readingPosition && !retryPosition) return
         readingPosition = position
+        retryPosition = false
         // Enter the history mutex in UI order, even if the next controller opens immediately.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try { place.save(position) }
             catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) {
+                if (position == readingPosition) retryPosition = true
                 publish(place.owner) { edit { it.copy(error = strings.get(R.string.chat_local_unsaved)) } }
             }
         }
@@ -718,6 +726,9 @@ class ChatController(
     private fun recordContinuation(job: Job) { observedcontinuationProducers?.add(job) }
 
     fun close() {
+        // Navigation closes the controller before Compose disposes the old list, possibly mid-fling.
+        capturePosition?.invoke()
+        capturePosition = null
         val snapshotOwner = liveOwner ?: lastLoadOwner ?: initialWork.owner
         publish(snapshotOwner) { synchronized(lock) { flushStreamed(); observationBook.refreshItems(_state.value.items); stageObservations(); persistObservations() } }
         closed = true
@@ -2090,9 +2101,9 @@ class ChatController(
                 rpc("session.undo", buildJsonObject { put("session_id", live); put("intent", "retry") })
                 earlierEpoch.incrementAndGet()
                 if (origin.chat != null && historyScope != null) withContext(NonCancellable) {
-                    session.undoHistory(origin.owner, origin.chat, rowId, users.getOrNull(anchor)?.rowId, localPrompts, historyScope)
-                    if (!closed && session.observations.valid(observationRecoveryTicket, origin.chat)) {
-                        readingPlace = session.ReadingPlace(origin.owner, origin.chat)
+                    session.undoHistory(origin.owner, origin.chat, rowId, users.getOrNull(anchor)?.rowId, localPrompts, historyScope) { next ->
+                        val previous = readingPlace
+                        if (previous?.scope == historyScope && previous.owner == origin.owner) readingPlace = next
                     }
                 }
                 val index = current.items.indexOfLast { it is ChatItem.User }

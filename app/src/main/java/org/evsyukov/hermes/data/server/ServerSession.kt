@@ -108,7 +108,7 @@ class ServerSession(
         page.requestScope == null || page.requestScope == historyScope(owner, id)
 
     internal inner class ReadingPlace(val owner: WorkOwner, val id: String) {
-        private val scope = historyScope(owner, id)
+        val scope = historyScope(owner, id)
         private val key = scope.substringAfter(':')
         fun current() = keepsLocalData && holds(owner) && !revoked(owner) && scope == historyScope(owner, id)
 
@@ -123,6 +123,7 @@ class ServerSession(
 
     internal suspend fun undoHistory(
         owner: WorkOwner, id: String, rowId: Long?, anchor: Long?, localPrompts: List<String>, scope: String,
+        onInvalidated: (ReadingPlace) -> Unit,
     ) {
         if (cache == null || owner.profileId != profile.id) return
         // A stalled observation journal holds the auth gate. Undo only needs the history lock.
@@ -130,6 +131,7 @@ class ServerSession(
             if (!holds(owner) || scope != historyScope(owner, id)) return@withHistory
             val key = historyPrefix(owner) + id
             authority.invalidateHistory(profile.id, key)
+            onInvalidated(ReadingPlace(owner, id))
             val (header, saved) = cache.saved(profile.id, key) ?: return@withHistory
             val at = saved.rows.indexOfLast { it.role == "user" && !it.hidden }
             val user = saved.rows.getOrNull(at) ?: return@withHistory

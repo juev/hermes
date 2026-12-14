@@ -183,6 +183,8 @@ fun ChatScreen(
     }
     DisposableEffect(controller) {
         onDispose {
+            controller.capturePosition?.invoke()
+            controller.capturePosition = null
             draft.scrollIndex = listState.firstVisibleItemIndex
             draft.scrollOffset = listState.firstVisibleItemScrollOffset
         }
@@ -290,12 +292,15 @@ fun ChatScreen(
         (if (state.observationStorageError) 1 else 0)
     val chatId = state.storedId
     LaunchedEffect(controller, chatId, reversed, leading) {
+        controller.capturePosition = null
         if (reversed.isEmpty()) return@LaunchedEffect
         val seen = draft.shownItems
         draft.shownItems = shownRows
         val saved = controller.readingPosition
         val last = displayedItems.lastOrNull()
-        val sent = seen != shownRows && last is ChatItem.User && last.rowId == null
+        val localPrompt = (last as? ChatItem.User)?.takeIf { it.rowId == null }?.key
+        val sent = localPrompt != null && localPrompt != draft.lastLocalPrompt && seen >= 0
+        draft.lastLocalPrompt = localPrompt
         var pending = false
         if (!listState.isScrollInProgress) {
             if (saved != null && !sent) {
@@ -316,24 +321,23 @@ fun ChatScreen(
             } else if (sent || wasAtEnd && seen != shownRows) listState.scrollToItem(0)
         }
         if (chatId == null) return@LaunchedEffect
-        // A partial page isn't a move to the end. Wait for backfill or a deliberate scroll.
-        snapshotFlow {
-            if (listState.isScrollInProgress) null else listState.layoutInfo
-        }.collect { layout ->
-            if (layout == null) {
-                pending = false
-                return@collect
-            }
-            if (pending || layout.visibleItemsInfo.isEmpty()) return@collect
+        fun capture() {
+            val layout = listState.layoutInfo
+            if (pending || layout.visibleItemsInfo.isEmpty()) return
             if (!listState.canScrollBackward) {
                 controller.rememberPosition(chatId, null)
-            } else {
-                val row = layout.visibleItemsInfo.firstOrNull {
-                    it.index >= listState.firstVisibleItemIndex && it.key is String &&
-                        ReadingPosition.storedKey.matches(it.key as String)
-                } ?: return@collect
-                controller.rememberPosition(chatId, ReadingPosition(row.key as String, -row.offset))
+                return
             }
+            val row = layout.visibleItemsInfo.firstOrNull {
+                it.index >= listState.firstVisibleItemIndex && it.key is String &&
+                    ReadingPosition.storedKey.matches(it.key as String)
+            } ?: return
+            controller.rememberPosition(chatId, ReadingPosition(row.key as String, -row.offset))
+        }
+        controller.capturePosition = ::capture
+        // A partial page isn't a move to the end. Wait for backfill or a deliberate scroll.
+        snapshotFlow { if (listState.isScrollInProgress) null else listState.layoutInfo }.collect { layout ->
+            if (layout == null) pending = false else capture()
         }
     }
     val waitingAt = reversed.indexOfFirst { it is TranscriptRow.Ask && it.card.state == QuestionState.PENDING }.let { if (it < 0) -1 else leading + it }

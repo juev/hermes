@@ -25,4 +25,5 @@ class ChatDraft {
 
     /** How many messages and questions the screen last showed; a screen that comes back to the same count stays put. */
     var shownItems = -1
+    internal var lastLocalPrompt: String? = null
 }
