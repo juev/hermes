@@ -421,7 +421,12 @@ class RecoveryNavigationTest {
     }
 
     @Test
-    fun `a notification before disk load cannot open a chat on a newly added server`() = runBlocking<Unit> {
+    fun `a notification before disk load cannot open a chat on a newly added server`() = coldNotification(addServer = true)
+
+    @Test
+    fun `a notification at first profile publication opens on that server after consent`() = coldNotification(addServer = false)
+
+    private fun coldNotification(addServer: Boolean) = runBlocking<Unit> {
         val original = RecoveryDispatcher()
         val other = RecoveryDispatcher()
         val address = server(original).url("/")
@@ -439,10 +444,25 @@ class RecoveryNavigationTest {
         container = app
         val vm = model(app)
         viewModel = vm
-        assertThat(app.servers.loaded.value).isFalse()
-        vm.openChat("private-chat")
+        assertThat(app.servers.state.value.loaded).isFalse()
+        if (addServer) vm.openChat("private-chat")
+        val first = async(Dispatchers.Unconfined) {
+            val snapshot = app.servers.state.first { it.loaded }
+            if (!addServer) vm.openChat("private-chat")
+            checkNotNull(snapshot.active)
+        }
         release.complete(Unit)
-        withTimeout(10_000) { app.servers.state.first { it.active?.requiresDirectConfirmation == true } }
+        val pending = withTimeout(10_000) { first.await() }
+        assertThat(pending.requiresDirectConfirmation).isTrue()
+        assertThat(original.paths).isEmpty()
+        if (!addServer) {
+            app.servers.confirmDirect(pending)
+            awaitProfile(app, pending.id)
+            awaitAccess(vm, Access.OK)
+            assertThat(vm.chat.value?.state?.value?.storedId).isEqualTo("private-chat")
+            assertThat(other.paths).isEmpty()
+            return@runBlocking
+        }
         app.servers.save(profile("new", "New", server(other)))
         awaitProfile(app, "new")
         awaitAccess(vm, Access.OK)

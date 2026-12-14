@@ -7,15 +7,14 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -39,6 +38,7 @@ data class ServerState(
     val activeId: String? = null,
     val tokens: Map<String, Tokens> = emptyMap(),
     val historyIds: Map<String, String> = emptyMap(),
+    @Transient val loaded: Boolean = true,
 ) {
     val active: ServerProfile? get() = servers.firstOrNull { it.id == activeId } ?: servers.firstOrNull()
 }
@@ -53,10 +53,7 @@ class ServerStore(private val context: Context, private val cipher: TokenCipher,
     val authority: ProfileLifetime = ProfileLifetime.forStore(backing)
     val observations = org.evsyukov.hermes.chat.LocalObservationStore(context, authority, observationData)
 
-    private val _loaded = MutableStateFlow(false)
-
-    /** False until the state was read from disk once; the first screen waits for it. */
-    val loaded: StateFlow<Boolean> = _loaded.asStateFlow()
+    private var firstRead = true
 
     /** A cold-start notification belongs to the first profile on disk, not the first one online. */
     internal var initialActiveId: String? = null
@@ -81,10 +78,12 @@ class ServerStore(private val context: Context, private val cipher: TokenCipher,
             decoded.state
         }
         .onEach {
-            if (!_loaded.value) initialActiveId = it.active?.id
-            _loaded.value = true
+            if (firstRead) {
+                initialActiveId = it.active?.id
+                firstRead = false
+            }
         }
-        .stateIn(scope, SharingStarted.Eagerly, ServerState())
+        .stateIn(scope, SharingStarted.Eagerly, ServerState(loaded = false))
 
     /** The state as it is on disk, for callers that run before [state] has loaded. */
     suspend fun load(): ServerState = backing.data.first()[KEY]?.let(::open)?.state ?: ServerState()

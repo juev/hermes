@@ -607,9 +607,9 @@ class MainViewModel(
     fun openChat(id: String) {
         val connection = container.connection.value
         if (connection == null) {
-            val servers = container.servers
-            val server = servers.state.value.active?.id
-            pendingChat = if (server != null || !servers.loaded.value) server to id else null
+            val state = container.servers.state.value
+            val server = state.active?.id
+            pendingChat = if (server != null || !state.loaded) server to id else null
             return
         }
         if (openChat(id, connection, connection.session.owner(), clearScreens = true)) _searchJourney.value = null

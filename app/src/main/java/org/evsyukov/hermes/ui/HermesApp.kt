@@ -84,13 +84,12 @@ import org.evsyukov.hermes.ui.viewer.ViewerScreen
 fun HermesApp(vm: MainViewModel) {
     val container = vm.container
     val settings by container.settings.current.collectAsStateWithLifecycle()
-    val loaded by container.servers.loaded.collectAsStateWithLifecycle()
     val servers by container.servers.state.collectAsStateWithLifecycle()
     val draft by vm.draftServer.collectAsStateWithLifecycle()
     HermesTheme(settings.theme) {
         Box(Modifier.fillMaxSize().background(ChatTheme.colors.background)) {
             when {
-                !loaded -> Unit
+                !servers.loaded -> Unit
                 draft != null -> {
                     BackHandler { vm.closeDraftServer() }
                     ServerEditScreen(container, id = null, onBack = vm::closeDraftServer, onSaved = vm::closeDraftServer, onRemove = vm::removeServer, prepareRemoval = vm::prepareRemoval, draft = draft)
