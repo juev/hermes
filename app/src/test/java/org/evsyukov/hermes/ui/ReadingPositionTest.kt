@@ -24,7 +24,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [36], qualifiers = "w411dp-h891dp", application = Application::class)
 class ReadingPositionTest {
@@ -32,7 +34,7 @@ class ReadingPositionTest {
 
     private fun history(count: Int) = (1..count).joinToString(",", """{"session_id":"s1","messages":[""", "]}") { id ->
         val role = if (id % 2 == 0) "assistant" else "user"
-        val text = if (id == 21) "Reading here " + "long message ".repeat(15) else "Message $id"
+        val text = if (id == 21) "Reading here" + "\\nmore text".repeat(5) else "Message $id"
         """{"id":$id,"role":"$role","content":"$text","timestamp":$id}"""
     }
 
@@ -91,7 +93,7 @@ class ReadingPositionTest {
                 compose.onNodeWithText("Message 40", substring = true).assertIsDisplayed()
                 list.performScrollToIndex(19)
                 val before = offset()
-                list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 73f) }
+                list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 37f) }
                 compose.waitForIdle()
                 expected = offset()
                 assertThat(expected).isNotEqualTo(before)
