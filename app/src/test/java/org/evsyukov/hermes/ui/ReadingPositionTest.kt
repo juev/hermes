@@ -7,6 +7,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -65,13 +67,17 @@ class ReadingPositionTest {
                 vm.chatShown(opened, true)
             }
             compose.runOnIdle { active = vm }
-            // HTTP history is visible before a live socket joins. Wait for the requested last row.
+            // The controller can publish before the lazy list has applied the refresh.
+            // Check the list's key map, not whether the row under test is visible.
             val chat = checkNotNull(vm.chat.value)
             try {
                 compose.waitUntil(10_000) {
                     shadowOf(Looper.getMainLooper()).idle()
                     val state = chat.state.value
-                    (state.storedHistory ?: state.items).lastOrNull()?.key == "a$count"
+                    if ((state.storedHistory ?: state.items).lastOrNull()?.key != "a$count") return@waitUntil false
+                    val listNode = compose.onAllNodesWithTag("transcript").fetchSemanticsNodes().singleOrNull()
+                        ?: return@waitUntil false
+                    listNode.config[SemanticsProperties.IndexForKey]("a$count") >= 0
                 }
             } catch (failure: Throwable) {
                 val state = chat.state.value

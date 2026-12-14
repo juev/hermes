@@ -12,15 +12,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-@kotlinx.serialization.Serializable
-internal data class ReadingPosition(val key: String, val offset: Int) {
-    init { require(storedKey.matches(key) && key.drop(1).toLongOrNull() != null) }
-
-    companion object {
-        val storedKey = Regex("[uac][1-9][0-9]*")
-    }
-}
-
 /**
  * Answers of the servers kept on the phone, so chats and screens show at once and without a
  * network. The total stays within [limit] bytes: whatever was read or written longest ago goes first.
@@ -52,26 +43,6 @@ class ResponseCache(
 
     suspend fun readOwned(owner: org.evsyukov.hermes.data.server.WorkOwner, lifetime: org.evsyukov.hermes.data.server.ProfileLifetime, request: String): String? =
         lifetime.withOwner(owner) { read(owner.profileId, request) }
-
-    // Keep the history incarnation prefix for retirement, but stay outside the sidebar's JSON account prefix.
-    private fun positionKey(history: String): String {
-        val account = history.indexOf(":[")
-        require(account >= 0)
-        return history.substring(0, account) + ":position" + history.substring(account)
-    }
-
-    internal suspend fun position(server: String, history: String): ReadingPosition? =
-        dao.parts(server, positionKey(history)).singleOrNull()?.let { HermesJson.decodeFromString<ReadingPosition>(it) }
-
-    internal suspend fun savePosition(server: String, history: String, position: ReadingPosition?) {
-        val key = positionKey(history)
-        if (position == null) return dao.delete(server, key)
-        val body = HermesJson.encodeToString(position)
-        dao.put(CachedResponse(server, key, body.length.toLong(), now()), listOf(body))
-    }
-
-    internal suspend fun dropHistory(server: String, history: String) =
-        dao.deleteHistory(server, history, positionKey(history))
 
     // Part zero is the sidebar entry. Listing saved chats never reads their message bodies.
     internal suspend fun savedChats(server: String, prefix: String): List<ChatSummary> =

@@ -62,12 +62,6 @@ abstract class ResponseDao {
         deleteResponse(server, request)
     }
 
-    @Transaction
-    open suspend fun deleteHistory(server: String, request: String, position: String) {
-        delete(server, request)
-        delete(server, position)
-    }
-
     @Query("SELECT COALESCE(SUM(size), 0) FROM responses WHERE request NOT GLOB 'history:*'")
     abstract suspend fun total(): Long
 

@@ -82,20 +82,7 @@ class DraftNavigationTest {
     /** The actual JUnit boundary encloses lazy acquisitions, the body and teardown. */
     internal fun runFixture(body: () -> Unit) {
         var primary: Throwable? = null
-        try { body() } catch (failure: Throwable) {
-            primary = failure
-            if (failure.message?.contains("Reading here") == true) runCatching {
-                val model = checkNotNull(vm)
-                val chat = checkNotNull(model.chat.value)
-                val draft = checkNotNull(model.draftOf(chat))
-                val session = checkNotNull(container.connection.value).session
-                val place = session.ReadingPlace(session.owner(), "s1")
-                val saved = runBlocking { withTimeout(2_000) { place.read() } }
-                failure.addSuppressed(AssertionError("previous=${draft.scrollIndex}:${draft.scrollOffset}, " +
-                    "saved=$saved, loaded=${chat.readingPosition}, bound=${chat.capturePosition != null}, " +
-                    "rows=${chat.state.value.items.size}, current=${place.current()}"))
-            }.onFailure { failure.addSuppressed(it) }
-        } finally {
+        try { body() } catch (failure: Throwable) { primary = failure } finally {
             try { tearDown() } catch (cleanup: Throwable) {
                 val first = primary
                 if (first == null) primary = cleanup else if (first !== cleanup) first.addSuppressed(cleanup)
