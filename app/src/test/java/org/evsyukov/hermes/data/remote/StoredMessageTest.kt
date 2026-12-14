@@ -13,6 +13,16 @@ class StoredMessageTest {
     private fun message(json: String) = ChatApi.message(HermesJson.parseToJsonElement(json).jsonObject)
 
     @Test
+    fun `a compressed reply shows only its public projection`() {
+        val rows = listOf(
+            message("""{"id":1,"role":"assistant","_compressed_summary":true,"content":"private","display_content":"visible"}"""),
+            message("""{"id":2,"role":"assistant","_compressed_summary":1,"content":"private"}"""),
+            message("""{"id":3,"role":"assistant","display_kind":"hidden","_compressed_summary":true,"display_content":"hidden"}"""),
+        )
+        assertThat(transcriptOf(rows).filterIsInstance<ChatItem.Assistant>().map { it.text }).containsExactly("visible")
+    }
+
+    @Test
     fun `what the server told the model is hidden`() {
         listOf("internal_notification", "process_complete", "async_delegation_complete").forEach { kind ->
             val row = message("""{"id":1,"role":"user","content":"[IMPORTANT: Background process proc_1 completed]","display_kind":"$kind"}""")
