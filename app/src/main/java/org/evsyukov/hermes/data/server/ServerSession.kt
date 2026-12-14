@@ -18,6 +18,7 @@ import org.evsyukov.hermes.data.auth.CallbackResult
 import org.evsyukov.hermes.data.auth.LoopbackReceiver
 import org.evsyukov.hermes.data.auth.PkceRequest
 import org.evsyukov.hermes.data.auth.authorizeUrl
+import org.evsyukov.hermes.data.cache.ReadingPosition
 import org.evsyukov.hermes.data.cache.ResponseCache
 import org.evsyukov.hermes.data.remote.AdminApi
 import org.evsyukov.hermes.data.remote.CachedReads
@@ -106,6 +107,20 @@ class ServerSession(
     internal fun currentHistory(owner: WorkOwner, id: String, page: HistoryPage) =
         page.requestScope == null || page.requestScope == historyScope(owner, id)
 
+    internal inner class ReadingPlace(val owner: WorkOwner, val id: String) {
+        private val scope = historyScope(owner, id)
+        private val key = scope.substringAfter(':')
+        fun current() = keepsLocalData && holds(owner) && !revoked(owner) && scope == historyScope(owner, id)
+
+        suspend fun read(): ReadingPosition? = authority.withHistory {
+            if (current()) cache?.position(profile.id, key) else null
+        }
+
+        suspend fun save(position: ReadingPosition?) = authority.withHistory {
+            if (current()) cache?.savePosition(profile.id, key, position)
+        }
+    }
+
     internal suspend fun undoHistory(
         owner: WorkOwner, id: String, rowId: Long?, anchor: Long?, localPrompts: List<String>, scope: String,
     ) {
@@ -189,7 +204,7 @@ class ServerSession(
         val key = scope.substringAfter(':')
         if (owner.profileId == profile.id && scope == "${authority.historyVersion(profile.id, key)}:$key") {
             authority.invalidateHistory(profile.id, key)
-            cache?.drop(profile.id, key)
+            cache?.dropHistory(profile.id, key)
         }
     }
 

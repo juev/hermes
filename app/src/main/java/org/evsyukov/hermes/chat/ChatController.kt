@@ -5,6 +5,7 @@ import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -38,6 +39,7 @@ import org.evsyukov.hermes.AppStrings
 import org.evsyukov.hermes.R
 import org.evsyukov.hermes.TIMING_TAG
 import org.evsyukov.hermes.background.TurnHold
+import org.evsyukov.hermes.data.cache.ReadingPosition
 import org.evsyukov.hermes.data.remote.GatewayEvent
 import org.evsyukov.hermes.data.remote.GatewayChannel
 import org.evsyukov.hermes.data.remote.HistoryPage
@@ -197,6 +199,38 @@ class ChatController(
         return Work(owner, _state.value.storedId, eligibleTransport, inheritedTicket ?: session.observations.capture(owner.profileId, session.observationServer, _state.value.storedId.orEmpty()), publicObservationProducer, if (showStoredHistory) current.items else null)
     }
     private val initialWork = captureWork(initialOwner)
+
+    @Volatile private var readingPlace = storedId?.let { session.ReadingPlace(initialOwner, it) }
+    @Volatile internal var readingPosition: ReadingPosition? = null
+        private set
+    @Volatile private var positionLoaded = false
+
+    private suspend fun loadPosition() {
+        val place = readingPlace ?: return
+        if (positionLoaded) return
+        val saved = try { place.read() }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { null }
+        if (place === readingPlace && place.current()) {
+            readingPosition = saved
+            positionLoaded = true
+        }
+    }
+
+    internal fun rememberPosition(id: String, position: ReadingPosition?) {
+        val place = readingPlace ?: return
+        if (closed || !positionLoaded || place.id != id || position == readingPosition || !place.current()) return
+        readingPosition = position
+        // Enter the history mutex in UI order, even if the next controller opens immediately.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try { place.save(position) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) {
+                publish(place.owner) { edit { it.copy(error = strings.get(R.string.chat_local_unsaved)) } }
+            }
+        }
+    }
+
     internal val initialWorkOwner: WorkOwner get() = initialWork.owner
 
 
@@ -843,6 +877,7 @@ class ChatController(
             }
         }
         val historyScope = session.historyScope(owner, id)
+        loadPosition()
         val saved = try { session.savedHistory(owner, id) }
         catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { null }
@@ -1537,6 +1572,10 @@ class ChatController(
         // connection is not such a connection.
         if (!stillCurrent || (!current && socket.connections.value != generation)) rejoinPending.set(Work(joinAnswer.owner, stored, socket.transport.value, operation().observationTicket))
         val storedId = result.string("stored_session_id") ?: stored
+        if (storedId != null && readingPlace == null) {
+            readingPlace = session.ReadingPlace(joinAnswer.owner, storedId)
+            positionLoaded = true
+        }
         val info = result["info"] as? JsonObject
         val serverRunning = joinAnswer.running == true
         // A join may have been asked before the user sent a message, or after the message entered
@@ -2052,6 +2091,9 @@ class ChatController(
                 earlierEpoch.incrementAndGet()
                 if (origin.chat != null && historyScope != null) withContext(NonCancellable) {
                     session.undoHistory(origin.owner, origin.chat, rowId, users.getOrNull(anchor)?.rowId, localPrompts, historyScope)
+                    if (!closed && session.observations.valid(observationRecoveryTicket, origin.chat)) {
+                        readingPlace = session.ReadingPlace(origin.owner, origin.chat)
+                    }
                 }
                 val index = current.items.indexOfLast { it is ChatItem.User }
                 val kept = if (index >= 0) current.items.subList(0, index) else current.items
