@@ -19,6 +19,17 @@ class TranscriptTest {
         events.fold(start) { items, e -> reduce(items, e, keys) }
 
     @Test
+    fun `an interim update survives completion without becoming part of the final answer`() {
+        val answer = play(
+            event("message.interim", """{"text":"started"}"""),
+            event("message.delta", """{"text":"partial"}"""),
+            event("message.complete", """{"text":"finished"}"""),
+        ).single() as ChatItem.Assistant
+        assertThat(answer.parts.filterIsInstance<Part.Text>().map { it.text }).containsExactly("started", "finished").inOrder()
+        assertThat(answer.text).isEqualTo("finished")
+    }
+
+    @Test
     fun `citations before emphasis keep heading and list separators`() {
         val marker = "\uE200cite\uE202turn4view0\uE201"
         val text = "# $marker**Title**\n\n- $marker*item*\n- More $marker**details**"

@@ -252,6 +252,44 @@ class FastHistoryTest {
     }
 
     @Test
+    fun `public progress outside the latest page is restored from the server and retained offline`() = runBlocking<Unit> {
+        val backend = PagedChat(60)
+        val server = serve(backend)
+        val session = session(server)
+        val owner = session.owner()
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        backend.rows = backend.rows.toMutableList().apply {
+            this[1] = """{"id":2,"role":"assistant","content":"","timestamp":2}"""
+        }
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).history("s1"))
+        backend.displayRows = backend.rows.mapIndexed { index, row ->
+            val body = when (index) {
+                1 -> """{"id":2,"role":"assistant","content":"","display_commentary":["start","working"],"reasoning":"raw","display_reasoning":"","timestamp":2}"""
+                3 -> """{"id":4,"role":"assistant","content":"answer","display_commentary":["checking"],"timestamp":4}"""
+                5 -> """{"id":6,"timestamp":6,"role":"assistant","content":"","display_kind":"hidden","display_commentary":["hidden"]}"""
+                7 -> """{"id":8,"timestamp":8,"role":"assistant","content":"ok","display_commentary":[],"codex_message_items":[{"text":"private"}]}"""
+                else -> row
+            }
+            body.dropLast(1) + ""","message_uid":"m-$index","compacted":0}"""
+        }
+        backend.rows = checkNotNull(backend.displayRows)
+        val chat = open(server)
+        chat.settled()
+        val state = withTimeout(10_000) { chat.state.first { !it.loading && !it.earlierLoading } }
+        val answers = state.items.filterIsInstance<ChatItem.Assistant>()
+        val parts = answers.take(3).flatMap { it.parts }
+        assertThat(parts.filterIsInstance<Part.Text>().map { it.text }).containsExactly("start", "working", "checking", "answer", "ok").inOrder()
+        assertThat(parts.filterIsInstance<Part.Reasoning>()).isEmpty()
+        assertThat(answers.take(3).map { it.text }).containsExactly("", "answer", "ok").inOrder()
+        assertThat(session.chatFor(owner).lastReply("s1", 1.0) { it.takeIf { row -> row.rowId == 2L } }).isNull()
+        chats.remove(chat)
+        chat.close()
+        backend.failure = 503
+        cache.clear()
+        assertThat(open(server).settled().items).isEqualTo(state.items)
+    }
+
+    @Test
     fun `a late complete snapshot cannot certify a disconnected newer tail`() = runBlocking<Unit> {
         val backend = PagedChat(250)
         val session = session(serve(backend))
