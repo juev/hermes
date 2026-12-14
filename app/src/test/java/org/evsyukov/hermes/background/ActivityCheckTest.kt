@@ -166,6 +166,25 @@ class ActivityCheckTest {
     }
 
     @Test
+    fun `silent replies neither notify nor replace a visible reply or attachment`() = runBlocking<Unit> {
+        history.sessions += session("silent", lastActive = 140.0)
+        history.rows["silent"] = listOf(answer(1, 140.0, " [SILENT] "))
+        history.sessions += session("visible", lastActive = 130.0)
+        history.rows["visible"] = listOf(answer(2, 120.0, "Keep [SILENT] here"), answer(3, 130.0, "[SILENT]"))
+        history.sessions += session("marker", lastActive = 118.0)
+        history.rows["marker"] = listOf(answer(4, 118.0, "\uE200cite\uE202turn0search1\uE201"))
+        history.sessions += session("file", lastActive = 115.0)
+        history.rows["file"] = listOf(answer(5, 115.0, "MEDIA:/files/report.pdf"))
+
+        run()
+
+        assertThat(announced).containsExactly(
+            "visible" to "Keep [SILENT] here",
+            "file" to context.getString(R.string.notify_new_message),
+        )
+    }
+
+    @Test
     fun `local history posts once per discovered reply without a push preview or plugin`() = runBlocking<Unit> {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val manager = shadowOf(context.getSystemService(NotificationManager::class.java))

@@ -119,7 +119,7 @@ class ActivityCheck(private val context: Context) {
                     if (reply != null) {
                         announce(
                             chat.id,
-                            chat.label.ifBlank { context.getString(R.string.common_new_chat) },
+                            chat.title.ifBlank { context.getString(R.string.common_new_chat) },
                             replyText(reply.text).take(400).ifBlank { context.getString(R.string.notify_new_message) },
                             chat.source == ANDROID,
                         )
