@@ -8,8 +8,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.isDisplayed
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -53,8 +54,20 @@ class ReadingPositionTest {
             }
         }
         val list = compose.onNodeWithTag("transcript")
+        // Markdown can publish its text after the item provider has already indexed the row.
+        fun visible(text: String) = compose.onNodeWithText(text, substring = true).also { node ->
+            try {
+                compose.waitUntil(10_000) { node.isDisplayed() }
+            } catch (failure: Throwable) {
+                val semantics = list.fetchSemanticsNode().config
+                val scroll = semantics[SemanticsProperties.VerticalScrollAxisRange]
+                val target = semantics[SemanticsProperties.IndexForKey]("u21")
+                throw AssertionError("Not visible: $text; target=$target, scroll=${scroll.value()}/${scroll.maxValue()}", failure)
+            }
+            node.assertIsDisplayed()
+        }
         fun offset(): Float {
-            val row = compose.onNodeWithText("Reading here", substring = true).assertIsDisplayed()
+            val row = visible("Reading here")
             return list.fetchSemanticsNode().boundsInRoot.bottom - row.fetchSemanticsNode().boundsInRoot.top
         }
         val cold = DraftNavigationTest()
@@ -96,7 +109,7 @@ class ReadingPositionTest {
                 server.messages = history(40)
                 val vm = first.start(profile)
                 open(first, vm, 40)
-                compose.onNodeWithText("Message 40", substring = true).assertIsDisplayed()
+                visible("Message 40")
                 list.performScrollToIndex(19)
                 val before = offset()
                 list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 37f) }
