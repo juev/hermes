@@ -7,6 +7,7 @@ import android.os.Looper
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -21,13 +22,24 @@ import androidx.compose.ui.test.performSemanticsAction
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.evsyukov.hermes.AppStrings
 import org.evsyukov.hermes.MainActivity
 import org.evsyukov.hermes.background.Notifications
+import org.evsyukov.hermes.chat.ChatController
+import org.evsyukov.hermes.chat.ChatItem
+import org.evsyukov.hermes.chat.LiveGateway
+import org.evsyukov.hermes.chat.LiveServer
 import org.evsyukov.hermes.data.cache.ReadingPosition
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.settings.Settings
+import org.evsyukov.hermes.ui.chat.ChatDraft
 import org.evsyukov.hermes.ui.chat.ChatScreen
 import org.evsyukov.hermes.ui.theme.HermesTheme
 import org.junit.Rule
@@ -42,6 +54,75 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [36], qualifiers = "w411dp-h891dp", application = Application::class)
 class ReadingPositionTest {
     @get:Rule val compose = createComposeRule()
+
+    @Test fun `reopen inside a completed live answer after another turn`() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val gateway = LiveGateway()
+        val server = LiveServer(gateway)
+        val db = LiveServer.database(app)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val session = server.session(app, scope, db)
+            fun controller() = ChatController(session, gateway, scope, AppStrings(app.resources), "s1")
+            runBlocking {
+                gateway.connect()
+                gateway.start("Earlier")
+                gateway.delta("First answer")
+                gateway.complete()
+            }
+            val first = controller()
+            var current by mutableStateOf<ChatController?>(first)
+            compose.setContent {
+                val chat = current ?: return@setContent
+                HermesTheme {
+                    ChatScreen(chat, Settings(), "Home", true, {}, {}, {}, { null }, { error("not opened") },
+                        {}, { c, shown -> c.setVisible(shown) }, remember(chat) { ChatDraft() })
+                }
+            }
+            val answer = "Long reply" + " more words".repeat(400)
+            runBlocking {
+                withTimeout(10_000) {
+                    first.state.first { !it.loading && it.items.lastOrNull()?.key == "a2" }
+                    gateway.awaitEventCollector()
+                    gateway.start("Next")
+                    gateway.delta(answer)
+                    gateway.complete(receipt = true)
+                    gateway.deliver()
+                    first.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.let { row ->
+                        !row.streaming && row.text == answer && row.key.startsWith("live")
+                    } == true }
+                }
+            }
+            val list = compose.onNodeWithTag("transcript")
+            val text = compose.onNodeWithText("Long reply", substring = true)
+            fun offset(): Float {
+                compose.waitUntil(10_000) { text.isDisplayed() }
+                text.assertIsDisplayed()
+                return list.fetchSemanticsNode().boundsInRoot.bottom - text.fetchSemanticsNode().positionInRoot.y
+            }
+            val before = offset()
+            list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 137f) }
+            compose.waitForIdle()
+            val expected = offset()
+            assertThat(expected).isNotEqualTo(before)
+            compose.runOnIdle { first.close(); current = null }
+            compose.waitForIdle()
+            runBlocking {
+                assertThat(session.ReadingPlace(session.owner(), "s1").read()).isEqualTo(ReadingPosition("a4", 137))
+                gateway.start("Later")
+                gateway.delta("New answer")
+                gateway.complete()
+            }
+            val next = controller()
+            compose.runOnIdle { current = next }
+            runBlocking { withTimeout(10_000) { next.state.first { !it.loading && it.items.lastOrNull()?.key == "a6" } } }
+            assertThat(offset()).isEqualTo(expected)
+            compose.runOnIdle { next.close(); current = null }
+            compose.waitForIdle()
+        } finally {
+            server.finish(scope.coroutineContext.job, listOf("close server" to { server.close() }, "close database" to { db.close() }))
+        }
+    }
 
     private fun history(count: Int) = (1..count).joinToString(",", """{"session_id":"s1","messages":[""", "]}") { id ->
         val role = if (id % 2 == 0) "assistant" else "user"
