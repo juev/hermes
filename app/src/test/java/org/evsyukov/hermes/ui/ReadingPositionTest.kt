@@ -74,7 +74,9 @@ class ReadingPositionTest {
 
     @Test fun `an incoming card keeps the reader on the retained live copy`() = liveAnswer(retained = true)
 
-    private fun liveAnswer(retained: Boolean) {
+    @Test fun `an incoming card keeps the reader on the stored copy`() = liveAnswer(retained = true, readStored = true)
+
+    private fun liveAnswer(retained: Boolean, readStored: Boolean = false) {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val gateway = LiveGateway()
         val server = LiveServer(gateway)
@@ -126,6 +128,7 @@ class ReadingPositionTest {
                 compose.waitUntil(10_000) { !first.state.value.loading && index("a4") >= 0 }
                 assertThat(index(liveKey)).isEqualTo(0)
                 assertThat(index("a4")).isGreaterThan(0)
+                if (readStored) list.performScrollToIndex(index("a4"))
             }
             val text = compose.onNodeWithText("Long reply", substring = true)
             fun offset(): Float {
@@ -151,10 +154,11 @@ class ReadingPositionTest {
                 val liveIndex = index(liveKey)
                 assertThat(liveIndex).isEqualTo(1)
                 assertThat(index("a4")).isGreaterThan(liveIndex)
+                val expectedIndex = if (readStored) index("a4") else liveIndex
                 compose.runOnIdle { first.close(); current = null }
                 compose.waitForIdle()
                 // Same text and offset on the other copy would mask a jump. Check the actual list row too.
-                assertThat(draft.scrollIndex).isEqualTo(liveIndex)
+                assertThat(draft.scrollIndex).isEqualTo(expectedIndex)
                 assertThat(draft.scrollOffset).isEqualTo(137)
                 return
             }
