@@ -3,8 +3,10 @@ package org.evsyukov.hermes.chat
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
+import org.intellij.markdown.flavours.gfm.GFMElementTypes
 import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
+import org.intellij.markdown.parser.CancellationToken
 import org.intellij.markdown.parser.MarkdownParser
 
 private val CITATION = Regex(""" ?\uE200cite(?:\uE202turn[0-9]+[a-z]+[0-9]+)++\uE201""")
@@ -13,15 +15,25 @@ private val CITATION = Regex(""" ?\uE200cite(?:\uE202turn[0-9]+[a-z]+[0-9]+)++\u
 internal fun stripCitations(text: String): String {
     if ('\uE200' !in text || !CITATION.containsMatchIn(text)) return text
     val literals = mutableListOf<IntRange>()
+    val emphasisEdges = mutableSetOf<Int>()
     fun visit(node: ASTNode) {
         when (node.type) {
             MarkdownElementTypes.CODE_SPAN, MarkdownElementTypes.CODE_FENCE, MarkdownElementTypes.CODE_BLOCK,
             MarkdownElementTypes.LINK_DESTINATION, MarkdownElementTypes.AUTOLINK,
-            MarkdownTokenTypes.AUTOLINK, MarkdownTokenTypes.URL, GFMTokenTypes.GFM_AUTOLINK -> literals.add(node.startOffset until node.endOffset)
-            else -> node.children.forEach { visit(it) }
+            MarkdownTokenTypes.AUTOLINK, MarkdownTokenTypes.URL, GFMTokenTypes.GFM_AUTOLINK -> {
+                literals.add(node.startOffset until node.endOffset)
+                return
+            }
+            MarkdownElementTypes.EMPH, MarkdownElementTypes.STRONG, GFMElementTypes.STRIKETHROUGH -> {
+                val width = if (node.type == MarkdownElementTypes.EMPH) 1 else 2
+                emphasisEdges += node.startOffset + width
+                emphasisEdges += node.endOffset - width
+            }
         }
+        node.children.forEach { visit(it) }
     }
-    visit(MarkdownParser(GFMFlavourDescriptor()).buildMarkdownTreeFromString(text))
+    val parser = MarkdownParser(GFMFlavourDescriptor(), cancellationToken = CancellationToken.NonCancellable)
+    visit(parser.buildMarkdownTreeFromString(text as CharSequence))
     var literal = 0
     return CITATION.replace(text) { match ->
         while (literal < literals.size && literals[literal].last < match.range.first) literal++
@@ -30,9 +42,8 @@ internal fun stripCitations(text: String): String {
         when {
             literal < literals.size && match.range.first in literals[literal] -> match.value
             previous == null || previous.isWhitespace() || next == null || next.isWhitespace() -> ""
-            // Keep emphasis tight, but do not join code spans or turn a link into an image.
-            next in "*_~" && previous != next -> ""
-            previous in "*_~" && !match.value.startsWith(' ') -> ""
+            // Only the inside of emphasis needs tight spacing; preserve heading and list separators.
+            match.range.first in emphasisEdges || match.range.last + 1 in emphasisEdges -> ""
             next in ".,;:!?)]" && (previous.isLetterOrDigit() || match.value.startsWith(' ')) -> ""
             else -> " "
         }

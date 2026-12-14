@@ -19,6 +19,13 @@ class TranscriptTest {
         events.fold(start) { items, e -> reduce(items, e, keys) }
 
     @Test
+    fun `citations before emphasis keep heading and list separators`() {
+        val marker = "\uE200cite\uE202turn4view0\uE201"
+        val text = "# $marker**Title**\n\n- $marker*item*\n- More $marker**details**"
+        assertThat(stripCitations(text)).isEqualTo("# **Title**\n\n- *item*\n- More **details**")
+    }
+
+    @Test
     fun `citations inside emphasis leave the delimiters next to the words`() {
         val marker = "\uE200cite\uE202turn3view0\uE201"
         assertThat(replyText("**Result$marker** and _note ${marker}_")).isEqualTo("**Result** and _note_")
