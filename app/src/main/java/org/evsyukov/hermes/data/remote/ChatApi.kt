@@ -298,13 +298,13 @@ class ChatApi(
      * its tool calls or the user's words. The history is read back page by page as far as [after],
      * however many tool runs came since; null when no answer is newer.
      */
-    suspend fun lastReply(id: String, after: Double): StoredMessage? {
+    suspend fun lastReply(id: String, after: Double, accept: (String) -> Boolean = { true }): StoredMessage? {
         var offset = 0
         while (true) {
             val root = reads.fresh("api/sessions/$id/messages", mapOf("limit" to REPLY_PAGE, "offset" to offset, "order" to "latest", "inline_images" to false)).jsonObject
             val page = (root["messages"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::message) }.orEmpty()
             val newer = page.filter { it.timestamp > after }
-            newer.filter { it.readAnswer() }.maxByOrNull { it.timestamp }?.let { return it }
+            newer.filter { it.readAnswer() && accept(it.text) }.maxByOrNull { it.timestamp }?.let { return it }
             if (page.isEmpty() || newer.size < page.size) return null
             offset += REPLY_PAGE
         }

@@ -28,6 +28,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.evsyukov.hermes.HermesApplication
 import org.evsyukov.hermes.R
+import org.evsyukov.hermes.chat.mediaPaths
 import org.evsyukov.hermes.chat.replyText
 import org.evsyukov.hermes.data.remote.ChatSummary
 import org.evsyukov.hermes.data.server.ServerSession
@@ -107,7 +108,9 @@ class ActivityCheck(private val context: Context) {
                 } else {
                     // Activity is not an answer: reasoning, tool runs and the user's own words move it too.
                     val reply = try {
-                        api.lastReply(chat.id, after = since)
+                        api.lastReply(chat.id, after = since) { text ->
+                            replyText(text).isNotEmpty() || mediaPaths(text).isNotEmpty()
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {

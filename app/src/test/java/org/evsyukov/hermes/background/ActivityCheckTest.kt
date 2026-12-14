@@ -185,6 +185,22 @@ class ActivityCheckTest {
     }
 
     @Test
+    fun `a long link destination stays out of the notification preview`() = runBlocking<Unit> {
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val notifications = Notifications(context)
+        history.sessions += session("link", lastActive = 120.0)
+        history.rows["link"] = listOf(answer(1, 120.0, "[Report](https://example.org/${"a".repeat(500)}) ready"))
+
+        check.run(session, { id, title, text, _ -> notifications.activity(id, title, text) }, null)
+
+        val manager = shadowOf(context.getSystemService(NotificationManager::class.java))
+        val extras = manager.getNotification("chat", "link".hashCode())!!.extras
+        assertThat(extras.getCharSequence(Notification.EXTRA_TITLE).toString()).isEqualTo("Chat link")
+        assertThat(extras.getCharSequence(Notification.EXTRA_TEXT).toString()).isEqualTo("Report ready")
+        assertThat(extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()).isEqualTo("Report ready")
+    }
+
+    @Test
     fun `local history posts once per discovered reply without a push preview or plugin`() = runBlocking<Unit> {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val manager = shadowOf(context.getSystemService(NotificationManager::class.java))
