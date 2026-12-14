@@ -292,8 +292,8 @@ fun ChatScreen(
         (if (state.observationStorageError) 1 else 0)
     val shownRows = reversed.size + leading
     val chatId = state.storedId
-    // Two copies can share a server ID. Only this open list knows which one the reader chose.
-    var liveReadingKey by remember(controller, chatId) { mutableStateOf<String?>(null) }
+    // The visible row may have no server ID, or share one with another copy.
+    var screenPosition by remember(controller, chatId) { mutableStateOf<Pair<String, Int>?>(null) }
     LaunchedEffect(controller, chatId, state.readingReady, reversed, leading) {
         controller.capturePosition = null
         if (reversed.isEmpty() || !state.readingReady) return@LaunchedEffect
@@ -306,9 +306,12 @@ fun ChatScreen(
         draft.lastLocalPrompt = localPrompt
         var pending = false
         if (!listState.isScrollInProgress) {
-            if (saved != null && !sent) {
-                val live = liveReadingKey?.let { key -> reversed.indexOfFirst { rowKey(it) == key } } ?: -1
-                val index = if (live >= 0) live else reversed.readingIndex(saved)
+            val position = screenPosition?.let { (key, offset) ->
+                val index = reversed.indexOfFirst { rowKey(it) == key }
+                if (index >= 0) index to offset else null
+            } ?: saved?.let { reversed.readingIndex(it) to it.offset }
+            if (position != null && !sent) {
+                val (index, offset) = position
                 pending = index < 0
                 if (!pending) {
                     val target = leading + index
@@ -316,10 +319,10 @@ fun ChatScreen(
                     fun anchor() = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target && it.key == key }
                     // The saved offset can scroll past a Markdown placeholder before its text is measured.
                     if (anchor() == null) listState.scrollToItem(target)
-                    snapshotFlow { listState.isScrollInProgress || (anchor()?.size ?: 0) > saved.offset }.first { it }
-                    if (!listState.isScrollInProgress && anchor()?.offset != -saved.offset) {
-                        listState.scrollToItem(target, saved.offset)
-                        pending = anchor()?.offset != -saved.offset
+                    snapshotFlow { listState.isScrollInProgress || (anchor()?.size ?: 0) > offset }.first { it }
+                    if (!listState.isScrollInProgress && anchor()?.offset != -offset) {
+                        listState.scrollToItem(target, offset)
+                        pending = anchor()?.offset != -offset
                     }
                 }
             } else if (sent || wasAtEnd && seen != shownRows) listState.scrollToItem(0)
@@ -329,14 +332,17 @@ fun ChatScreen(
             val layout = listState.layoutInfo
             if (pending || layout.visibleItemsInfo.isEmpty()) return
             if (!listState.canScrollBackward) {
-                liveReadingKey = null
+                screenPosition = null
                 controller.rememberPosition(chatId, null)
                 return
             }
             for (row in layout.visibleItemsInfo) {
                 if (row.index < listState.firstVisibleItemIndex) continue
-                val item = (reversed.getOrNull(row.index - leading) as? TranscriptRow.Message)?.item ?: continue
-                if (item.key != row.key) continue
+                val entry = reversed.getOrNull(row.index - leading) ?: continue
+                val listKey = rowKey(entry)
+                if (listKey != row.key) continue
+                if (row.index == listState.firstVisibleItemIndex) screenPosition = listKey to -row.offset
+                val item = (entry as? TranscriptRow.Message)?.item ?: continue
                 val key = when {
                     ReadingPosition.storedKey.matches(item.key) -> item.key
                     item is ChatItem.Assistant && item.key.startsWith("live") && !item.streaming -> {
@@ -345,7 +351,6 @@ fun ChatScreen(
                     }
                     else -> continue
                 }
-                liveReadingKey = item.key.takeIf { it != key }
                 controller.rememberPosition(chatId, ReadingPosition(key, -row.offset))
                 return
             }
