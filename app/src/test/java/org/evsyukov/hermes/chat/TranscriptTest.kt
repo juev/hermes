@@ -19,6 +19,62 @@ class TranscriptTest {
         events.fold(start) { items, e -> reduce(items, e, keys) }
 
     @Test
+    fun `citations before emphasis keep heading and list separators`() {
+        val marker = "\uE200cite\uE202turn4view0\uE201"
+        val text = "# $marker**Title**\n\n- $marker*item*\n- More $marker**details**"
+        assertThat(stripCitations(text)).isEqualTo("# **Title**\n\n- *item*\n- More **details**")
+    }
+
+    @Test
+    fun `citations inside emphasis leave the delimiters next to the words`() {
+        val marker = "\uE200cite\uE202turn3view0\uE201"
+        assertThat(replyText("**Result$marker** and _note ${marker}_")).isEqualTo("**Result** and _note_")
+    }
+
+    @Test
+    fun `a native hint on the line after prose is an example, not an upload`() {
+        val text = "Example:\n[Image attached at: /profile/cache/documents/native-inputs/${"a".repeat(64)}/one.jpg]"
+        assertThat(splitUserText(text)).isEqualTo(text to emptyList<Attachment>())
+    }
+
+    @Test
+    fun `silence next to a media directive leaves only the media card`() {
+        val text = "[SILENT]\nMEDIA:/reports/plot.png"
+        assertThat(mediaPaths(text)).containsExactly("/reports/plot.png")
+        assertThat(replyText(text)).isEmpty()
+    }
+
+    @Test
+    fun `a quoted hint or an unrelated path is not a native attachment`() {
+        val dir = "/profile/cache/documents/native-inputs/${"a".repeat(64)}"
+        for (text in listOf("Caption\n\n[Image attached at: /other/photo.png]", "Caption\n\n[Image attached at: $dir/../photo.png]",
+            "[Image attached at: $dir/photo.png]\nExample", "Caption\n\n[Image attached at: $dir/notes.txt]")) {
+            assertThat(splitUserText(text)).isEqualTo(text to emptyList<Attachment>())
+        }
+    }
+
+    @Test
+    fun `citation removal preserves autolinks and cannot create Markdown images or join code spans`() {
+        val marker = "\uE200cite\uE202turn1view0\uE201"
+        val url = "<https://example.org/?q=$marker>"
+        val link = "[Guide](https://example.org/guide)"
+        assertThat(replyText("$url !$marker$link `a`$marker`b`")).isEqualTo("$url ! $link `a` `b`")
+    }
+
+    @Test
+    fun `reopening a native image message restores attachments without leaking paths into prose`() {
+        val dir = "/profile/cache/documents/native-inputs"
+        val one = "$dir/${"a".repeat(64)}/one.jpg"
+        val two = "$dir/${"b".repeat(64)}/two.png"
+        val raw = "Фото\n\n[Image attached at: $one]\n[Image attached at: $two]\n[screenshot]\n[screenshot]"
+        val row = StoredMessage(1, "user", raw, null, emptyList(), null, null, 1.0, false, emptyList())
+        val user = transcriptOf(listOf(row)).single() as ChatItem.User
+        assertThat(user.text).isEqualTo("Фото")
+        assertThat(user.attachments).containsExactly(Attachment(one, "one.jpg", true), Attachment(two, "two.png", true)).inOrder()
+        assertThat(user.sent).isEqualTo(raw)
+    }
+
+    @Test
     fun `a streamed turn keeps reasoning, tools and text in order`() {
         val items = play(
             event("message.start"),
@@ -217,10 +273,19 @@ class TranscriptTest {
     }
 
     @Test
+    fun `citation cleanup preserves code, real links and unrelated text`() {
+        val marker = "\uE200cite\uE202turn1search0\uE201"
+        val example = "`$marker`\n\n~~~text\n$marker\n~~~"
+        val other = "turn1search0 \uE200cite\uE202unfinished \uE000"
+        val link = "[Ссылка](https://example.org/docs)"
+        assertThat(replyText("$example\n\n$link $marker.\n$other")).isEqualTo("$example\n\n$link.\n$other")
+    }
+
+    @Test
     fun `media directives are found and removed from the text`() {
         val text = "Готово.\nMEDIA:/opt/data/out/chart.png\nСм. также `MEDIA:/tmp/report.pdf`."
         assertThat(mediaPaths(text)).containsExactly("/opt/data/out/chart.png", "/tmp/report.pdf").inOrder()
-        assertThat(stripMedia(text)).doesNotContain("chart.png")
+        assertThat(replyText(text)).doesNotContain("chart.png")
     }
 
     @Test

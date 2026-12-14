@@ -122,6 +122,7 @@ sealed interface ChatItem {
     }
 }
 
+private val NATIVE_IMAGE = Regex("""\[Image attached at: (/(?:[\w./ -]*/)?cache/documents/native-inputs/[a-f0-9]{64}/[\w. -]+)\]""")
 private val ATTACHMENT_LINE = Regex("""^@(image|file):(.+)$""")
 private val MEDIA_LINE = Regex("""(?m)^[\t ]*[`"']?MEDIA:\s*[`"']?([^`"'\n]+?)[`"']?[\t ]*$""")
 private val MEDIA_INLINE = Regex("""[`"']?MEDIA:\s*(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|[^\s`"]+)""")
@@ -142,14 +143,27 @@ fun splitUserText(text: String): Pair<String, List<Attachment>> {
     // Pictures sent to the model are named by `@image:` lines the server appends after the context.
     val appended = if (cut == null) emptyList() else text.substring(cut).lines().filter { it.trim().startsWith("@image:") }
     val attachments = mutableListOf<Attachment>()
-    val kept = (written.lines() + appended).filter { line -> line.trim() !in IMAGE_PLACEHOLDERS }.filter { line ->
+    val lines = written.trimEnd().lines().filter { it.trim() !in IMAGE_PLACEHOLDERS }
+    val hints = nativeImages(lines)
+    val kept = (lines.dropLast(hints.size) + appended).filter { line ->
         val match = ATTACHMENT_LINE.matchEntire(line.trim()) ?: return@filter true
         val path = match.groupValues[2].trim()
         val name = path.substringAfterLast('/')
         attachments += Attachment(path, name, match.groupValues[1] == "image" || name.substringAfterLast('.').lowercase() in IMAGE_EXT)
         false
     }
-    return kept.joinToString("\n").trim() to attachments.distinctBy { it.path }
+    return kept.joinToString("\n").trim() to (attachments + hints).distinctBy { it.path }
+}
+
+// Accept only a complete block separated from the caption by a blank line.
+private fun nativeImages(lines: List<String>): List<Attachment> {
+    val separator = lines.indexOfLast { it.isEmpty() }
+    if (separator < 0) return emptyList()
+    return lines.drop(separator + 1).map { line ->
+        val path = NATIVE_IMAGE.matchEntire(line)?.groupValues?.get(1) ?: return emptyList()
+        if ("/../" in path || "/./" in path || path.substringAfterLast('.').lowercase() !in IMAGE_EXT) return emptyList()
+        Attachment(path, path.substringAfterLast('/'), image = true)
+    }
 }
 
 // What the server writes into a user message it builds itself, as in its own describer of
@@ -244,8 +258,13 @@ fun mediaPaths(text: String): List<String> = MEDIA_INLINE.findAll(text)
     .distinct()
     .toList()
 
-/** The answer text with the `MEDIA:` lines removed; the files show as cards under it. */
-fun stripMedia(text: String): String = text.replace(MEDIA_LINE, "").trim()
+internal fun String.isSilentReply(): Boolean = isBlank() || trim() == "[SILENT]"
+
+/** Visible answer text; files from `MEDIA:` lines have their own cards. */
+fun replyText(text: String): String {
+    val prose = stripCitations(text.replace(MEDIA_LINE, "")).trim()
+    return if (prose.isSilentReply()) "" else prose
+}
 
 private val CONTEXT_KEYS = listOf("command", "query", "url", "path", "file_path", "pattern", "name", "action", "goal", "task", "question")
 

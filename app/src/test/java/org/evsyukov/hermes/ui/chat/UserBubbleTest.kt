@@ -1,6 +1,7 @@
 package org.evsyukov.hermes.ui.chat
 
 import android.app.Application
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
@@ -13,6 +14,7 @@ import com.google.common.truth.Truth.assertThat
 import org.evsyukov.hermes.R
 import org.evsyukov.hermes.chat.ChatItem
 import org.evsyukov.hermes.chat.Delivery
+import org.evsyukov.hermes.chat.splitUserText
 import org.evsyukov.hermes.ui.theme.HermesTheme
 import org.junit.Rule
 import org.junit.Test
@@ -29,6 +31,27 @@ class UserBubbleTest {
 
     // The shape of a cron report the server files as a user message.
     private val report = "[Cron delivery: research-daily]\n**Тема:** NixOS и Ansible.\n\n**PR:** [#10](https://github.com/juev/research/pull/10), ветка `hermes/research`."
+
+    @Test
+    fun `a restored image opens the same server file as its preview`() {
+        val path = "/profile/cache/documents/native-inputs/${"c".repeat(64)}/photo.png"
+        val (text, files) = splitUserText("Caption\n\n[Image attached at: $path]")
+        val item = ChatItem.User("u1", text, files)
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val file = java.io.File.createTempFile("photo", ".png", app.cacheDir)
+        try {
+            file.writeBytes(java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP471AEAAPzAbLX/rGNAAAAAElFTkSuQmCC"))
+            var opened = ""
+            val actions = MessageActions({}, {}, {}, {}, {}, { opened = it }, { if (it == path) file else null })
+            compose.setContent { HermesTheme { UserBubble(item, last = true, actions = actions) } }
+            val preview = hasContentDescription("photo.png")
+            compose.waitUntil(5_000) { compose.onAllNodes(preview).fetchSemanticsNodes().isNotEmpty() }
+            compose.onNode(preview).performClick()
+            assertThat(opened).isEqualTo(path)
+        } finally {
+            file.delete()
+        }
+    }
 
     @Test
     fun `a user message renders its Markdown`() {
