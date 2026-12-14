@@ -19,6 +19,25 @@ class TranscriptTest {
         events.fold(start) { items, e -> reduce(items, e, keys) }
 
     @Test
+    fun `citations inside emphasis leave the delimiters next to the words`() {
+        val marker = "\uE200cite\uE202turn3view0\uE201"
+        assertThat(replyText("**Result$marker** and _note ${marker}_")).isEqualTo("**Result** and _note_")
+    }
+
+    @Test
+    fun `a native hint on the line after prose is an example, not an upload`() {
+        val text = "Example:\n[Image attached at: /profile/cache/documents/native-inputs/${"a".repeat(64)}/one.jpg]"
+        assertThat(splitUserText(text)).isEqualTo(text to emptyList<Attachment>())
+    }
+
+    @Test
+    fun `silence next to a media directive leaves only the media card`() {
+        val text = "[SILENT]\nMEDIA:/reports/plot.png"
+        assertThat(mediaPaths(text)).containsExactly("/reports/plot.png")
+        assertThat(replyText(text)).isEmpty()
+    }
+
+    @Test
     fun `a quoted hint or an unrelated path is not a native attachment`() {
         val dir = "/profile/cache/documents/native-inputs/${"a".repeat(64)}"
         for (text in listOf("[Image attached at: /other/photo.png]", "[Image attached at: $dir/../photo.png]",
