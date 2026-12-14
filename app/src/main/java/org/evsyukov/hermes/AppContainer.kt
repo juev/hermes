@@ -43,16 +43,13 @@ import org.evsyukov.hermes.data.files.AttachmentCache
 import org.evsyukov.hermes.data.remote.GatewayChannel
 import org.evsyukov.hermes.data.remote.GatewaySocket
 import org.evsyukov.hermes.data.remote.SocketState
-import org.evsyukov.hermes.data.server.ProxyType
 import org.evsyukov.hermes.data.server.ServerSession
 import org.evsyukov.hermes.data.server.ServerStore
 import org.evsyukov.hermes.data.server.baseClient
-import org.evsyukov.hermes.data.server.clientFor
 import org.evsyukov.hermes.data.settings.AppSettings
 import org.evsyukov.hermes.push.PushManager
 import org.evsyukov.hermes.push.PushMessages
 import org.evsyukov.hermes.push.UnifiedPushDistributor
-import org.evsyukov.hermes.tailnet.Tailnet
 import org.evsyukov.hermes.ui.chat.ProfileDraftMemory
 import java.io.File
 
@@ -86,7 +83,6 @@ class AppContainer(
     val strings = AppStrings(context.resources)
     val settings = AppSettings(context, scope, settingsData)
     val servers = ServerStore(context, cipher, scope, observationData, serverData)
-    val tailnet = Tailnet(context, scope)
     val attachments = AttachmentCache(File(context.cacheDir, "attachments"))
     internal val cacheDatabase by lazy { CacheDatabase.open(context) }
     val responses = responseCache ?: ResponseCache(cacheDatabase.responses(), scope, { settings.cacheLimitMb.value?.let { it * MEGABYTE } })
@@ -113,7 +109,7 @@ class AppContainer(
     @Volatile internal var afterActiveProfileObservation: (suspend () -> Unit)? = null
 
     /**
-     * Rebuilt when the active server, its address or its proxy changes, and only after the
+     * Rebuilt when the active server or its address changes, and only after the
      * authority adopted the persisted profiles. A re-added identical profile has a fresh
      * incarnation even if observation skipped its absence. Tokens alone do not rebuild it: the session
      * reads the bound credentials on every request.
@@ -123,19 +119,16 @@ class AppContainer(
             emit(state.active)
             afterActiveProfileObservation?.invoke()
         }.distinctUntilChanged(),
-        tailnet.proxy,
         lifetime.ready,
         lifetime.incarnations,
-    ) { profile, tailnetProxy, ready, incarnations ->
-        Triple(profile, tailnetProxy, ready) to incarnations[profile?.id]
+    ) { profile, ready, incarnations ->
+        Triple(profile, ready, incarnations[profile?.id])
     }
         .distinctUntilChanged()
-        .runningFold(null as Connection?) { previous, (settings, incarnation) ->
-            val (profile, tailnetProxy, ready) = settings
+        .runningFold(null as Connection?) { previous, (profile, ready, incarnation) ->
             previous?.socket?.stop()
             if (!ready || profile?.url == null) return@runningFold null
-            val client = clientFor(http, profile.proxy, tailnetProxy)
-            val session = ServerSession(profile, client, servers, strings, responses)
+            val session = ServerSession(profile, http, servers, strings, responses)
             Connection(session, GatewaySocket(session.http, scope, strings)).also { connection ->
                 connectionConstructionObserver?.invoke(connection, profile, incarnation)
             }
@@ -243,10 +236,10 @@ class AppContainer(
         scope.launch {
             settings.cacheLimitMb.filterNotNull().distinctUntilChanged().collect { runCatching { responses.trim() } }
         }
-        // The node runs only while the active server goes through it.
-        scope.launch {
-            servers.state.map { it.active }.distinctUntilChanged().collect { profile ->
-                if (profile?.proxy?.type == ProxyType.TAILSCALE) tailnet.ensure(profile.tailnet) else tailnet.stop()
+        scope.launch(Dispatchers.IO) {
+            // Old installations kept the embedded node identity outside the encrypted profiles.
+            if (!File(context.filesDir, "tailnet").deleteRecursively()) {
+                Log.w(TIMING_TAG, "Could not remove obsolete network state; will retry on next launch")
             }
         }
     }

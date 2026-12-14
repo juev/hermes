@@ -40,8 +40,6 @@ import org.evsyukov.hermes.data.cache.ResponseCache
 import org.evsyukov.hermes.data.cache.ResponseDao
 import org.evsyukov.hermes.data.cache.ResponsePart
 import org.evsyukov.hermes.data.remote.cacheKey
-import org.evsyukov.hermes.data.server.ProxySettings
-import org.evsyukov.hermes.data.server.ProxyType
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.server.ServerState
 import org.evsyukov.hermes.testing.FixtureCleanup
@@ -198,7 +196,6 @@ class LocalActionOwnerTest {
         id = id,
         name = name,
         baseUrl = server.url("/").toString(),
-        proxy = ProxySettings(ProxyType.NONE),
     )
 
     private fun makeContainer(cipher: TokenCipher = TestCipher()): AppContainer =

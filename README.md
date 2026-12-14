@@ -101,35 +101,33 @@ drawer, a new chat from the pencil button or by pulling the chat up past its las
 
 ## Reaching the server
 
-Each server has its own route:
+Enter a Dashboard address reachable from the phone. For private servers, connect the
+phone to the appropriate network or system VPN first. Hermes no longer runs its own
+Tailscale node or configures per-server proxies.
 
-| Route | When |
-|---|---|
-| Direct | The phone reaches the dashboard: public address, the Tailscale app, home Wi-Fi |
-| Tailscale (built in) | The app joins the tailnet itself through `tsnet`; no VPN slot, another VPN keeps running |
-| SOCKS5, HTTP | A proxy that reaches the server, with an optional login |
+On upgrade, previously routed profiles stay disconnected until you explicitly allow
+a direct connection. Their addresses, Dashboard sign-in and saved chats are retained.
+While disconnected you can read saved messages as text or sign out locally.
+For a different address, add a new server so the old sign-in is not sent to another host.
+Old proxy credentials and the embedded node identity are removed from the device.
 
-The built-in node takes a Tailscale or Headscale control URL and an optional pre-auth key;
-without a key it shows a login link.
-
-A server can also be set up from a link, which fills the form without typing keys on the phone:
+A link can fill the server form, for example:
 
 ```
-org.evsyukov.hermes://add-server?url=hermes.example.org&route=tailscale&control=https://hs.example.org&key=<pre-auth key>
+org.evsyukov.hermes://add-server?url=hermes.example.org&name=Home
 ```
 
-`route` is `direct`, `tailscale`, `socks5` or `http`; a proxy takes `host`, `port`, `user`, `password`.
+Links requesting a non-direct route are rejected.
 
 ## Sign-in
 
 The app uses the dashboard's `native_pkce` flow. The dashboard accepts only a loopback redirect,
 so the app listens on `127.0.0.1` while the sign-in page is open.
 
-- A directly reachable server signs in through a Custom Tab, where passkeys work.
-- A server behind a proxy or the built-in tailnet signs in inside a WebView whose traffic takes
-  the server's route. Passkeys work there only after the identity provider publishes
-  `/.well-known/assetlinks.json` with the app's signing certificate; otherwise use the login code
-  of the identity provider, or sign in once through the browser.
+- Sign-in opens a Custom Tab by default, where passkeys work.
+- You can also sign in inside a WebView. Passkeys work there only after the identity
+  provider publishes `/.well-known/assetlinks.json` with the app’s signing certificate;
+  otherwise use the provider’s login code or sign in through the browser.
 
 ## Installing
 
@@ -139,29 +137,16 @@ Signed APKs for arm64 phones with Android 12 or later are on the
 ## Building
 
 ```bash
-./scripts/build-tailnet.sh        # optional: app/libs/tailnet.aar, needs Go and the NDK
 ./gradlew :app:assembleDebug
 ./gradlew :app:testDebugUnitTest
 ```
 
-The native build needs JDK 21, Python 3 and the NDK revision in
-`scripts/android-ndk-version`. Install it with
-`sdkmanager "ndk;$(cat scripts/android-ndk-version)"` and set `ANDROID_HOME` to your SDK.
-Put the Go version from `tailnet/go.mod` on `PATH`; the script builds `gomobile` and
-`gobind` with that Go executable and records their compiler versions and hashes.
-An inherited NDK override must point to that SDK's pinned NDK directory;
-missing tools or a conflicting override fail before native generation.
-
-The script checks the generated AAR immediately. CI also checks every native library
-in the debug and release APKs; release checks the renamed APK before uploading it.
-These checks require the arm64 tailnet library, valid ELF LOAD alignment of at least
-16 KiB, and uncompressed APK libraries at 16 KiB ZIP offsets. APK checks also run
-the selected real `zipalign -c -P 16 -v 4`. Toolchain details, hashes, segment results
-and zipalign output are retained under `build/native-evidence/` on success or failure.
+Use JDK 21 and set `ANDROID_HOME` to the Android SDK. CI verifies the debug and
+release APKs, including ELF alignment and 16 KiB ZIP offsets for any packaged native
+libraries. The release workflow checks the signed APK before uploading it.
 For a separate artifact, run:
 
 ```bash
-python3 scripts/validate-native-artifact.py app/libs/tailnet.aar --report aar-report.json
 python3 scripts/validate-native-artifact.py app/build/outputs/apk/debug/app-debug.apk \
   --zipalign "$ANDROID_HOME/build-tools/37.0.0/zipalign" --report apk-report.json
 python3 -m unittest discover -s scripts/tests -v
@@ -170,13 +155,8 @@ python3 -m unittest discover -s scripts/tests -v
 Choose an installed SDK build-tools `zipalign` path. Report files must be new;
 existing files and aliases are rejected. The validator uses bounded archive and ELF
 parsing without extracting member paths; unsupported formats, including ZIP64,
-fail closed. Static alignment checks leave device startup and tailnet connectivity
-to the runtime gate.
+fail closed. AboutLibraries collects Maven licenses for Settings → Licenses.
 
-Without `tailnet.aar` the app builds and the built-in Tailscale reports itself unavailable.
-Next to the node the script writes the licenses of its Go modules, and AboutLibraries collects
-those of the Maven libraries; both appear under Settings → Licenses. A library under any license
-but Apache-2.0 fails the build until its copyright notice is added in `app/aboutlibraries/licenses`.
 A release is signed from `HERMES_KEYSTORE`, `HERMES_KEYSTORE_PASSWORD`, `HERMES_KEY_ALIAS` and
 `HERMES_KEY_PASSWORD`. A tag `v1.2.3` makes CI build the signed APK and publish it as a release;
 a tag with a suffix, `v1.2.3-rc1`, becomes a pre-release. The version code comes from the tag:

@@ -44,12 +44,15 @@ class LegacyProfileTest {
                 }""".trimIndent()
             }
             val store = ServerStore(app, cipher, scope, serverData = backing)
-            val profile = ServerProfile("old", "Home", "https://dashboard.example", ProxySettings(ProxyType.TAILSCALE),
-                TailnetSettings("https://control.example", "test-key", "phone"))
-            val expected = ServerState(listOf(profile), "old", mapOf("old" to Tokens("test-access", "test-refresh")))
-            assertThat(store.load()).isEqualTo(expected)
+            val state = store.load()
+            val profile = checkNotNull(state.active)
+            assertThat(profile.url).isNull()
+            assertThat(profile.id).isEqualTo("old")
+            assertThat(profile.name).isEqualTo("Home")
+            assertThat(profile.baseUrl).isEqualTo("https://dashboard.example")
+            assertThat(state.tokens["old"]).isEqualTo(Tokens("test-access", "test-refresh"))
             store.save(profile)
-            assertThat(store.load()).isEqualTo(expected)
+            assertThat(store.load()).isEqualTo(state)
             assertThat(backing.data.first()[key]).doesNotContain("androidChannel")
         } finally {
             scope.coroutineContext.job.cancelAndJoin()

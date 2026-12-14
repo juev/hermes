@@ -52,10 +52,6 @@ fun LicensesScreen(onBack: () -> Unit) {
             item { ClickRow(appName, loaded.app.name, onClick = { open = appName to listOf(loaded.app) }) }
             item { SectionTitle(stringResource(R.string.licenses_libraries, loaded.libraries.size)) }
             items(loaded.libraries) { component -> ComponentRow(component) { open = it } }
-            if (loaded.tailnet.isNotEmpty()) {
-                item { SectionTitle(stringResource(R.string.licenses_tailnet, loaded.tailnet.size)) }
-                items(loaded.tailnet) { component -> ComponentRow(component) { open = it } }
-            }
         }
     }
 }

@@ -373,7 +373,6 @@ class OwnedNativeAuthTest {
         id = id,
         name = id,
         baseUrl = server.url("/").toString(),
-        proxy = ProxySettings(ProxyType.NONE),
     )
 
     private fun json(body: String) = MockResponse.Builder().addHeader("Content-Type", "application/json").body(body).build()

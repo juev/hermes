@@ -75,17 +75,15 @@ fields a client reads; observed on v0.22.5 against the dashboard on loffe, 2026-
 
 ## 2. Reaching the server
 
-- Dashboard is the only chat backend. The app reaches it directly, through an HTTP or SOCKS5 proxy,
-  or through its built-in Tailscale node. Old saved profiles keep their address, route, and sign-in,
-  but no longer use the Android channel. If an old address only serves the API Server, edit the
-  profile to point to the Dashboard.
+- Dashboard is the only chat backend. The app uses the phone’s network directly.
+  A previously routed profile retains its address and sign-in but cannot connect
+  until the user confirms direct access. Links requesting another route are refused.
 - The `Host` header: the dashboard itself does not check it. Observed on v0.22.5 on 2026-10-30, a
   request straight to the process with `Host: example.test` answered `200`, so any rejection of a foreign
   `Host` belongs to whatever proxy stands in front of it and not to the contract.
-- The local forward proxy the app runs for a route that needs one.
 
 Source: `../app/src/main/java/org/evsyukov/hermes/data/server/` (`HttpClients.kt`,
-`LocalForwardProxy.kt`, `ServerProfile.kt`).
+`ServerStore.kt`, `ServerProfile.kt`).
 
 ## 3. Authentication
 

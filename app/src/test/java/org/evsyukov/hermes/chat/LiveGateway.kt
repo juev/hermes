@@ -762,6 +762,7 @@ internal class LiveServer(private val gateway: LiveGateway) {
                     else json("""{"status":"restarting"}""")
                 }
                 "/api/status" -> json("""{"auth_required":false,"version":"test","gateway_running":$gatewayRunning}""")
+                "/api/auth/ws-ticket" -> json("""{"ticket":"test-ticket"}""")
                 "/api/ws" -> MockResponse.Builder().webSocketUpgrade(socketGateway).build()
                 else -> MockResponse.Builder().code(404).build()
                 }

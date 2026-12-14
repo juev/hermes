@@ -213,7 +213,7 @@ class ProfileLifetime private constructor(private val backing: Any) {
     }
 
     /**
-     * The compatibility writer for profile/proxy edits and fixtures. The change runs under the
+     * The compatibility writer for profile edits and fixtures. The change runs under the
      * gate; only a profile the authority has not seen gets a generation and the credentials the
      * same write persisted. An existing generation is never rebound here: credentials change only
      * through the auth transitions below.

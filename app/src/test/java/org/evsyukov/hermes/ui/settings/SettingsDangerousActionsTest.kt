@@ -46,8 +46,6 @@ import kotlinx.coroutines.launch
 import org.evsyukov.hermes.ui.LocalSignOutResult
 import java.io.File
 import org.evsyukov.hermes.R
-import org.evsyukov.hermes.data.server.ProxySettings
-import org.evsyukov.hermes.data.server.ProxyType
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.ui.theme.HermesTheme
 import org.junit.Rule
@@ -58,11 +56,7 @@ import org.robolectric.annotation.GraphicsMode
 import org.robolectric.shadows.ShadowDialog
 import java.io.IOException
 
-/**
- * The two local actions of the settings screen that cannot be taken back: signing out of a server
- * and leaving the embedded tailnet. Both ask first, and a dialog belongs to the server it was opened
- * for; picking another server meanwhile takes it away.
- */
+/** A sign-out dialog belongs to the server it names. */
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [36], qualifiers = "w360dp-h800dp", application = Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -80,7 +74,6 @@ class SettingsDangerousActionsTest {
         id = id,
         name = name,
         baseUrl = "https://$id.example.org",
-        proxy = ProxySettings(ProxyType.NONE),
     )
 
     private val alpha = profile("alpha", "Alpha")
@@ -92,19 +85,8 @@ class SettingsDangerousActionsTest {
         }
     }
 
-    private fun showLeaveTailnet(onLeave: () -> Unit) {
-        compose.setContent {
-            HermesTheme { LeaveTailnetRow(onLeave = onLeave) }
-        }
-    }
-
     private fun openSignOut() {
         compose.onNodeWithText(string(R.string.settings_sign_out)).performClick()
-        compose.waitForIdle()
-    }
-
-    private fun openLeaveTailnet() {
-        compose.onNodeWithText(string(R.string.settings_tailnet_leave)).performClick()
         compose.waitForIdle()
     }
 
@@ -212,42 +194,6 @@ class SettingsDangerousActionsTest {
     }
 
     @Test
-    fun `leaving the tailnet describes the node identity it drops and waits for confirmation`() {
-        var leaves = 0
-        showLeaveTailnet { leaves++ }
-
-        openLeaveTailnet()
-        compose.onNodeWithText(string(R.string.settings_tailnet_leave_confirm_title)).assertIsDisplayed()
-        compose.onNodeWithText(string(R.string.settings_tailnet_leave_confirm_text)).assertIsDisplayed()
-        assertThat(leaves).isEqualTo(0)
-
-        compose.onNodeWithText(string(R.string.settings_tailnet_leave_confirm_action)).performClick()
-        compose.waitForIdle()
-        assertThat(leaves).isEqualTo(1)
-    }
-
-    @Test
-    fun `cancelling or dismissing the tailnet dialog keeps the node`() {
-        var leaves = 0
-        showLeaveTailnet { leaves++ }
-
-        openLeaveTailnet()
-        compose.onNodeWithText(string(R.string.common_cancel)).performClick()
-        compose.waitForIdle()
-        compose.onNodeWithText(string(R.string.settings_tailnet_leave_confirm_title)).assertDoesNotExist()
-
-        openLeaveTailnet()
-        pressBack()
-        compose.onNodeWithText(string(R.string.settings_tailnet_leave_confirm_title)).assertDoesNotExist()
-
-        openLeaveTailnet()
-        dismissFromPlatform()
-        compose.onNodeWithText(string(R.string.settings_tailnet_leave_confirm_title)).assertDoesNotExist()
-
-        assertThat(leaves).isEqualTo(0)
-    }
-
-    @Test
     fun `a failed sign-out re-enables the action and names the server still signed in`() {
         var attempts = 0
         showSignOut(alpha) { attempts++; throw IOException("storage is unavailable") }
@@ -264,28 +210,6 @@ class SettingsDangerousActionsTest {
         compose.onNodeWithText(string(R.string.settings_sign_out_confirm_action)).performClick()
         compose.waitForIdle()
         assertThat(attempts).isEqualTo(2)
-    }
-
-    @Test
-    @Config(qualifiers = "ru-w360dp-h800dp")
-    fun `the Russian dialogs fit a narrow screen with a large font`() {
-        var leaves = 0
-        compose.setContent {
-            val density = LocalDensity.current
-            CompositionLocalProvider(LocalDensity provides Density(density.density, 1.5f)) {
-                HermesTheme { LeaveTailnetRow(onLeave = { leaves++ }) }
-            }
-        }
-
-        openLeaveTailnet()
-        val title = compose.onNodeWithText(string(R.string.settings_tailnet_leave_confirm_title)).assertIsDisplayed().getBoundsInRoot()
-        val text = compose.onNodeWithText(string(R.string.settings_tailnet_leave_confirm_text)).assertIsDisplayed().getBoundsInRoot()
-        assertThat(title.left.value).isAtLeast(0f)
-        assertThat(title.right.value).isAtMost(360f)
-        assertThat(text.left.value).isAtLeast(0f)
-        assertThat(text.right.value).isAtMost(360f)
-        compose.onNodeWithText(string(R.string.settings_tailnet_leave_confirm_action)).assertIsDisplayed()
-        assertThat(leaves).isEqualTo(0)
     }
 
     @Test
