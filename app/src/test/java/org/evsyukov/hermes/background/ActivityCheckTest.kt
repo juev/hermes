@@ -2,6 +2,7 @@ package org.evsyukov.hermes.background
 
 import android.Manifest
 import android.app.Application
+import android.app.Notification
 import android.app.NotificationManager
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -21,6 +22,7 @@ import kotlinx.coroutines.runBlocking
 import mockwebserver3.MockWebServer
 import okhttp3.OkHttpClient
 import org.evsyukov.hermes.AppStrings
+import org.evsyukov.hermes.R
 import org.evsyukov.hermes.data.auth.TokenCipher
 import org.evsyukov.hermes.data.remote.FakeHistory
 import org.evsyukov.hermes.data.remote.FakeHistory.Companion.answer
@@ -135,6 +137,32 @@ class ActivityCheckTest {
         run(check = ActivityCheck(context))
 
         assertThat(announced).containsExactly("normal" to "reply from normal")
+    }
+
+    @Test
+    fun `untitled chats never show a hidden first message above the visible reply`() = runBlocking<Unit> {
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val manager = shadowOf(context.getSystemService(NotificationManager::class.java))
+        val notifications = Notifications(context)
+        val sources = listOf("android", "telegram")
+        for (id in sources) {
+            history.sessions += """{"id":"$id","source":"$id","preview":"[System: internal note]","last_active":120,"message_count":2}"""
+            history.rows[id] = listOf(
+                user(1, 110.0, "[System: internal note]"),
+                """{"id":2,"role":"assistant","content":"[internal]","display_content":"[OK] **Ready**","timestamp":120}""",
+            )
+        }
+
+        check.run(session, { id, title, text, own ->
+            if (own) notifications.answer(id, title, text, error = false) else notifications.activity(id, title, text)
+        }, null)
+
+        for (id in sources) {
+            val extras = manager.getNotification("chat", id.hashCode())!!.extras
+            assertThat(extras.getCharSequence(Notification.EXTRA_TEXT).toString()).isEqualTo("[OK] Ready")
+            assertThat(extras.getCharSequence(Notification.EXTRA_BIG_TEXT).toString()).isEqualTo("[OK] Ready")
+            assertThat(extras.getCharSequence(Notification.EXTRA_TITLE).toString()).isEqualTo(context.getString(R.string.common_new_chat))
+        }
     }
 
     @Test
