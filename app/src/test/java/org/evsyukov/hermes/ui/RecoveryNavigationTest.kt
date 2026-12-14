@@ -406,20 +406,18 @@ class RecoveryNavigationTest {
         waitForText(context.getString(R.string.setup_confirm_direct))
         assertThat(wire.requests).isEmpty()
         compose.onNodeWithText(context.getString(R.string.setup_confirm_direct)).performScrollTo().performClick()
-        awaitAccess(vm, Access.OK)
+        compose.waitUntil(15_000) { vm.access.value == Access.OK }
         assertThat(app.servers.load().tokens["old"]?.accessToken).isEqualTo("saved-access")
-        withTimeout(15_000) {
-            current(app).socket.ready.first()
-            assertThat(wire.requests.any { it.url.encodedPath == "/api/auth/ws-ticket" && it.headers["Authorization"] == "Bearer saved-access" }).isTrue()
-            vm.openChat("s1")
-            val chat = checkNotNull(vm.chat.value)
-            while (chat.completedLoadCycles.get() == 0L) delay(5)
-            chat.send("hello", emptyList(), fromComposer = true)
-            checkNotNull(chat.submitCompletion).join()
-            assertThat(wire.submittedPrompts.get()).isEqualTo(1)
-            wire.sendEvent("message.complete", kotlinx.serialization.json.JsonObject(mapOf("text" to kotlinx.serialization.json.JsonPrimitive("wire reply"))))
-            chat.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.text == "wire reply" }
-        }
+        compose.waitUntil(15_000) { current(app).socket.connections.value > 0 }
+        assertThat(wire.requests.any { it.url.encodedPath == "/api/auth/ws-ticket" && it.headers["Authorization"] == "Bearer saved-access" }).isTrue()
+        compose.runOnIdle { vm.openChat("s1") }
+        val chat = checkNotNull(vm.chat.value)
+        compose.waitUntil(15_000) { chat.state.value.storedId == "s1" && chat.completedLoadCycles.get() > 0L }
+        compose.runOnIdle { chat.send("hello", emptyList(), fromComposer = true) }
+        compose.waitUntil(15_000) { chat.submitCompletion?.isCompleted == true }
+        assertThat(wire.submittedPrompts.get()).isEqualTo(1)
+        wire.sendEvent("message.complete", kotlinx.serialization.json.JsonObject(mapOf("text" to kotlinx.serialization.json.JsonPrimitive("wire reply"))))
+        compose.waitUntil(15_000) { (chat.state.value.items.lastOrNull() as? ChatItem.Assistant)?.text == "wire reply" }
     }
 
     @Test
@@ -495,10 +493,10 @@ class RecoveryNavigationTest {
         assertThat(dispatcher.paths).isEmpty()
         withTimeout(5_000) { await { !legacy.exists() } }
         compose.onNodeWithText(context.getString(R.string.setup_confirm_direct)).performScrollTo().performClick()
-        awaitProfile(app, pending.id)
-        awaitAccess(vm, Access.SIGN_IN)
+        waitForText(context.getString(R.string.setup_signin_title, pending.name))
+        assertThat(current(app).session.profile.id).isEqualTo(pending.id)
         signIn(vm, current(app), browser(CopyOnWriteArrayList())).await()
-        awaitAccess(vm, Access.OK)
+        compose.waitUntil(15_000) { vm.access.value == Access.OK }
         assertThat(dispatcher.tokensIssued).isEqualTo(1)
         assertThat(app.servers.load().active).isEqualTo(pending.copy(requiresDirectConfirmation = false))
     }

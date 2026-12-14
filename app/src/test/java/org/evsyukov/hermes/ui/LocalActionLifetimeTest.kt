@@ -3611,6 +3611,9 @@ class LocalActionLifetimeTest {
         val admitted = AtomicReference<org.evsyukov.hermes.data.server.WorkOwner>()
         val readCallbacks = CopyOnWriteArrayList<org.evsyukov.hermes.data.server.WorkOwner>()
         val readJobs = CopyOnWriteArrayList<Job>()
+        // The notification belongs to a saved server, not whichever host gets added first.
+        val pending = alpha.copy(requiresDirectConfirmation = true)
+        seed(if (vmCaller) pending else alpha, beta)
         if (vmCaller) {
             // A notification arrives before there is a Connection: exercise the actual pending path.
             withContext(mainDispatcher) {
@@ -3629,8 +3632,7 @@ class LocalActionLifetimeTest {
                 vm.openChat(id)
             }
         }
-        seed(alpha, beta)
-        if (!vmCaller) startViewModel(alpha)
+        if (vmCaller) container.servers.confirmDirect(pending) else startViewModel(alpha)
         var chat: org.evsyukov.hermes.chat.ChatController? = null
         try {
             if (vmCaller) {
