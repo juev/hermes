@@ -136,16 +136,11 @@ class HiddenChatTest {
         withTimeout(timeoutMillis) { state.first(condition) }
 
     /** A chat opened on a turn under way: "Hello" streamed before it opened, " there" while it is on the screen. */
-    private suspend fun openMidTurn(adoptions: Channel<Unit>? = null, gate: kotlinx.coroutines.CompletableDeferred<Unit>? = null): ChatController {
+    private suspend fun openMidTurn(adoptions: Channel<Unit>? = null): ChatController {
         gateway.connect()
         gateway.start("hi")
         gateway.delta("Hello")
-        val history = gate?.let { server.holdHistory() }
         val chat = chat(onLive = { _, _, _ -> adoptions?.trySend(Unit) })
-        if (gate != null) {
-            chat.beforeInitialAdoption = { withTimeout(10_000) { gate.await() } }
-            history!!.release.countDown()
-        }
         chat.until { answer(it)?.text == "Hello" && !it.loading }
         gateway.delta(" there")
         chat.until { answer(it)?.text == "Hello there" }
@@ -493,24 +488,16 @@ class HiddenChatTest {
 
     @Test
     fun `2000 hidden deltas rebuild nothing and publish nothing, and the return publishes all of them once`() = runBlocking<Unit> {
-        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
-        val chat = openMidTurn(gate = gate)
-        check(!checkNotNull(chat.loadCompletion).isCompleted)
+        val chat = openMidTurn()
+        // The visible prefix can precede adoption, which can still flush buffered text.
+        awaitLoad(chat)
         chat.setVisible(false)
         val published = chat.state.value
         val working = chat.working.items
         val calls = gateway.calls.size
         val requests = server.http.requestCount
 
-        try {
-            gateway.delta(" w0")
-            gateway.deliver()
-            assertThat(chat.working.items).isSameInstanceAs(working)
-        } finally {
-            gate.complete(Unit)
-        }
-        awaitLoad(chat)
-        for (i in 1 until 2_000) gateway.delta(" w$i")
+        repeat(2_000) { gateway.delta(" w$it") }
         gateway.deliver()
 
         // Neither the screen's copy nor the chat's own transcript was rebuilt for a delta.

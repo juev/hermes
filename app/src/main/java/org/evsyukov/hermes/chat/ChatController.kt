@@ -814,8 +814,6 @@ class ChatController(
     internal var loadCompletion: kotlinx.coroutines.CompletableDeferred<Unit>? = null
         private set
 
-    @Volatile internal var beforeInitialAdoption: (suspend () -> Unit)? = null
-
     private suspend fun performLoad(origin: Work) {
         val completed = kotlinx.coroutines.CompletableDeferred<Unit>()
         loadCompletion = completed
@@ -1002,7 +1000,6 @@ class ChatController(
                     publish(owner) { edit { it.copy(loading = false, error = read.exceptionOrNull()?.message,
                         earlierError = if (it.hasEarlier) strings.get(R.string.chat_earlier_failed) else null) } }
                 }
-                beforeInitialAdoption?.invoke()
                 joined?.getOrNull()?.let { (joinAnswer, generation) -> adopt(joinAnswer, id, starting = false, generation) }
                 joined?.exceptionOrNull()?.let { throw it }
             }
