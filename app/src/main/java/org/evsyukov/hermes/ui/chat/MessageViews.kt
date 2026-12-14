@@ -94,6 +94,7 @@ import org.evsyukov.hermes.chat.Part
 import org.evsyukov.hermes.chat.ToolRun
 import org.evsyukov.hermes.chat.formatDay
 import org.evsyukov.hermes.chat.isSilentReply
+import org.evsyukov.hermes.chat.replyText
 import org.evsyukov.hermes.chat.stripCitations
 import org.evsyukov.hermes.ui.common.MarkdownText
 import org.evsyukov.hermes.ui.common.keepLineBreaks
@@ -345,8 +346,9 @@ fun AssistantMessage(
         }
         if (item.interrupted) Text(stringResource(R.string.chat_stopped), color = colors.faintText, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
         if (!item.streaming) {
-            val text = remember(blocks) {
-                blocks.filterIsInstance<Block.Text>().map { it.text }.filter { it.isNotBlank() }.joinToString("\n\n")
+            val text = remember(item.parts) {
+                item.parts.filterIsInstance<Part.Text>().filterNot { it.interim }
+                    .map { replyText(it.text) }.filter { it.isNotBlank() }.joinToString("\n\n")
             }
             if (text.isNotBlank()) ActionBar(text, last, actions)
         }

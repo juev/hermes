@@ -1912,7 +1912,7 @@ class LocalActionLifetimeTest {
         withTimeout(10_000) { while (cache.read(alpha.id, detailKey)?.contains("DISTINCT fresh native body") != true) delay(5) }
         assertThat(cache.read(alpha.id, detailKey)).contains("DISTINCT fresh native body")
         assertThat(alphaServer.requests.last { it.url.encodedPath == "/api/sessions/late" }.headers["Authorization"]).isEqualTo("Bearer native-access")
-        val historyKey = cacheKey("api/sessions/late/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false))
+        val historyKey = cacheKey("api/sessions/late/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false, "include_compacted" to true))
         withTimeout(10_000) { cache.producers.toList().forEach { it.join() } }
         assertThat(cache.read(alpha.id, historyKey)).contains("DISTINCT fresh native history")
         assertThat(cache.read(alpha.id, historyKey)).doesNotContain("old native history")
@@ -3598,7 +3598,7 @@ class LocalActionLifetimeTest {
         val beta = profile("stored-origin-$caller-beta", "Beta", betaServer.server)
         val id = "initial-origin"
         val headKey = "api/sessions/$id"
-        val historyKey = cacheKey("$headKey/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false))
+        val historyKey = cacheKey("$headKey/messages", mapOf("limit" to 50, "order" to "latest", "inline_images" to false, "include_compacted" to true))
         val head = summary(id)
         val history = """{"messages":[{"id":701,"role":"assistant","content":"authorized B history","timestamp":50.0}]}"""
         alphaServer.authRequired = true

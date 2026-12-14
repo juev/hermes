@@ -68,12 +68,14 @@ data class HistoryPage(
     /** Last row of a complete saved prefix when more than one new page arrived. */
     val completeThrough: Long? = null,
     @Transient val requestScope: String? = null,
+    @Transient val displayComplete: Boolean = false,
 ) {
     /** Saved rows are display data, never fresh receipts or offsets into a changed server page. */
     internal fun including(saved: HistoryPage?): HistoryPage {
         if (saved == null || session != saved.session || profile != saved.profile || saved.rows.isEmpty()) return this
         if (rows.isEmpty()) return saved.copy(receiptRows = emptyList())
         if (rows.any { it.rowId <= 0 } || saved.rows.any { it.rowId <= 0 }) return this
+        if (rows.any { it.uid != null } || saved.rows.any { it.uid != null }) return mergeDisplay(saved)
         // A late snapshot can only prove coverage up to its own end, not a newer saved tail.
         val through = if (saved.hasEarlier) saved.completeThrough else saved.rows.last().rowId
         val connects = through != null && rows.any { row ->
@@ -84,6 +86,46 @@ data class HistoryPage(
         val merged = saved.rows.associateByTo(sortedMapOf()) { it.rowId }
         rows.associateByTo(merged) { it.rowId }
         return copy(rows = merged.values.toList(), hasEarlier = missing, completeThrough = prefix.takeIf { missing })
+    }
+
+    // DISPLAY order is logical: copying the very first prompt can give it the largest physical id.
+    private fun mergeDisplay(saved: HistoryPage): HistoryPage {
+        val fresh = rows.associateBy { it.rowId }
+        val legacy = saved.rows.any { it.uid == null }
+        val older = rows.maxOf { it.rowId } < saved.rows.maxOf { it.rowId }
+        // An old unversioned write must not bring retired physical ids back after migration.
+        if (!legacy && !saved.hasEarlier && older && rows.all { it.uid == null }) {
+            return saved.copy(receiptRows = receiptRows, requestScope = requestScope)
+        }
+        // Only an end-to-end DISPLAY read of a compressed chat can retire unidentifiable copies.
+        val rebuild = legacy && !older && displayComplete && rows.any { it.compacted } && rows.all { it.uid != null }
+        val previous = saved.rows.filterNot { rebuild && it.uid == null }.map { fresh[it.rowId] ?: it }
+        val positions = previous.withIndex().associate { it.value.identity to it.index }
+        val incoming = rows.mapTo(HashSet()) { it.identity }
+        val overlap = incoming.any { it in positions }
+        val merged = linkedMapOf<String, StoredMessage>()
+        var cursor = 0
+        fun keepUntil(end: Int) {
+            while (cursor < end) {
+                val row = previous[cursor++]
+                if (row.identity !in incoming) merged[row.identity] = row
+            }
+        }
+        // Weave missing rows around common anchors. Numeric ids identify rows, not display order.
+        if (!overlap && !older) keepUntil(previous.size)
+        for (row in rows) {
+            val position = positions[row.identity]
+            if (position != null) keepUntil(position)
+            val prior = position?.let { previous[it] }
+            merged[row.identity] = if (prior != null && prior.rowId > row.rowId) prior else row
+        }
+        keepUntil(previous.size)
+        val missing = when {
+            rebuild -> false
+            older -> saved.hasEarlier && (hasEarlier || !positions.keys.all { it in incoming })
+            else -> hasEarlier && (legacy || saved.hasEarlier || !overlap)
+        }
+        return copy(rows = merged.values.toList(), hasEarlier = missing, completeThrough = null)
     }
 }
 
@@ -104,7 +146,13 @@ data class StoredMessage(
     val hidden: Boolean,
     val images: List<String>,
     val displayKind: String? = null,
+    val commentary: List<String> = emptyList(),
+    val uid: String? = null,
+    val compacted: Boolean = false,
+    val submissionId: String? = null,
 ) {
+    internal val identity: String get() = if (uid == null) "row:$rowId" else "$role:$uid"
+
     /** The agent may append a snapshot to a real prompt or store it as its own untyped user row. */
     internal fun withoutTaskSnapshot(): StoredMessage {
         if (role != "user" || hidden || displayKind != null || TASK_HEADER !in text) return this
@@ -238,13 +286,14 @@ class ChatApi(
         val scope = scopeFor?.invoke(id)
         val root = reads.kept(
             "api/sessions/$id/messages",
-            mapOf("limit" to HISTORY_PAGE, "order" to "latest", "inline_images" to false),
+            mapOf("limit" to HISTORY_PAGE, "order" to "latest", "inline_images" to false, "include_compacted" to true),
         ).jsonObject
         val rows = parseRows(root)
         return HistoryPage(
             rows, root.string("session_id"), root.string("profile"),
             if (networkReceipts) rows else emptyList(),
-            hasEarlier = rows.size >= HISTORY_PAGE,
+            hasEarlier = more(root) ?: (rows.size >= HISTORY_PAGE),
+            displayComplete = networkReceipts && more(root) == false,
             requestScope = scope,
         )
     }
@@ -264,16 +313,17 @@ class ChatApi(
         val offset = (current.rows.size - EARLIER_OVERLAP).coerceAtLeast(0)
         val root = reads.fresh(
             "api/sessions/$id/messages",
-            mapOf("limit" to limit, "offset" to offset, "order" to "latest", "inline_images" to false),
+            mapOf("limit" to limit, "offset" to offset, "order" to "latest", "inline_images" to false, "include_compacted" to true),
         ).jsonObject
         val page = HistoryPage(parseRows(root), root.string("session_id"), root.string("profile"))
         if (!sameLineage(current, page)) throw IOException("History of $id changed while paging")
         val at = page.rows.indexOfFirst { it.rowId == anchor.rowId }
         if (at < 0) throw IOException("History of $id moved while paging: row ${anchor.rowId} is not in the previous page")
         if (at == 0) {
-            // Nothing older than the anchor came back. A short answer means the backend reached
-            // the start of the history; a full one means new rows outran the window.
-            if (page.rows.size < limit) return current.copy(hasEarlier = false)
+            // Older servers omit has_more, so only a short page proves the end there.
+            if (!(more(root) ?: (page.rows.size == limit))) {
+                return current.copy(hasEarlier = false, displayComplete = more(root) == false)
+            }
             throw IOException("History of $id moved while paging: no row older than ${anchor.rowId}")
         }
         val older = page.rows.subList(0, at)
@@ -282,10 +332,13 @@ class ChatApi(
             session = current.session,
             profile = current.profile,
             receiptRows = older + current.receiptRows,
-            hasEarlier = page.rows.size == limit,
+            hasEarlier = more(root) ?: (page.rows.size == limit),
+            displayComplete = more(root) == false,
             requestScope = current.requestScope,
         )
     }
+
+    private fun more(root: JsonObject): Boolean? = (root["pagination"] as? JsonObject)?.bool("has_more")
 
     private fun parseRows(root: JsonObject): List<StoredMessage> =
         (root["messages"] as? JsonArray ?: root["data"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::message) }.orEmpty()
@@ -457,20 +510,29 @@ class ChatApi(
             // background process, results of subagents, a notice. The user did not write it.
             val toModel = role == "user" && kind != null && kind != STEER
             // Older servers wrote the same notices without a kind; only their opening tells them apart.
-            val shown = obj.string("display_content") ?: text
+            val summary = obj.flag("_compressed_summary")
+            val projection = (obj["display_content"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val shown = projection ?: if (summary) "" else text
             val oldNotice = role == "user" && kind == null && OLD_NOTICES.any { shown.startsWith(it) }
             return StoredMessage(
                 rowId = obj.long("id") ?: 0,
                 role = role,
                 text = shown,
-                reasoning = obj.string("reasoning") ?: obj.string("reasoning_content"),
-                toolCalls = calls,
+                reasoning = if (summary || "display_reasoning" in obj) obj.string("display_reasoning")
+                    else obj.string("reasoning") ?: obj.string("reasoning_content"),
+                commentary = (obj["display_commentary"] as? JsonArray)?.mapNotNull {
+                    (it as? JsonPrimitive)?.takeIf { part -> part.isString }?.content?.takeIf(String::isNotBlank)
+                }.orEmpty(),
+                toolCalls = if (summary) emptyList() else calls,
                 toolName = obj.string("tool_name"),
                 toolCallId = obj.string("tool_call_id"),
                 timestamp = obj.double("timestamp") ?: 0.0,
-                hidden = kind == "hidden" || toModel || oldNotice || obj.bool("_compressed_summary") == true,
-                images = images,
+                hidden = kind == "hidden" || toModel || oldNotice || summary && shown.isBlank(),
+                images = if (summary) emptyList() else images,
                 displayKind = kind,
+                uid = (obj["message_uid"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank),
+                compacted = obj.flag("compacted"),
+                submissionId = (obj["display_metadata"] as? JsonObject)?.string("submission_id"),
             ).withoutTaskSnapshot()
         }
 

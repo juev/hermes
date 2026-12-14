@@ -715,6 +715,7 @@ internal class HistoryBackend : mockwebserver3.Dispatcher() {
     @Volatile var holdAttach = false
     @Volatile var holdSecond = false
     @Volatile var receipts = false
+    @Volatile var echoSubmission = false
     @Volatile var partialReceipt = false
     @Volatile var toolRich = false
     private val addressed = mutableListOf<Int>()
@@ -816,6 +817,14 @@ internal class HistoryBackend : mockwebserver3.Dispatcher() {
                         running = true
                         inflight = "partial"
                         if (receipts) synchronized(this@HistoryBackend) { userRowId = nextRow++; rows += row(userRowId!!, "user", prompt) }
+                        if (echoSubmission) synchronized(this@HistoryBackend) {
+                            val submission = checkNotNull(params?.get("submission_id"))
+                            userRowId = nextRow++
+                            rows += buildJsonObject {
+                                put("id", userRowId!!); put("role", "user"); put("content", prompt)
+                                putJsonObject("display_metadata") { put("submission_id", submission) }
+                            }.toString()
+                        }
                         val ack = buildJsonObject { put("status", "streaming"); if (receipts) put("user_row_id", userRowId!!) }.toString()
                         if (!ackLast) reply(webSocket, id, ack)
                         event(webSocket, "message.start", "live1", "{}")

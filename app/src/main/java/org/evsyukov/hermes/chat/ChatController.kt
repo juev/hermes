@@ -1760,7 +1760,8 @@ class ChatController(
             val sendId = sends.begin()
             val key = "local$localNamespace:${keys.incrementAndGet()}"
             val shown = attachments.map { Attachment(it.name, it.name, it.image) }
-            edit { it.copy(items = it.items + ChatItem.User(key, text, shown, delivery = Delivery.SENDING, time = nowSeconds()), running = true, error = null) }
+            val submissionId = if (fromComposer) UUID.randomUUID().toString() else null
+            edit { it.copy(items = it.items + ChatItem.User(key, text, shown, delivery = Delivery.SENDING, time = nowSeconds(), submissionId = submissionId), running = true, error = null) }
             val localUser = _state.value.items.last() as ChatItem.User
             observationBook.active?.let { id -> observationWrites[id]?.let { if (!session.observations.valid(it.ticket, _state.value.storedId.orEmpty())) observationBook.sealActive() } }
             val observationId = observationBook.begin(origin.owner.profileId, session.observationServer, _state.value.storedId.orEmpty(), origin.owner.generation, localUser,
@@ -1804,7 +1805,7 @@ class ChatController(
                             publish(origin.owner) { synchronized(lock) { observationBook.moveSession(observationId, _state.value.storedId.orEmpty()); stageObservations() } }
                             synchronized(lock) { persistObservations() }
                             val proofOrigin = ReceiptOrigin(origin.owner.profileId, origin.owner.generation, live, operation().transport.get(), liveRemoteProfile)
-                            val ack = submitPromptRpc(live, prompt, fromComposer)
+                            val ack = submitPromptRpc(live, prompt, submissionId)
                             publish(origin.owner) { synchronized(lock) { observationBook.bind(observationId, key, proofOrigin, prompt, ack); syncObservations() } }
                             markDelivery(key, Delivery.SENT)
                             hold.submitted()
@@ -1837,15 +1838,15 @@ class ChatController(
         start?.invoke()
     }
 
-    private suspend fun submitPromptRpc(live: String, prompt: String, fromComposer: Boolean): JsonElement {
+    private suspend fun submitPromptRpc(live: String, prompt: String, submissionId: String?): JsonElement {
         val params = buildJsonObject {
             put("session_id", live)
             put("text", prompt)
-            if (fromComposer) put("queued", true)
+            if (submissionId != null) put("queued", true)
         }
-        if (!fromComposer) return rpc("prompt.submit", params)
+        if (submissionId == null) return rpc("prompt.submit", params)
 
-        val withId = JsonObject(params + ("submission_id" to JsonPrimitive(UUID.randomUUID().toString())))
+        val withId = JsonObject(params + ("submission_id" to JsonPrimitive(submissionId)))
         return try {
             rpc("prompt.submit", withId)
         } catch (error: RpcException) {
