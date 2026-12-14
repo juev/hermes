@@ -496,23 +496,25 @@ class ChatApi(
             // background process, results of subagents, a notice. The user did not write it.
             val toModel = role == "user" && kind != null && kind != STEER
             // Older servers wrote the same notices without a kind; only their opening tells them apart.
-            val shown = obj.string("display_content") ?: text
+            val summary = obj.flag("_compressed_summary")
+            val projection = (obj["display_content"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            val shown = projection ?: if (summary) "" else text
             val oldNotice = role == "user" && kind == null && OLD_NOTICES.any { shown.startsWith(it) }
             return StoredMessage(
                 rowId = obj.long("id") ?: 0,
                 role = role,
                 text = shown,
-                reasoning = if ("display_reasoning" in obj) obj.string("display_reasoning")
+                reasoning = if (summary || "display_reasoning" in obj) obj.string("display_reasoning")
                     else obj.string("reasoning") ?: obj.string("reasoning_content"),
                 commentary = (obj["display_commentary"] as? JsonArray)?.mapNotNull {
                     (it as? JsonPrimitive)?.takeIf { part -> part.isString }?.content?.takeIf(String::isNotBlank)
                 }.orEmpty(),
-                toolCalls = calls,
+                toolCalls = if (summary) emptyList() else calls,
                 toolName = obj.string("tool_name"),
                 toolCallId = obj.string("tool_call_id"),
                 timestamp = obj.double("timestamp") ?: 0.0,
-                hidden = kind == "hidden" || toModel || oldNotice || obj.bool("_compressed_summary") == true,
-                images = images,
+                hidden = kind == "hidden" || toModel || oldNotice || summary && shown.isBlank(),
+                images = if (summary) emptyList() else images,
                 displayKind = kind,
                 uid = (obj["message_uid"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank),
                 compacted = obj.flag("compacted"),

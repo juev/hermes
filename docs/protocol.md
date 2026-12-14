@@ -354,6 +354,8 @@ parameters a client sends; the shapes were observed on v0.22.5 against the dashb
   `display_reasoning` when present, including an empty projection. Interim blocks are not final
   answers, read receipts or notification candidates. A `message.complete` replaces streamed
   answer text, not progress updates. Never infer public updates from raw provider items.
+  A `_compressed_summary` row can carry the previous public reply under `display_content`.
+  Do not show its raw body or an explicitly hidden row.
 
 - A stored row of `GET /api/sessions/{id}/messages` carries `role` (`user`, `assistant`, `tool`, and a
   `session_meta` row that is empty and skipped), `content` (a plain string in all 773 rows sampled; the
