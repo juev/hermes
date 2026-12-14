@@ -71,13 +71,18 @@ class ReadingPositionTest {
         assertThat(listOf(stored, live).readingIndex(saved)).isEqualTo(0)
     }
 
-    @Test fun `reopen inside a completed live answer after another turn`() = liveAnswer(retained = false)
+    @Test fun `reopen inside a completed live answer after another turn`() = liveAnswer(ReadingCase.REOPEN)
 
-    @Test fun `an incoming card keeps the reader on the retained live copy`() = liveAnswer(retained = true)
+    @Test fun `an incoming card keeps the reader on the retained live copy`() = liveAnswer(ReadingCase.LIVE)
 
-    @Test fun `an incoming card keeps the reader on the stored copy`() = liveAnswer(retained = true, readStored = true)
+    @Test fun `an incoming card keeps the reader on the stored copy`() = liveAnswer(ReadingCase.STORED)
 
-    private fun liveAnswer(retained: Boolean, readStored: Boolean = false) {
+    @Test fun `an incoming card keeps the reader inside a reply without a receipt`() = liveAnswer(ReadingCase.LEGACY)
+
+    private enum class ReadingCase { REOPEN, LIVE, STORED, LEGACY }
+
+    private fun liveAnswer(case: ReadingCase) {
+        val retained = case == ReadingCase.LIVE || case == ReadingCase.STORED
         val app = ApplicationProvider.getApplicationContext<Application>()
         val gateway = LiveGateway()
         val server = LiveServer(gateway)
@@ -114,7 +119,7 @@ class ReadingPositionTest {
                     }
                     gateway.start("Next")
                     gateway.delta(answer)
-                    gateway.complete(receipt = true)
+                    gateway.complete(receipt = case != ReadingCase.LEGACY)
                     gateway.deliver()
                     first.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.let { row ->
                         !row.streaming && row.text == answer && row.key.startsWith("live")
@@ -130,7 +135,7 @@ class ReadingPositionTest {
                 compose.waitUntil(10_000) { !first.state.value.loading && index("a4") >= 0 }
                 assertThat(index(liveKey)).isEqualTo(0)
                 assertThat(index("a4")).isGreaterThan(0)
-                if (readStored) {
+                if (case == ReadingCase.STORED) {
                     // Compose the stored Markdown before placing its measured row at the edge.
                     list.performScrollToIndex(index("a4"))
                     compose.waitUntil(10_000) { answers.fetchSemanticsNodes().isNotEmpty() }
@@ -148,13 +153,29 @@ class ReadingPositionTest {
                 val text = checkNotNull(visibleAnswer()).assertIsDisplayed()
                 return list.fetchSemanticsNode().boundsInRoot.bottom - text.fetchSemanticsNode().positionInRoot.y
             }
+            if (case == ReadingCase.LEGACY) {
+                offset()
+                runBlocking {
+                    gateway.start("Later")
+                    gateway.delta("Later reply" + " extra words".repeat(400))
+                    gateway.complete(receipt = true)
+                    gateway.deliver()
+                }
+                compose.waitUntil(10_000) { compose.onNodeWithText("Later reply", substring = true).isDisplayed() }
+                list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 37f) }
+                compose.waitForIdle()
+                assertThat(first.readingPosition).isEqualTo(ReadingPosition("a6", 37))
+                assertThat(index(liveKey)).isGreaterThan(0)
+                list.performScrollToIndex(index(liveKey))
+            }
             val before = offset()
             list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 137f) }
             compose.waitForIdle()
             val expected = offset()
             assertThat(expected).isNotEqualTo(before)
-            if (retained) {
-                assertThat(first.readingPosition).isEqualTo(ReadingPosition("a4", 137))
+            if (case != ReadingCase.REOPEN) {
+                if (retained) assertThat(first.readingPosition).isEqualTo(ReadingPosition("a4", 137))
+                val beforeCard = index(liveKey)
                 val card = HermesJson.parseToJsonElement("""{"op_id":"op9","seq":1,"deadline_at":1800000000,"timeout_seconds":600,"tool_call_id":"call_9","targets":[
                     {"name":"mail","kind":"connector","action":"connect","state":"initiated","connect_url":"https://connect.example/mail"}]}""")
                 runBlocking {
@@ -164,14 +185,18 @@ class ReadingPositionTest {
                 compose.waitUntil(10_000) { index("connection:op9") == 0 }
                 assertThat(offset()).isEqualTo(expected)
                 val liveIndex = index(liveKey)
-                assertThat(liveIndex).isEqualTo(1)
-                assertThat(index("a4")).isGreaterThan(liveIndex)
-                val expectedIndex = if (readStored) index("a4") else liveIndex
+                assertThat(liveIndex).isEqualTo(beforeCard + 1)
+                if (retained) assertThat(index("a4")).isGreaterThan(liveIndex)
+                val expectedIndex = if (case == ReadingCase.STORED) index("a4") else liveIndex
                 compose.runOnIdle { first.close(); current = null }
                 compose.waitForIdle()
                 // Same text and offset on the other copy would mask a jump. Check the actual list row too.
                 assertThat(draft.scrollIndex).isEqualTo(expectedIndex)
                 assertThat(draft.scrollOffset).isEqualTo(137)
+                if (case == ReadingCase.LEGACY) {
+                    val saved = runBlocking { session.ReadingPlace(session.owner(), "s1").read() }
+                    assertThat(saved?.key).isNotEqualTo("a4")
+                }
                 return
             }
             compose.runOnIdle { first.close(); current = null }
