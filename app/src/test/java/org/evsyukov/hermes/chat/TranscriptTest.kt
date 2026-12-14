@@ -19,6 +19,15 @@ class TranscriptTest {
         events.fold(start) { items, e -> reduce(items, e, keys) }
 
     @Test
+    fun `a quoted hint or an unrelated path is not a native attachment`() {
+        val dir = "/profile/cache/documents/native-inputs/${"a".repeat(64)}"
+        for (text in listOf("[Image attached at: /other/photo.png]", "[Image attached at: $dir/../photo.png]",
+            "[Image attached at: $dir/photo.png]\nExample", "[Image attached at: $dir/notes.txt]")) {
+            assertThat(splitUserText(text)).isEqualTo(text to emptyList<Attachment>())
+        }
+    }
+
+    @Test
     fun `citation removal preserves autolinks and cannot create Markdown images or join code spans`() {
         val marker = "\uE200cite\uE202turn1view0\uE201"
         val url = "<https://example.org/?q=$marker>"

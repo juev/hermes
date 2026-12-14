@@ -1,8 +1,10 @@
 package org.evsyukov.hermes.chat
 
 import org.intellij.markdown.MarkdownElementTypes
+import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
+import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.parser.MarkdownParser
 
 private val CITATION = Regex(""" ?\uE200cite(?:\uE202turn[0-9]+[a-z]+[0-9]+)++\uE201""")
@@ -14,21 +16,23 @@ internal fun stripCitations(text: String): String {
     fun visit(node: ASTNode) {
         when (node.type) {
             MarkdownElementTypes.CODE_SPAN, MarkdownElementTypes.CODE_FENCE, MarkdownElementTypes.CODE_BLOCK,
-            MarkdownElementTypes.LINK_DESTINATION -> literals.add(node.startOffset until node.endOffset)
+            MarkdownElementTypes.LINK_DESTINATION, MarkdownElementTypes.AUTOLINK,
+            MarkdownTokenTypes.AUTOLINK, MarkdownTokenTypes.URL, GFMTokenTypes.GFM_AUTOLINK -> literals.add(node.startOffset until node.endOffset)
             else -> node.children.forEach { visit(it) }
         }
     }
-    if ('`' in text || "~~~" in text || "    " in text || '\t' in text || '[' in text) {
-        visit(MarkdownParser(GFMFlavourDescriptor()).buildMarkdownTreeFromString(text))
-    }
+    visit(MarkdownParser(GFMFlavourDescriptor()).buildMarkdownTreeFromString(text))
     var literal = 0
     return CITATION.replace(text) { match ->
         while (literal < literals.size && literals[literal].last < match.range.first) literal++
+        val previous = text.getOrNull(match.range.first - 1)
         val next = text.getOrNull(match.range.last + 1)
         when {
             literal < literals.size && match.range.first in literals[literal] -> match.value
-            match.value.startsWith(' ') && next != null && !next.isWhitespace() && next !in ".,;:!?)]" -> " "
-            else -> ""
+            previous == null || previous.isWhitespace() || next == null || next.isWhitespace() -> ""
+            // Never glue Markdown tokens together (for example, turning a link into an image).
+            next in ".,;:!?)]" && (previous.isLetterOrDigit() || match.value.startsWith(' ')) -> ""
+            else -> " "
         }
     }
 }

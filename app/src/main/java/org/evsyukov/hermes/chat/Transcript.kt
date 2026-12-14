@@ -122,6 +122,7 @@ sealed interface ChatItem {
     }
 }
 
+private val NATIVE_IMAGE = Regex("""\[Image attached at: (/(?:[\w./ -]*/)?cache/documents/native-inputs/[a-f0-9]{64}/[\w. -]+)\]""")
 private val ATTACHMENT_LINE = Regex("""^@(image|file):(.+)$""")
 private val MEDIA_LINE = Regex("""(?m)^[\t ]*[`"']?MEDIA:\s*[`"']?([^`"'\n]+?)[`"']?[\t ]*$""")
 private val MEDIA_INLINE = Regex("""[`"']?MEDIA:\s*(`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|[^\s`"]+)""")
@@ -142,7 +143,12 @@ fun splitUserText(text: String): Pair<String, List<Attachment>> {
     // Pictures sent to the model are named by `@image:` lines the server appends after the context.
     val appended = if (cut == null) emptyList() else text.substring(cut).lines().filter { it.trim().startsWith("@image:") }
     val attachments = mutableListOf<Attachment>()
-    val kept = (written.lines() + appended).filter { line -> line.trim() !in IMAGE_PLACEHOLDERS }.filter { line ->
+    val lines = written.trimEnd().lines().filter { it.trim() !in IMAGE_PLACEHOLDERS }
+    // Native image hints form a trailing block, not arbitrary paths embedded in prose.
+    val refs = lines.asReversed().asSequence().map { NATIVE_IMAGE.matchEntire(it)?.groupValues?.get(1) }
+        .takeWhile { it != null && "/../" !in it && "/./" !in it && it.substringAfterLast('.').lowercase() in IMAGE_EXT }
+        .map { "@image:$it" }.toList().asReversed()
+    val kept = (lines.dropLast(refs.size) + refs + appended).filter { line ->
         val match = ATTACHMENT_LINE.matchEntire(line.trim()) ?: return@filter true
         val path = match.groupValues[2].trim()
         val name = path.substringAfterLast('/')
@@ -244,8 +250,10 @@ fun mediaPaths(text: String): List<String> = MEDIA_INLINE.findAll(text)
     .distinct()
     .toList()
 
+internal fun String.isSilentReply(): Boolean = isBlank() || trim() == "[SILENT]"
+
 /** Visible answer text; files from `MEDIA:` lines have their own cards. */
-fun replyText(text: String): String = stripCitations(text.replace(MEDIA_LINE, "")).trim()
+fun replyText(text: String): String = if (text.isSilentReply()) "" else stripCitations(text.replace(MEDIA_LINE, "")).trim()
 
 private val CONTEXT_KEYS = listOf("command", "query", "url", "path", "file_path", "pattern", "name", "action", "goal", "task", "question")
 

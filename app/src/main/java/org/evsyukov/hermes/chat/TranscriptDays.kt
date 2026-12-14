@@ -61,8 +61,16 @@ internal fun transcriptRows(
     for (item in items) {
         val at = item.time
         if (at != null) while (waiting.firstOrNull()?.time?.let { it < at } == true) ask(waiting.removeFirst())
-        open(at)
-        rows += TranscriptRow.Message(item)
+        val visible = when (item) {
+            is ChatItem.Assistant -> item.streaming || item.error != null || item.interrupted ||
+                item.parts.any { it !is Part.Text || !it.text.isSilentReply() }
+            is ChatItem.CronReport -> !item.text.isSilentReply()
+            is ChatItem.User -> item.text.isNotBlank() || item.attachments.isNotEmpty() ||
+                item.invocation != null || item.delivery != Delivery.SENT
+            is ChatItem.Command -> true
+        }
+        if (visible || item.key in attached) open(at)
+        if (visible) rows += TranscriptRow.Message(item)
         under[item.key]?.forEach { rows += TranscriptRow.Ask(it) }
         attached[item.key]?.forEach { rows += TranscriptRow.Subagent(it) }
     }

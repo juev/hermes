@@ -18,6 +18,20 @@ class TranscriptDaysTest {
     private val second = LocalDate.of(2026, 10, 31)
 
     @Test
+    fun `a silent turn keeps its cards and never hides a pending turn, error or media`() {
+        val silent = ChatItem.Assistant("a", listOf(Part.Text("[SILENT]")), streaming = false)
+        val card = SubagentCard("s1", "Check", SubagentStatus.RUNNING, anchor = "a")
+        val pending = silent.copy(key = "b", streaming = true)
+        val failed = silent.copy(key = "c", error = "failed")
+        val media = silent.copy(key = "d", parts = listOf(Part.Text("MEDIA:/reports/plot.png")))
+        val image = ChatItem.User("e", "", listOf(Attachment("image.png", "image.png", true)))
+        assertThat(transcriptRows(listOf(silent, pending, failed, media, image), zone, subagents = listOf(card))).containsExactly(
+            TranscriptRow.Subagent(card), TranscriptRow.Message(pending), TranscriptRow.Message(failed),
+            TranscriptRow.Message(media), TranscriptRow.Message(image),
+        ).inOrder()
+    }
+
+    @Test
     fun `empty and silent messages do not open a day but real content still does`() {
         val blank = ChatItem.Assistant("a", emptyList(), streaming = false, time = at(first, 8))
         val silent = blank.copy(key = "b", parts = listOf(Part.Text(" [SILENT]\n")))
@@ -32,7 +46,7 @@ class TranscriptDaysTest {
     @Test
     fun `a day row stands before the first message of each day and only there`() {
         val a = user("a", at(first, 9))
-        val b = ChatItem.Assistant("b", emptyList(), streaming = false, time = at(first, 23))
+        val b = ChatItem.Assistant("b", listOf(Part.Text("Answer")), streaming = false, time = at(first, 23))
         val c = ChatItem.CronReport("c", "job", "text", time = at(second, 0))
         val d = user("d", at(second, 12))
 
@@ -48,10 +62,10 @@ class TranscriptDaysTest {
 
     @Test
     fun `a subagent card stands under the turn that spawned it and keeps its place as later turns arrive`() {
-        val a = ChatItem.Assistant("a", emptyList(), streaming = false, time = at(first, 9))
+        val a = ChatItem.Assistant("a", listOf(Part.Text("Answer")), streaming = false, time = at(first, 9))
         val card = SubagentCard("s1", "Read the docs", SubagentStatus.RUNNING, anchor = "a")
         val b = user("b", at(first, 10))
-        val c = ChatItem.Assistant("c", emptyList(), streaming = false, time = at(second, 9))
+        val c = ChatItem.Assistant("c", listOf(Part.Text("Answer")), streaming = false, time = at(second, 9))
         val later = SubagentCard("s2", "Fetch the issues", SubagentStatus.QUEUED, anchor = "c")
 
         assertThat(transcriptRows(listOf(a, b, c), zone, subagents = listOf(card, later))).containsExactly(
@@ -101,9 +115,9 @@ class TranscriptDaysTest {
     fun `a question no answer holds keeps its place by time as new messages and a new day come`() {
         val a = user("a", at(first, 9))
         val card = loose("r1", at(first, 10))
-        val b = ChatItem.Assistant("b", emptyList(), streaming = false, time = at(first, 11))
+        val b = ChatItem.Assistant("b", listOf(Part.Text("Answer")), streaming = false, time = at(first, 11))
         val later = user("c", at(second, 8))
-        val laterAnswer = ChatItem.Assistant("d", emptyList(), streaming = false, time = at(second, 9))
+        val laterAnswer = ChatItem.Assistant("d", listOf(Part.Text("Answer")), streaming = false, time = at(second, 9))
 
         assertThat(transcriptRows(listOf(a, b), zone, questions = listOf(card))).containsExactly(
             TranscriptRow.Day(first),
