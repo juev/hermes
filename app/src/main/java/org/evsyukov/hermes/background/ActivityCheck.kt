@@ -28,7 +28,8 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.evsyukov.hermes.HermesApplication
 import org.evsyukov.hermes.R
-import org.evsyukov.hermes.chat.replyText
+import org.evsyukov.hermes.chat.mediaPaths
+import org.evsyukov.hermes.chat.notificationPreview
 import org.evsyukov.hermes.data.remote.ChatSummary
 import org.evsyukov.hermes.data.server.ServerSession
 import java.util.concurrent.TimeUnit
@@ -107,7 +108,11 @@ class ActivityCheck(private val context: Context) {
                 } else {
                     // Activity is not an answer: reasoning, tool runs and the user's own words move it too.
                     val reply = try {
-                        api.lastReply(chat.id, after = since)
+                        api.lastReply(chat.id, after = since) { row ->
+                            notificationPreview(row.text).ifBlank {
+                                if (mediaPaths(row.text).isEmpty()) null else context.getString(R.string.notify_new_message)
+                            }
+                        }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -119,8 +124,8 @@ class ActivityCheck(private val context: Context) {
                     if (reply != null) {
                         announce(
                             chat.id,
-                            chat.label.ifBlank { context.getString(R.string.common_new_chat) },
-                            replyText(reply.text).take(400).ifBlank { context.getString(R.string.notify_new_message) },
+                            chat.title.ifBlank { context.getString(R.string.common_new_chat) },
+                            reply,
                             chat.source == ANDROID,
                         )
                         shown++
