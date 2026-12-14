@@ -719,10 +719,15 @@ private fun EmptyChat(serverName: String, suggestions: Boolean, onSuggestion: (S
     }
 }
 
-internal fun List<TranscriptRow>.readingIndex(saved: ReadingPosition): Int = indexOfFirst { row ->
-    val item = (row as? TranscriptRow.Message)?.item
-    item?.key == saved.key || (item is ChatItem.Assistant && saved.key.startsWith('a') &&
-        saved.key.drop(1).toLong() in item.alternateRowIds)
+internal fun List<TranscriptRow>.readingIndex(saved: ReadingPosition): Int {
+    val exact = indexOfFirst { (it as? TranscriptRow.Message)?.item?.key == saved.key }
+    if (exact >= 0 || !saved.key.startsWith('a')) return exact
+    val id = saved.key.drop(1).toLong()
+    // In the reversed list a retained live copy precedes the folded server answer.
+    return indexOfLast { row ->
+        val item = (row as? TranscriptRow.Message)?.item
+        item is ChatItem.Assistant && id in item.alternateRowIds
+    }
 }
 
 private fun rowKey(row: TranscriptRow): String = when (row) {

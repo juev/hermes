@@ -179,7 +179,7 @@ internal class ObservationBook {
             val rows = array?.mapNotNull(::positive).orEmpty()
             val users = obj["user_row_ids"] as? JsonArray
             val valid = (obj["complete"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == true &&
-                array != null && rows.size == array.size && rows.isNotEmpty() && rows.distinct().size == rows.size && rows.zipWithNext().all { it.first < it.second } &&
+                array != null && rows.size == array.size && rows.size >= 2 && rows.distinct().size == rows.size && rows.zipWithNext().all { it.first < it.second } &&
                 final != null && rows.first() == user && rows.last() == final && (!obj.containsKey("user_row_ids") || users != null && users.mapNotNull(::positive) == listOf(user) && users.size == 1) &&
                 (!payload.containsKey("partial") || (payload["partial"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull == false) && (payload["status"] as? JsonPrimitive)?.contentOrNull == "complete"
             return CompletionProof(origin, user, final, rows, (payload["text"] as? JsonPrimitive)?.takeIf { it.isString }?.content, valid)
