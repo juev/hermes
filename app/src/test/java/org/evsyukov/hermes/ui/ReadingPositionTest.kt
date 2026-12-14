@@ -167,16 +167,20 @@ class ReadingPositionTest {
                 assertThat(first.readingPosition).isEqualTo(ReadingPosition("a6", 37))
                 assertThat(index(liveKey)).isGreaterThan(0)
                 list.performScrollToIndex(index(liveKey))
+                offset() // The first placement can be clamped while Markdown is still a placeholder.
+                list.performScrollToIndex(index(liveKey))
             }
             val before = offset()
             list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 137f) }
             compose.waitForIdle()
             val expected = offset()
             assertThat(expected).isNotEqualTo(before)
+            if (case == ReadingCase.LEGACY) {
+                assertThat(compose.onNodeWithText("Later reply", substring = true).isDisplayed()).isFalse()
+            }
             if (case != ReadingCase.REOPEN) {
                 if (retained) assertThat(first.readingPosition).isEqualTo(ReadingPosition("a4", 137))
                 val beforeCard = index(liveKey)
-                println("RP178 case=$case beforeCard=$beforeCard before=$before expected=$expected")
                 val card = HermesJson.parseToJsonElement("""{"op_id":"op9","seq":1,"deadline_at":1800000000,"timeout_seconds":600,"tool_call_id":"call_9","targets":[
                     {"name":"mail","kind":"connector","action":"connect","state":"initiated","connect_url":"https://connect.example/mail"}]}""")
                 runBlocking {
@@ -192,7 +196,6 @@ class ReadingPositionTest {
                 compose.runOnIdle { first.close(); current = null }
                 compose.waitForIdle()
                 // Same text and offset on the other copy would mask a jump. Check the actual list row too.
-                println("RP178 case=$case actual=${draft.scrollIndex}:${draft.scrollOffset} expectedIndex=$expectedIndex")
                 assertThat(draft.scrollIndex).isEqualTo(expectedIndex)
                 assertThat(draft.scrollOffset).isEqualTo(137)
                 if (case == ReadingCase.LEGACY) {
