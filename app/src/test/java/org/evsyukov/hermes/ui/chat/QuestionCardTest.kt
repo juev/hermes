@@ -275,6 +275,21 @@ class QuestionCardTest {
     }
 
     @Test
+    fun `a connection card without a matching tool keeps the reader at the end`() {
+        val chat = open(history = 12)
+        compose.waitForIdle()
+        val card = json("""{"op_id":"op9","seq":1,"deadline_at":1800000000,"timeout_seconds":600,"tool_call_id":"call_9","targets":[
+            {"name":"mail","kind":"connector","action":"connect","state":"initiated","connect_url":"https://connect.example/mail"}]}""")
+        runBlocking {
+            gateway.event("connection.request", card as JsonObject)
+            gateway.deliver()
+            withTimeout(5_000) { chat.state.first { it.connections.any { op -> op.opId == "op9" } } }
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText(string(org.evsyukov.hermes.R.string.connect_continue)).assertIsDisplayed()
+    }
+
+    @Test
     fun `a reader of older messages is told a question waits, and is not moved until they ask`() {
         open(history = 12)
         compose.onNodeWithTag("transcript").performScrollToNode(hasText("Answer 0", substring = true))

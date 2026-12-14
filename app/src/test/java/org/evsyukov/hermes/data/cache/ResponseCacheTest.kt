@@ -38,6 +38,29 @@ class ResponseCacheTest {
     }
 
     @Test
+    fun `reading anchors stay separate from the sidebar and other profiles and chats`() = runBlocking {
+        val first = "history:old:[false]:s1"
+        val second = "history:old:[false]:s2"
+        val fresh = "history:new:[false]:s1"
+        val mark = ReadingPosition("a24", 37)
+        cache.savePosition("home", first, mark)
+        assertThat(cache.position("work", first)).isNull()
+        assertThat(cache.position("home", second)).isNull()
+        assertThat(cache.position("home", fresh)).isNull()
+        assertThat(cache.savedChats("home", "history:old:[false]:")).isEmpty()
+        cache.savePosition("work", first, mark)
+        cache.savePosition("home", fresh, mark)
+        cache.clear()
+        assertThat(cache.position("home", first)).isEqualTo(mark)
+        cache.forgetRetiredHistory("home", "old")
+        assertThat(cache.position("home", first)).isNull()
+        assertThat(cache.position("work", first)).isEqualTo(mark)
+        assertThat(cache.position("home", fresh)).isEqualTo(mark)
+        cache.savePosition("home", fresh, null)
+        assertThat(cache.position("home", fresh)).isNull()
+    }
+
+    @Test
     fun `old saved task snapshots disappear offline without losing paging anchors`() = runBlocking {
         val summary = ChatSummary("s", "Chat", "", "", null, 0.0, 0.0, 2, false, false, false)
         val snapshot = "[Your active task list was preserved across context compression]\n- [ ] next. Check (pending)"

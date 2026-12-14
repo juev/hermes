@@ -26,6 +26,7 @@ import okhttp3.OkHttpClient
 import org.evsyukov.hermes.AppStrings
 import org.evsyukov.hermes.data.auth.TokenCipher
 import org.evsyukov.hermes.data.cache.CacheDatabase
+import org.evsyukov.hermes.data.cache.ReadingPosition
 import org.evsyukov.hermes.data.cache.ResponseCache
 import org.evsyukov.hermes.data.remote.GatewayChannel
 import org.evsyukov.hermes.data.remote.GatewayEvent
@@ -250,6 +251,31 @@ class FastHistoryTest {
             val session = checkNotNull(lastSession)
             assertThat(session.savedHistory(session.owner(), "s1")?.second?.rows).hasSize(120)
         } finally { gate.complete(Unit) }
+    }
+
+    @Test
+    fun `deletion retires the reading anchor even if undo finished while DELETE was in flight`() = runBlocking<Unit> {
+        val session = session(serve(PagedChat(4)))
+        val owner = session.owner()
+        val before = session.ReadingPlace(owner, "s1")
+        val position = ReadingPosition("u1", 37)
+        before.save(position)
+        val ticket = session.observations.capture(PROFILE, session.observationServer, "s1")
+        session.retainHistory(owner, ticket, "s1", session.chatFor(owner).recentHistory("s1"))
+        session.undoHistory(owner, "s1", 3L, null, emptyList(), before.scope) {}
+        val after = session.ReadingPlace(owner, "s1")
+        assertThat(before.current()).isFalse()
+        assertThat(after.read()).isEqualTo(position)
+        assertThat(session.savedHistory(owner, "s1")?.second?.rows).hasSize(2)
+
+        session.forgetHistory(owner, before.scope)
+        after.save(position)
+        val reopened = session.ReadingPlace(owner, "s1")
+        assertThat(reopened.read()).isNull()
+        assertThat(session.savedHistory(owner, "s1")).isNull()
+        reopened.save(position)
+        session.forgetHistory(owner, before.scope)
+        assertThat(reopened.read()).isEqualTo(position)
     }
 
     @Test

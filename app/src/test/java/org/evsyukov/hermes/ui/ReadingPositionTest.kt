@@ -1,6 +1,8 @@
 package org.evsyukov.hermes.ui
 
+import android.Manifest
 import android.app.Application
+import android.app.NotificationManager
 import android.os.Looper
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -16,8 +18,11 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
+import org.evsyukov.hermes.MainActivity
+import org.evsyukov.hermes.background.Notifications
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.settings.Settings
 import org.evsyukov.hermes.ui.chat.ChatScreen
@@ -54,8 +59,6 @@ class ReadingPositionTest {
             }
         }
         val list = compose.onNodeWithTag("transcript")
-        var departure = "initial"
-        var fixtureAtOpen: DraftNavigationTest? = null
         // Markdown can publish its text after the item provider has already indexed the row.
         fun visible(text: String) = compose.onNodeWithText(text, substring = true).also { node ->
             try {
@@ -64,20 +67,7 @@ class ReadingPositionTest {
                 val semantics = list.fetchSemanticsNode().config
                 val scroll = semantics[SemanticsProperties.VerticalScrollAxisRange]
                 val target = semantics[SemanticsProperties.IndexForKey]("u21")
-                val vm = checkNotNull(active)
-                val controller = checkNotNull(vm.chat.value)
-                val draft = checkNotNull(vm.draftOf(controller))
-                val fixture = checkNotNull(fixtureAtOpen)
-                val session = checkNotNull(fixture.container.connection.value).session
-                val place = session.ReadingPlace(session.owner(), "s1")
-                var disk = "unknown"
-                fixture.onMain { disk = place.read().toString() }
-                val visible = semantics[SemanticsProperties.IndexForKey]("a44")
-                val messages = (1..48).filter { compose.onNodeWithText("Message $it").isDisplayed() }
-                throw AssertionError("Not visible: $text; target=$target, scroll=${scroll.value()}/${scroll.maxValue()}, " +
-                    "departure=$departure draft=${draft.scrollIndex}:${draft.scrollOffset}, disk=$disk, " +
-                    "current=${place.current()} now=${controller.readingPosition} bound=${controller.capturePosition != null}, " +
-                    "tail=$visible visible=$messages error=${controller.state.value.error != null}", failure)
+                throw AssertionError("Not visible: $text; target=$target, scroll=${scroll.value()}/${scroll.maxValue()}", failure)
             }
             node.assertIsDisplayed()
         }
@@ -86,11 +76,9 @@ class ReadingPositionTest {
             return list.fetchSemanticsNode().boundsInRoot.bottom - row.fetchSemanticsNode().boundsInRoot.top
         }
         val cold = DraftNavigationTest()
-        fun open(fixture: DraftNavigationTest, vm: MainViewModel, count: Int) {
-            fixtureAtOpen = fixture
-            // Both the sidebar and the notification intent enter openChat with the stored id.
+        fun open(fixture: DraftNavigationTest, vm: MainViewModel, count: Int, id: String = "s1") {
             fixture.onMain {
-                vm.openChat("s1")
+                vm.openChat(id)
                 val opened = checkNotNull(vm.chat.value)
                 check(opened.state.value.storedId == "s1")
                 vm.chatShown(opened, true)
@@ -132,13 +120,7 @@ class ReadingPositionTest {
                 compose.waitForIdle()
                 expected = offset()
                 assertThat(expected).isNotEqualTo(before)
-                compose.runOnIdle {
-                    val old = checkNotNull(vm.chat.value)
-                    val bound = old.capturePosition != null
-                    val anchor = old.readingPosition
-                    check(vm.newChat() && old !== vm.chat.value)
-                    departure = "bound=$bound before=$anchor closed=${old.readingPosition} offset=$expected"
-                }
+                compose.runOnIdle { check(vm.newChat()) }
                 compose.waitForIdle()
                 server.messages = history(44)
                 open(first, vm, 44)
@@ -149,8 +131,31 @@ class ReadingPositionTest {
             }
             // New app container, draft memory, controller and Room connection, same stored profile.
             server.messages = history(48)
-            open(cold, cold.resume(profile), 48)
+            val app = ApplicationProvider.getApplicationContext<Application>()
+            shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+            Notifications(app).answer("s1", "Chat", "New reply", error = false)
+            val posted = shadowOf(app.getSystemService(NotificationManager::class.java)).getNotification("chat", "s1".hashCode())
+            val intent = shadowOf(checkNotNull(posted).contentIntent).savedIntent
+            assertThat(intent.component?.className).isEqualTo(MainActivity::class.java.name)
+            val vm = cold.resume(profile)
+            open(cold, vm, 48, checkNotNull(intent.getStringExtra(MainActivity.EXTRA_CHAT)))
             assertThat(offset()).isEqualTo(expected)
+
+            // A refresh of the open controller must not follow incoming replies while reading.
+            val reading = vm.chat.value
+            server.messages = history(50)
+            open(cold, vm, 50)
+            assertThat(vm.chat.value).isSameInstanceAs(reading)
+            assertThat(offset()).isEqualTo(expected)
+
+            list.performScrollToIndex(0)
+            visible("Message 50")
+            compose.runOnIdle { check(vm.newChat()) }
+            compose.waitForIdle()
+            server.messages = history(52)
+            open(cold, vm, 52)
+            visible("Message 52")
+            assertThat(list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()).isEqualTo(0f)
             compose.runOnIdle { active = null }
             compose.waitForIdle()
         }
