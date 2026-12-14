@@ -318,7 +318,7 @@ class MainViewModel(
                 if (!newChat(connection, owner)) draftsOf(connection).mostRecentChatId()?.let { openChat(it, connection, owner) }
                 pendingChat?.let { (server, id) ->
                     pendingChat = null
-                    if (server == null || server == owner.profileId) openChat(id, connection, owner)
+                    if ((server ?: container.servers.initialActiveId) == owner.profileId) openChat(id, connection, owner)
                 }
                 if (accessOwner != owner || accessConnection !== connection || accessJob?.isCancelled != false) checkAccess(owner, connection)
             }
@@ -607,7 +607,9 @@ class MainViewModel(
     fun openChat(id: String) {
         val connection = container.connection.value
         if (connection == null) {
-            pendingChat = container.servers.state.value.active?.id to id
+            val servers = container.servers
+            val server = servers.state.value.active?.id
+            pendingChat = if (server != null || !servers.loaded.value) server to id else null
             return
         }
         if (openChat(id, connection, connection.session.owner(), clearScreens = true)) _searchJourney.value = null

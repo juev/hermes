@@ -15,6 +15,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.Density
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -47,6 +49,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -417,6 +420,37 @@ class RecoveryNavigationTest {
             wire.sendEvent("message.complete", kotlinx.serialization.json.JsonObject(mapOf("text" to kotlinx.serialization.json.JsonPrimitive("wire reply"))))
             chat.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.text == "wire reply" }
         }
+    }
+
+    @Test
+    fun `a notification before disk load cannot open a chat on a newly added server`() = runBlocking<Unit> {
+        val original = RecoveryDispatcher()
+        val other = RecoveryDispatcher()
+        val address = server(original).url("/")
+        val file = java.io.File.createTempFile("notification-", ".preferences_pb", context.cacheDir)
+        dependencies += AutoCloseable { check(!file.exists() || file.delete()) }
+        val backing = PreferenceDataStoreFactory.create(scope = scope, produceFile = { file })
+        backing.edit {
+            it[stringPreferencesKey("state")] = """{"servers":[{"id":"old","name":"Old","baseUrl":"$address","proxy":{"type":"SOCKS5"}}]}"""
+        }
+        val release = CompletableDeferred<Unit>()
+        val delayed = object : DataStore<Preferences> by backing {
+            override val data = backing.data.onStart { release.await() }
+        }
+        val app = AppContainer(context, PlainCipher, serverData = delayed)
+        container = app
+        val vm = model(app)
+        viewModel = vm
+        assertThat(app.servers.loaded.value).isFalse()
+        vm.openChat("private-chat")
+        release.complete(Unit)
+        withTimeout(10_000) { app.servers.state.first { it.active?.requiresDirectConfirmation == true } }
+        app.servers.save(profile("new", "New", server(other)))
+        awaitProfile(app, "new")
+        awaitAccess(vm, Access.OK)
+        assertThat(original.paths).isEmpty()
+        assertThat(vm.chat.value?.state?.value?.storedId).isNotEqualTo("private-chat")
+        assertThat(other.paths.none { it.contains("private-chat") }).isTrue()
     }
 
     @Test

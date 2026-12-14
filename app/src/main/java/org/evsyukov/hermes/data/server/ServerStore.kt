@@ -58,6 +58,10 @@ class ServerStore(private val context: Context, private val cipher: TokenCipher,
     /** False until the state was read from disk once; the first screen waits for it. */
     val loaded: StateFlow<Boolean> = _loaded.asStateFlow()
 
+    /** A cold-start notification belongs to the first profile on disk, not the first one online. */
+    internal var initialActiveId: String? = null
+        private set
+
     val state: StateFlow<ServerState> = backing.data
         .map { prefs ->
             val sealed = prefs[KEY] ?: return@map ServerState()
@@ -76,7 +80,10 @@ class ServerStore(private val context: Context, private val cipher: TokenCipher,
             }
             decoded.state
         }
-        .onEach { _loaded.value = true }
+        .onEach {
+            if (!_loaded.value) initialActiveId = it.active?.id
+            _loaded.value = true
+        }
         .stateIn(scope, SharingStarted.Eagerly, ServerState())
 
     /** The state as it is on disk, for callers that run before [state] has loaded. */
