@@ -201,6 +201,16 @@ class ActivityCheckTest {
     }
 
     @Test
+    fun `empty Markdown does not replace the previous visible notification`() = runBlocking<Unit> {
+        history.sessions += session("quote", lastActive = 130.0)
+        history.rows["quote"] = listOf(answer(1, 120.0, "Ready"), answer(2, 130.0, ">"))
+
+        run()
+
+        assertThat(announced).containsExactly("quote" to "Ready")
+    }
+
+    @Test
     fun `local history posts once per discovered reply without a push preview or plugin`() = runBlocking<Unit> {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val manager = shadowOf(context.getSystemService(NotificationManager::class.java))

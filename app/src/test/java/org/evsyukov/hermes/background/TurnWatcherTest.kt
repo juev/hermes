@@ -199,6 +199,16 @@ class TurnWatcherTest {
     }
 
     @Test
+    fun `a parenthesized link destination never leaks its query into the notification`() {
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        watcher.bind("live-1", "stored-1", "Chat")
+
+        watcher.onEvent(complete("live-1", "See [report](https://example.org/doc(v1)?key=hidden) [OK]"))
+
+        assertThat(capturedAnswer("stored-1")).isEqualTo("See report [OK]")
+    }
+
+    @Test
     fun `an answer of another chat is announced while the app is in front`() {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         val front = TurnWatcher(context, scope, MutableStateFlow<Connection?>(null), Notifications(context), keep, inFront = { true })

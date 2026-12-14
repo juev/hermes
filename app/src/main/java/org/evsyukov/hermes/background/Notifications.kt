@@ -54,8 +54,11 @@ class Notifications(private val context: Context, private val enabled: () -> Boo
         return PendingIntent.getActivity(context, requestCode, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
 
+    // Limit the visible text, not the Markdown: cutting a link early exposes its destination.
+    private fun preview(reply: String) = plainText(reply).take(400)
+
     fun answer(chatId: String, title: String, reply: String, error: Boolean) {
-        val text = plainText(reply)
+        val text = if (error) plainText(reply) else preview(reply)
         val notification = NotificationCompat.Builder(context, ANSWERS)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title.ifBlank { "Hermes" })
@@ -116,7 +119,7 @@ class Notifications(private val context: Context, private val enabled: () -> Boo
     }
 
     fun activity(chatId: String, title: String, reply: String) {
-        val text = plainText(reply)
+        val text = preview(reply)
         val notification = NotificationCompat.Builder(context, ACTIVITY)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title.ifBlank { "Hermes" })

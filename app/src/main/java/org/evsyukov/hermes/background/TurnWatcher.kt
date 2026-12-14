@@ -248,7 +248,7 @@ class TurnWatcher(
                 streamed.remove(live)
                 _running.update { it - live }
                 val failed = event.payload.string("status") == "error"
-                val shown = if (failed) event.payload.string("error") ?: context.getString(R.string.notify_model_error) else replyText(text).take(400)
+                val shown = if (failed) event.payload.string("error") ?: context.getString(R.string.notify_model_error) else replyText(text)
                 if (!failed && replyReady != null) {
                     if (showing(stored)) read(stored)
                     origin?.let(replyReady)
