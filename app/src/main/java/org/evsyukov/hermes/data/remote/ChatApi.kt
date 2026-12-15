@@ -153,10 +153,14 @@ data class StoredMessage(
 ) {
     internal val identity: String get() = if (uid == null) "row:$rowId" else "$role:$uid"
 
+    internal val isProcessBatch: Boolean get() = role == "user" && submissionId.isNullOrBlank() &&
+        images.isEmpty() && processBatchHeader.matchesAt(text, 0) && text.endsWith(']') &&
+        ("\n\n[INTERNAL NOTIFICATION" !in text || notificationFooter.containsMatchIn(text))
+
     /** Untyped copies of notices and task snapshots also survive in older saved pages. */
     internal fun withoutModelNotices(): StoredMessage {
         if (role != "user" || hidden || displayKind != null) return this
-        if (OLD_NOTICES.any { text.startsWith(it) } || processBatchHeader.matchesAt(text, 0)) return copy(hidden = true)
+        if (OLD_NOTICES.any { text.startsWith(it) } || isProcessBatch) return copy(hidden = true)
         if (TASK_HEADER !in text) return this
         val block = taskSnapshot() ?: return this
         val before = text.substring(0, block.first)
@@ -203,6 +207,7 @@ data class StoredMessage(
 }
 
 private val OLD_NOTICES = listOf("[IMPORTANT: Background process ", "[ASYNC DELEGATION BATCH COMPLETE", "[System: ")
+private val notificationFooter = Regex("""\n\n\[INTERNAL NOTIFICATION [^\]\n]*]\z""")
 private val processBatchHeader = Regex(
     """\[IMPORTANT: \d+ background process results arrived while this session was busy\.[^\]\n]*]\n\n\[IMPORTANT: Background process """,
 )

@@ -431,7 +431,9 @@ Source: `../app/src/main/java/org/evsyukov/hermes/chat/` (`Transcript.kt`, `Tool
 - A completed process normally has `display_kind=process_complete`. An untyped `user` copy can
   start with `[IMPORTANT: Background process ` or a counted `[IMPORTANT: N background process
   results arrived while this session was busy. …]` header, a blank line and the first process
-  notice. Hide these rows in fresh and saved history without dropping their paging anchors.
+  notice. Keep submitted prompts and trailing questions visible. Hide the notice in fresh and
+  saved history without dropping its paging anchor or joining the two answers around it. A saved
+  reading position inside the old bubble moves to the next message without its old pixel offset.
 - A cron report is a `user` row that opens `[Cron delivery: <job>]` and then the report; the job is
   speaking, not the person, and the report is what a client shows.
 - A cron run's own prompt is a `user` row that opens `[IMPORTANT: You are running as a scheduled cron

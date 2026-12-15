@@ -16,6 +16,21 @@ import kotlinx.coroutines.withContext
 internal data class ReadingPosition(val key: String, val offset: Int) {
     init { require(storedKey.matches(key) && key.drop(1).toLongOrNull() != null) }
 
+    /** An older client could anchor inside a process batch. Its pixel offset cannot apply to the reply. */
+    fun onPage(page: HistoryPage?): ReadingPosition? {
+        if (page == null || !key.startsWith('u')) return this
+        val id = key.drop(1).toLong()
+        val index = page.rows.indexOfFirst { it.rowId == id && it.hidden && it.isProcessBatch }
+        if (index < 0) return this // The row may still be on an earlier page.
+        for (i in index + 1 until page.rows.size) {
+            val row = page.rows[i]
+            if (row.hidden || row.rowId <= 0) continue
+            if (row.role == "assistant") return ReadingPosition("a${row.rowId}", 0)
+            if (row.role == "user") return ReadingPosition("u${row.rowId}", 0)
+        }
+        return null
+    }
+
     companion object {
         val storedKey = Regex("[uac][1-9][0-9]*")
     }

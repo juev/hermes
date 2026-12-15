@@ -322,7 +322,7 @@ fun ChatScreen(
         if (reversed.isEmpty() || !state.readingReady) return@LaunchedEffect
         val seen = draft.shownItems
         draft.shownItems = shownRows
-        val saved = controller.readingPosition
+        val saved = controller.readingTarget()
         val last = displayedItems.lastOrNull()
         val localPrompt = (last as? ChatItem.User)?.takeIf { it.rowId == null }?.key
         val sent = localPrompt != null && localPrompt != draft.lastLocalPrompt && seen >= 0
