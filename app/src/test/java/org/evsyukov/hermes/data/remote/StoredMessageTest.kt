@@ -9,6 +9,11 @@ import org.evsyukov.hermes.chat.ChatItem
 import org.evsyukov.hermes.chat.transcriptOf
 import org.junit.Test
 
+internal val processBatch = "[IMPORTANT: 2 background process results arrived while this session was busy. " +
+    "Treat them as one batch and give one consolidated response; preserve failures and actionable results.]\n\n" +
+    "[IMPORTANT: Background process proc_a exited (exit code 1).\nCommand: example\nOutput: failed]\n\n" +
+    "[IMPORTANT: Background process proc_b exited (exit code 0).\nCommand: example\nOutput: done]"
+
 class StoredMessageTest {
     private fun message(json: String) = ChatApi.message(HermesJson.parseToJsonElement(json).jsonObject)
 
@@ -40,6 +45,27 @@ class StoredMessageTest {
             val row = message(buildJsonObject { put("id", 1); put("role", "user"); put("content", text) }.toString())
             assertThat(row.hidden).isTrue()
         }
+    }
+
+    @Test
+    fun `batched process results without a kind never become a user bubble`() {
+        val reply = message("""{"id":8,"role":"assistant","content":"Done"}""")
+        for (batch in listOf(processBatch, processBatch.replace("2 background", "12 background"))) {
+            val row = user(batch)
+            assertThat(row.hidden).isTrue()
+            assertThat((transcriptOf(listOf(row, reply)).single() as ChatItem.Assistant).text).isEqualTo("Done")
+        }
+    }
+
+    @Test
+    fun `discussing a process batch and steering with its text stay visible`() {
+        for (text in listOf("Explain $processBatch", "```\n$processBatch\n```", processBatch.substringBefore("\n\n"), "[IMPORTANT: 2 things]")) {
+            assertThat((transcriptOf(listOf(user(text))).single() as ChatItem.User).sent).isEqualTo(text)
+        }
+        val steer = ChatApi.message(buildJsonObject {
+            put("role", "user"); put("display_kind", "steer"); put("display_content", processBatch)
+        })
+        assertThat((transcriptOf(listOf(steer)).single() as ChatItem.User).sent).isEqualTo(processBatch)
     }
 
     private val header = "[Your active task list was preserved across context compression]"
