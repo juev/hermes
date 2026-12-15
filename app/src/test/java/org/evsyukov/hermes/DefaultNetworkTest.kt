@@ -52,12 +52,23 @@ class DefaultNetworkTest {
         assertThat(signals).containsExactly(true, true).inOrder()
     }
 
+    private fun vpn(transport: Int? = null) = ShadowNetworkCapabilities.newInstance().also {
+        shadowOf(it).addTransportType(TRANSPORT_VPN)
+        if (transport != null) shadowOf(it).addTransportType(transport)
+    }
+
+    @Test
+    fun `a VPN with no remaining uplink probes but does not announce recovery`() {
+        callback.onAvailable(wifi)
+        callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_WIFI))
+        callback.onCapabilitiesChanged(wifi, vpn())
+        callback.onCapabilitiesChanged(wifi, vpn())
+        callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_CELLULAR))
+        assertThat(signals).containsExactly(true, false, true).inOrder()
+    }
+
     @Test
     fun `a VPN switching underlying transports wakes recovery without a new default network`() {
-        fun vpn(transport: Int) = ShadowNetworkCapabilities.newInstance().also {
-            shadowOf(it).addTransportType(TRANSPORT_VPN)
-            shadowOf(it).addTransportType(transport)
-        }
         callback.onAvailable(wifi)
         callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_WIFI))
         callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_CELLULAR))
