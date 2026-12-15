@@ -195,7 +195,13 @@ Source: `../app/src/main/java/org/evsyukov/hermes/data/remote/` (`HermesHttp.kt`
   allows a normal submission instead. A timeout, disconnect, unknown outcome or ambiguous
   correction never triggers an automatic replay. Keep outgoing rows separate from streaming
   assistant reduction. A reconnect can show server-pending submissions before stored history
-  contains them; match by submission identity, never by text.
+  contains them; match by submission identity, never by text. A `queued` response to `session.steer`
+  is a correction for the current execution, not a queued prompt. Admission starts can precede
+  receipts: match their admission ID and live origin before placing the user row above the answer.
+  A durable admission ID may match across sockets on the same live session, profile and authorization
+  generation. Completion proofs still require their original transport. A queued cancellation with
+  no execution generation settles only its own row. Storage, internal and unconfirmed owner errors
+  after submission may follow a commit; report the uncertain outcome without replaying it.
 - Events that follow a join are not all turn events: `session.info` and `platforms.changed` arrive
   for the session itself and say what the chat is doing, not what the answer says.
 - A reconnect has two things to catch up on, and they are different questions. The **events** a client
@@ -515,7 +521,17 @@ Source: `../app/src/main/java/org/evsyukov/hermes/chat/Approval.kt`,
   socket. A picture is `image.attach_bytes {session_id, content_base64, filename}`. On a session
   authority, `runtime.describe` opts into explicit uploads and the submit carries only that
   message’s `attachments: [{path, mime}]`. On legacy Dashboard, the next submit claims staged
-  pictures; detach leftover paths before another submit on that session. Any other file is
+  pictures. Even a `streaming` receipt can precede the worker claiming them. While a submission is in flight or
+  a worker might still claim staged images, keep new photos and captions in the composer. Each
+  `message.start` accounts for one worker; a failed launch can terminate before starting. An
+  earlier completion does not clear a queued text worker. The legacy API can merge queued texts
+  without identifying them, so missing starts can conservatively block photos on that live ID.
+  Never enqueue the draft. Text-only submissions remain available. Detach known paths
+  before the next submit on that live session, including after reopening the chat. If the server
+  actually removed a still-staged image, warn the user. If an upload reply is
+  lost, its path is unknown. The client blocks further sends on that live ID for the lifetime
+  of the server connection object rather than risk attaching the picture to unrelated text.
+  Start a new chat to continue. Any other file is
   `file.attach {session_id, data_url: "data:<mime>;base64,…", name}`, whose answer carries `ref_text` —
   the line the prompt has to carry so the agent knows the file. Both take a long timeout (two minutes
   in the Android client). Read from `../app/src/main/java/org/evsyukov/hermes/chat/ChatController.kt`

@@ -218,6 +218,137 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `a legacy photo stays in the draft until the preceding worker has started`() = runBlocking<Unit> {
+        gateway.connect()
+        val chat = chat("s1")
+        withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+        chat.submitAndWait("first")
+        assertThat(chat.state.value.items.filterIsInstance<ChatItem.User>().single().delivery).isEqualTo(Delivery.SENT)
+        val photo = LocalAttachment("private.png", "image/png", byteArrayOf(1))
+        val draft = ChatDraft().apply { text = "only for second"; attachments = listOf(photo) }
+        compose.setContent { HermesTheme { Screen(chat, draft) } }
+        val send = compose.onNodeWithContentDescription(app.getString(R.string.common_send))
+        send.performTouchInput { click(center) }
+        compose.waitForIdle()
+        assertThat(draft.text).isEqualTo("only for second")
+        assertThat(draft.attachments).containsExactly(photo)
+        assertThat(chat.state.value.error).isNotEmpty()
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(0)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        gateway.start("first")
+        gateway.deliver()
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(0)
+        send.performTouchInput { click(center) }
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+        assertThat(gateway.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") })
+            .containsExactly("first", "only for second").inOrder()
+        assertThat(draft.attachments).isEmpty()
+        chat.close()
+    }
+
+    @Test
+    fun `starting the first legacy worker does not release photo staging for a queued text`() = runBlocking<Unit> {
+        gateway.connect()
+        val chat = chat("s1")
+        withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+        chat.submitAndWait("first")
+        gateway.receipt = buildJsonObject { put("status", "queued") }
+        chat.submitAndWait("next")
+        gateway.start("first")
+        gateway.deliver()
+        val photo = listOf(LocalAttachment("third.png", "image/png", byteArrayOf(1)))
+        assertThat(chat.send("third", photo, fromComposer = true)).isFalse()
+        gateway.complete()
+        gateway.deliver()
+        assertThat(chat.send("third", photo, fromComposer = true)).isFalse()
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(0)
+        gateway.start("next")
+        gateway.deliver()
+        assertThat(chat.send("third", photo, fromComposer = true)).isTrue()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(3)
+        chat.close()
+    }
+
+    @Test
+    fun `a second photo cannot leave the composer while a legacy upload owns staging`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        gateway.beforeUpload = { entered.complete(Unit); release.await() }
+        val photo = LocalAttachment("second.png", "image/png", byteArrayOf(2))
+        try {
+            chat.send("first upload", listOf(LocalAttachment("first.png", "image/png", byteArrayOf(1))), fromComposer = true)
+            withTimeout(5_000) { entered.await() }
+            val draft = ChatDraft().apply { text = "second upload"; attachments = listOf(photo) }
+            compose.setContent { HermesTheme { Screen(chat, draft) } }
+            compose.onNodeWithContentDescription(app.getString(R.string.common_send)).performTouchInput { click(center) }
+            gateway.complete()
+            gateway.deliver()
+            release.complete(Unit)
+            withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+            assertThat(draft.text).isEqualTo("second upload")
+            assertThat(draft.attachments).containsExactly(photo)
+            assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+            assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        } finally {
+            release.complete(Unit)
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a legacy worker failing before start releases photo staging`() = runBlocking<Unit> {
+        gateway.connect()
+        val chat = chat("s1")
+        withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+        chat.submitAndWait("first")
+        gateway.event("message.complete", buildJsonObject {
+            put("status", "error"); put("error", "initialization failed"); put("text", "initialization failed")
+        })
+        gateway.deliver()
+        assertThat(chat.state.value.running).isFalse()
+        val photo = listOf(LocalAttachment("second.png", "image/png", byteArrayOf(2)))
+        assertThat(chat.send("second", photo, fromComposer = true)).isTrue()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        chat.close()
+    }
+
+    @Test
+    fun `a legacy error notice and its terminal frame cannot release a queued text worker twice`() = runBlocking<Unit> {
+        gateway.connect()
+        val chat = chat("s1")
+        withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+        chat.submitAndWait("first")
+        gateway.receipt = buildJsonObject { put("status", "queued") }
+        chat.submitAndWait("queued text")
+        gateway.event("error", buildJsonObject { put("message", "initialization failed") })
+        gateway.event("message.complete", buildJsonObject {
+            put("status", "error"); put("error", "initialization failed"); put("text", "initialization failed")
+        })
+        gateway.deliver()
+        gateway.receipt = buildJsonObject { put("status", "streaming") }
+        chat.submitAndWait("new text")
+        gateway.start("new text")
+        gateway.deliver()
+        val photo = listOf(LocalAttachment("private.png", "image/png", byteArrayOf(1)))
+        assertThat(chat.send("photo", photo, fromComposer = true)).isFalse()
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(0)
+        gateway.complete()
+        gateway.start("queued text")
+        gateway.deliver()
+        assertThat(chat.send("photo", photo, fromComposer = true)).isTrue()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(4)
+        chat.close()
+    }
+
+    @Test
     fun `files are submitted with their own prompt without stopping the reply`() = runBlocking<Unit> {
         val chat = runningChat()
         val draft = ChatDraft().apply {
@@ -420,7 +551,10 @@ class ChatScreenStateTest {
         val entries = listOf(id, "other").map { JsonObject(mapOf("input_id" to JsonPrimitive(it), "text" to JsonPrimitive("same"))) }
         gateway.event("session.info", JsonObject(mapOf("pending" to kotlinx.serialization.json.JsonArray(entries))))
         gateway.deliver()
+        assertThat(chat.state.value.pending.map { it.submissionId }).containsExactly(id, "other")
         compose.setContent { HermesTheme { Screen(chat, ChatDraft()) } }
+        // Both user bubbles parse their Markdown off the Compose clock.
+        compose.waitUntil(5_000) { compose.onAllNodes(hasText("same")).fetchSemanticsNodes().size >= 2 }
         compose.onAllNodes(hasText("same")).assertCountEquals(2)
         assertThat(gateway.count("prompt.submit")).isEqualTo(2)
         chat.close()
@@ -429,6 +563,208 @@ class ChatScreenStateTest {
     private suspend fun ChatController.submitAndWait(text: String, files: List<LocalAttachment> = emptyList()) {
         send(text, files, fromComposer = true)
         withTimeout(5_000) { checkNotNull(submitCompletion).join() }
+    }
+
+    private fun queuedReceipt(id: String) = buildJsonObject {
+        put("status", "queued"); put("admission_id", id); put("authority_epoch", 3)
+        put("ref", buildJsonObject { put("session_id", "live1") }); put("sequence", 2)
+    }
+
+    @Test
+    fun `a queued cancellation event settles only its admission and not the executing answer`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        gateway.receipt = queuedReceipt("cancel-this")
+        chat.submitAndWait("cancel this")
+        gateway.delta("still")
+        gateway.event("message.complete", buildJsonObject {
+            put("outcome", "cancelled"); put("text", ""); put("admission_id", "cancel-this")
+        }, admission = "cancel-this", generation = null)
+        gateway.delta(" running")
+        gateway.deliver()
+        val state = chat.state.value
+        assertThat(state.running).isTrue()
+        val answer = state.items.filterIsInstance<ChatItem.Assistant>().single()
+        assertThat(answer.text).isEqualTo("still running")
+        assertThat(answer.streaming).isTrue()
+        assertThat((state.observations.last { it.standalone }.items.single() as ChatItem.User).delivery).isEqualTo(Delivery.CANCELLED)
+        gateway.busyMode = "interrupt"
+        chat.submitAndWait("redirect")
+        assertThat(gateway.calls.single { it.first == "session.redirect" }.second["execution_generation"]).isEqualTo(JsonPrimitive(7L))
+        chat.close()
+    }
+
+    @Test
+    fun `completion and a queued start overtaking a running resume preserve both answers`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.loadCompletion).join() }
+        gateway.delta("old answer")
+        gateway.receipt = queuedReceipt("next")
+        chat.submitAndWait("next prompt")
+        val key = chat.state.value.observations.last { it.standalone }.items.single().key
+        gateway.drop()
+        gateway.afterResume = {
+            gateway.afterResume = null
+            gateway.complete()
+            gateway.event("message.start", admission = "next", generation = 8L)
+            gateway.deliver()
+        }
+        val before = chat.completedLoadCycles.get()
+        gateway.connect()
+        withTimeout(10_000) { while (chat.completedLoadCycles.get() == before) delay(5) }
+        gateway.delta("new answer")
+        gateway.deliver()
+        val items = chat.state.value.items
+        assertThat(items.map { it.key }).contains(key)
+        val user = items[items.lastIndex - 1] as ChatItem.User
+        assertThat(user.key).isEqualTo(key)
+        assertThat(user.delivery).isEqualTo(Delivery.STARTED)
+        val old = items[items.lastIndex - 2] as ChatItem.Assistant
+        assertThat(old.text).isEqualTo("old answer")
+        assertThat(old.streaming).isFalse()
+        assertThat((items.last() as ChatItem.Assistant).text).isEqualTo("new answer")
+        assertThat(chat.state.value.running).isTrue()
+        chat.close()
+    }
+
+    @Test
+    fun `a queued receipt on the previous connection matches its start after resume`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.loadCompletion).join() }
+        gateway.receipt = queuedReceipt("survivor")
+        chat.submitAndWait("survives")
+        val key = chat.state.value.observations.last { it.standalone }.items.single().key
+        val before = chat.completedLoadCycles.get()
+        gateway.drop()
+        gateway.connect()
+        withTimeout(10_000) { while (chat.completedLoadCycles.get() == before) delay(5) }
+        gateway.complete()
+        gateway.event("message.start", admission = "survivor", generation = 8L)
+        gateway.delta("new answer")
+        gateway.deliver()
+        val state = chat.state.value
+        assertThat(state.items.map { it.key }).contains(key)
+        val user = state.items[state.items.lastIndex - 1] as ChatItem.User
+        assertThat(user.key).isEqualTo(key)
+        assertThat(user.delivery).isEqualTo(Delivery.STARTED)
+        assertThat((state.items.last() as ChatItem.Assistant).text).isEqualTo("new answer")
+        chat.close()
+    }
+
+    @Test
+    fun `a streaming receipt does not certify that the legacy worker claimed a photo`() = runBlocking<Unit> {
+        gateway.connect()
+        val session = server.session(app, scope, db)
+        suspend fun open(): ChatController {
+            val chat = ChatController(session, gateway, scope, strings, "s1")
+            withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+            return chat
+        }
+        val first = open()
+        first.submitAndWait("photo", listOf(LocalAttachment("photo.png", "image/png", byteArrayOf(1))))
+        assertThat(first.state.value.items.filterIsInstance<ChatItem.User>().single().delivery).isEqualTo(Delivery.SENT)
+        first.close()
+        val next = open()
+        next.submitAndWait("different text")
+        assertThat(gateway.calls.map { it.first }.filter { it in setOf("image.attach_bytes", "image.detach", "prompt.submit") })
+            .containsExactly("image.attach_bytes", "prompt.submit", "image.detach", "prompt.submit").inOrder()
+        assertThat(gateway.calls.single { it.first == "image.detach" }.second.string("path")).isEqualTo("uploads/test.png")
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        next.close()
+    }
+
+    @Test
+    fun `an internal RPC error without data leaves delivery unknown without replay`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        gateway.beforePrompt = { throw RpcException(-32603, "Internal error", null) }
+        chat.submitAndWait("possibly committed")
+        val row = chat.state.value.observations.last { it.standalone }
+        assertThat((row.items.single() as ChatItem.User).delivery).isEqualTo(Delivery.UNKNOWN)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        chat.close()
+    }
+
+    @Test
+    fun `a late cancellation leaves a different running answer intact`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.connect()
+        val chat = chat("s1")
+        withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+        gateway.beforePrompt = {
+            gateway.event("message.start", admission = "other", generation = 8L)
+            gateway.delta("other answer")
+            gateway.deliver()
+        }
+        gateway.receipt = buildJsonObject { put("status", "terminal"); put("outcome", "cancelled") }
+        chat.submitAndWait("cancel me")
+        val state = chat.state.value
+        assertThat(state.items.filterIsInstance<ChatItem.User>().single().delivery).isEqualTo(Delivery.CANCELLED)
+        assertThat((state.items.last() as ChatItem.Assistant).text).isEqualTo("other answer")
+        assertThat(state.running).isTrue()
+        chat.close()
+    }
+
+    @Test
+    fun `a delayed start already covered by resume cannot retarget a correction`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.loadCompletion).join() }
+        gateway.drop()
+        val covered = gateway.latestSeq
+        val before = chat.completedLoadCycles.get()
+        gateway.connect()
+        withTimeout(10_000) { while (chat.completedLoadCycles.get() == before) delay(5) }
+        gateway.eventLate(gateway.transport.value, "message.start", buildJsonObject { put("execution_generation", 6L) }, covered)
+        gateway.deliver()
+        chat.submitAndWait("current")
+        assertThat(gateway.calls.single { it.first == "session.redirect" }.second["execution_generation"]).isEqualTo(JsonPrimitive(7L))
+        chat.close()
+    }
+
+    @Test
+    fun `reopening a legacy chat detaches an unclaimed upload before sending text`() = runBlocking<Unit> {
+        gateway.connect()
+        val session = server.session(app, scope, db)
+        suspend fun open(): ChatController {
+            val chat = ChatController(session, gateway, scope, strings, "s1")
+            withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+            return chat
+        }
+        val first = open()
+        gateway.beforePrompt = { throw java.io.IOException("lost before handler") }
+        first.submitAndWait("photo", listOf(LocalAttachment("photo.png", "image/png", byteArrayOf(1))))
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+        first.close()
+        gateway.beforePrompt = null
+        val next = open()
+        next.submitAndWait("unrelated")
+        assertThat(gateway.calls.map { it.first }.filter { it in setOf("image.attach_bytes", "image.detach", "prompt.submit") })
+            .containsExactly("image.attach_bytes", "prompt.submit", "image.detach", "prompt.submit").inOrder()
+        assertThat(gateway.calls.single { it.first == "image.detach" }.second.string("path")).isEqualTo("uploads/test.png")
+        next.close()
+    }
+
+    @Test
+    fun `server pending status updates a locally queued bubble without duplicating it`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        gateway.receipt = buildJsonObject { put("status", "queued") }
+        chat.submitAndWait("local prompt")
+        val id = checkNotNull(gateway.calls.last { it.first == "prompt.submit" }.second.string("submission_id"))
+        val entry = buildJsonObject { put("input_id", id); put("text", "local prompt"); put("status", "started") }
+        gateway.event("session.info", buildJsonObject { put("pending", kotlinx.serialization.json.JsonArray(listOf(entry))) })
+        gateway.deliver()
+        assertThat(chat.state.value.pending.single().delivery).isEqualTo(Delivery.STARTED)
+        compose.setContent { HermesTheme { Screen(chat, ChatDraft()) } }
+        compose.waitUntil(5_000) { compose.onAllNodes(hasText("local prompt")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onAllNodes(hasText("local prompt")).assertCountEquals(1)
+        compose.onNodeWithText(app.getString(R.string.chat_delivery_started)).assertExists()
+        compose.onNodeWithText(app.getString(R.string.chat_delivery_queued)).assertDoesNotExist()
+        chat.close()
     }
 
     @Test
@@ -490,6 +826,31 @@ class ChatScreenStateTest {
         assertThat(user.delivery).isEqualTo(Delivery.STARTED)
         assertThat(items[items.lastIndex - 1]).isEqualTo(user)
         assertThat((items.last() as ChatItem.Assistant).text).isEqualTo("new answer")
+        chat.close()
+    }
+
+    @Test
+    fun `a later start claims only the matching admitted prompt once`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        gateway.receipt = buildJsonObject {
+            put("status", "queued"); put("admission_id", "mine"); put("authority_epoch", 3)
+            put("ref", buildJsonObject { put("session_id", "live1") }); put("sequence", 2)
+        }
+        chat.submitAndWait("second")
+        gateway.complete()
+        gateway.event("message.start", admission = "other", generation = 8L)
+        gateway.deliver()
+        assertThat(chat.state.value.items.filterIsInstance<ChatItem.User>().any { it.text == "second" }).isFalse()
+        gateway.complete()
+        repeat(2) { gateway.event("message.start", admission = "mine", generation = 9L) }
+        gateway.delta("my answer")
+        gateway.deliver()
+        val items = chat.state.value.items
+        val user = items.filterIsInstance<ChatItem.User>().single { it.text == "second" }
+        assertThat(user.delivery).isEqualTo(Delivery.STARTED)
+        assertThat(items[items.lastIndex - 1]).isEqualTo(user)
+        assertThat((items.last() as ChatItem.Assistant).text).isEqualTo("my answer")
         chat.close()
     }
 

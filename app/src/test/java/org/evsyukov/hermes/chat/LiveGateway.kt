@@ -270,8 +270,8 @@ internal class LiveGateway : GatewayChannel {
     val latestSeq: Long get() = synchronized(lock) { seq }
 
     /** Stamps an event of `live1` and sends it. */
-    suspend fun event(type: String, payload: JsonObject = JsonObject(emptyMap()), admission: String? = null, generation: Long? = null) {
-        val event = synchronized(lock) { stamp(type, payload).let { it.copy(admissionId = admission, executionGeneration = generation ?: it.executionGeneration) } }
+    suspend fun event(type: String, payload: JsonObject = JsonObject(emptyMap()), admission: String? = null, generation: Long? = if (sessionAuthority) 7L else null) {
+        val event = synchronized(lock) { stamp(type, payload).copy(admissionId = admission, executionGeneration = generation) }
         _events.emit(event)
     }
 
@@ -467,8 +467,8 @@ internal class LiveGateway : GatewayChannel {
     }
 
     /** An event of `live1` that came over connection [transport] and reaches the chat only now. */
-    suspend fun eventLate(transport: Long, type: String, payload: JsonObject) {
-        _events.emit(GatewayEvent(type, "live1", null, payload, transport = transport))
+    suspend fun eventLate(transport: Long, type: String, payload: JsonObject, sequence: Long? = null) {
+        _events.emit(GatewayEvent(type, "live1", sequence, payload, transport = transport))
     }
 
     /** The question was answered elsewhere, e.g. from the notification: it no longer waits. */
@@ -516,6 +516,7 @@ internal class LiveGateway : GatewayChannel {
         if (_state.value != SocketState.READY) throw IOException("no connection")
     }
 
+    @Volatile var beforeUpload: (suspend () -> Unit)? = null
     @Volatile var uploadFailure: IOException? = null
     @Volatile var beforePrompt: (suspend (JsonObject) -> Unit)? = null
 
@@ -528,7 +529,10 @@ internal class LiveGateway : GatewayChannel {
     override suspend fun call(method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
         if (_state.value != SocketState.READY) throw IOException("no connection")
         calls += method to params
-        if (method == "image.attach_bytes") uploadFailure?.let { throw it }
+        if (method == "image.attach_bytes") {
+            beforeUpload?.invoke()
+            uploadFailure?.let { throw it }
+        }
         if (method == "prompt.submit") beforePrompt?.invoke(params)
         return when (method) {
             "config.get" -> buildJsonObject { put("value", busyMode) }
@@ -719,6 +723,7 @@ internal class LiveServer(private val gateway: LiveGateway) {
             val method = (frame["method"] as? JsonPrimitive)?.content
             if (method == "prompt.submit") submittedPrompts.incrementAndGet()
             val result = when (method) {
+                "file.attach" -> """{"ref_text":"@file:attachments/note.txt"}"""
                 "session.create" -> {
                     runBlocking { kotlinx.coroutines.withTimeout(5_000) { gateway.awaitCreate() } }
                     """{"session_id":"live1","stored_session_id":"s1"}"""

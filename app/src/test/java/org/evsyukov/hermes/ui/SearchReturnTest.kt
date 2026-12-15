@@ -20,8 +20,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
-import kotlinx.coroutines.test.runCurrent
-import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -54,6 +52,7 @@ import kotlin.coroutines.suspendCoroutine
 @Config(sdk = [36], application = Application::class)
 class SearchReturnTest {
     private val context = ApplicationProvider.getApplicationContext<Application>()
+    // Advance only the time each assertion needs. runTest would drain offline retries before the rule cancels them.
     private val main = StandardTestDispatcher()
     private val lifecycle = SearchFixtureLifecycle(main.scheduler)
     @get:Rule val lifetime = TestRule { base, _ -> object : Statement() {
@@ -118,7 +117,7 @@ class SearchReturnTest {
     }
 
     @Test
-    fun `a result of the current chat leaves Search and shows that chat`() = runTest(main.scheduler) {
+    fun `a result of the current chat leaves Search and shows that chat`() {
         val vm = viewModel()
         vm.openChat("s1")
         val current = vm.chat.value
@@ -135,7 +134,7 @@ class SearchReturnTest {
     }
 
     @Test
-    fun `a result of another chat leaves Search and shows the chosen chat`() = runTest(main.scheduler) {
+    fun `a result of another chat leaves Search and shows the chosen chat`() {
         val vm = viewModel()
         vm.openChat("s2")
         vm.push(Screen.Search)
@@ -150,7 +149,7 @@ class SearchReturnTest {
     }
 
     @Test
-    fun `opening a result does not touch the search the journey returns to`() = runTest(main.scheduler) {
+    fun `opening a result does not touch the search the journey returns to`() {
         val vm = viewModel()
         vm.openChat("s2")
         vm.push(Screen.Search)
@@ -166,7 +165,7 @@ class SearchReturnTest {
     }
 
     @Test
-    fun `a second tap on the same result opens the same chat once`() = runTest(main.scheduler) {
+    fun `a second tap on the same result opens the same chat once`() {
         val vm = viewModel()
         vm.openChat("s2")
         vm.push(Screen.Search)
@@ -184,7 +183,7 @@ class SearchReturnTest {
     }
 
     @Test
-    fun `an ordinary new chat ends the journey`() = runTest(main.scheduler) {
+    fun `an ordinary new chat ends the journey`() {
         val vm = viewModel()
         vm.openChat("s2")
         vm.push(Screen.Search)
@@ -200,7 +199,7 @@ class SearchReturnTest {
     }
 
     @Test
-    fun `opening another chat ends the journey`() = runTest(main.scheduler) {
+    fun `opening another chat ends the journey`() {
         val vm = viewModel()
         vm.openChat("s2")
         vm.push(Screen.Search)
@@ -216,7 +215,7 @@ class SearchReturnTest {
     }
 
     @Test
-    fun `capacity refusal preserves Search viewport controller and draft then same result succeeds`() = runTest(main.scheduler) {
+    fun `capacity refusal preserves Search viewport controller and draft then same result succeeds`() {
         val vm = viewModel()
         val initial = requireNotNull(vm.chat.value)
         requireNotNull(vm.draftOf(initial)).text = "new chat words"
@@ -269,7 +268,7 @@ class SearchReturnTest {
     }
 
     @Test
-    fun `refused ordinary navigation preserves an existing journey`() = runTest(main.scheduler) {
+    fun `refused ordinary navigation preserves an existing journey`() {
         val vm = viewModel()
         requireNotNull(vm.draftOf(requireNotNull(vm.chat.value))).text = "new words"
         val memory = container.drafts.of(PROFILE_ID)
@@ -288,7 +287,7 @@ class SearchReturnTest {
     }
 
     @Test
-    fun `new input retires the journey and stale taps while a current result still works`() = runTest(main.scheduler) {
+    fun `new input retires the journey and stale taps while a current result still works`() {
         val vm = viewModel()
         vm.showSearch()
         results(vm, hit("old"))
@@ -319,7 +318,7 @@ class SearchReturnTest {
     }
 
     @Test
-    fun `refused New Chat preserves the journey until a mutable slot is freed`() = runTest(main.scheduler) {
+    fun `refused New Chat preserves the journey until a mutable slot is freed`() {
         val admission = kotlinx.coroutines.CompletableDeferred<Unit>()
         lifecycle.release { admission.complete(Unit) }
         val vm = MainViewModel(container, ::search)

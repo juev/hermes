@@ -27,6 +27,9 @@
     <string name="notify_waiting_text">Откройте чат, чтобы ответить</string>
     <string name="chat_describe_image">Что на этом изображении?</string>
     <string name="chat_look_files">Посмотри файлы</string>
+    <string name="error_picture_wait_start">Фото не отправлено. Повторите, когда начнутся ответы на предыдущие сообщения. Если это не поможет, откройте новый чат.</string>
+    <string name="error_picture_unclaimed">Сервер не успел забрать предыдущее изображение. Оно откреплено, чтобы не отправить его с этим сообщением.</string>
+    <string name="error_picture_unconfirmed">Загрузка изображения не подтверждена. Откройте новый чат, чтобы случайно не отправить изображение с другим сообщением.</string>
     <string name="error_send_failed">Сообщение не отправлено</string>
     <string name="error_send_unknown">Доставка не подтверждена: сообщение могло дойти до сервера. Проверьте чат, прежде чем отправлять его снова.</string>
     <string name="error_failed">Не получилось</string>
@@ -275,6 +278,7 @@
     <string name="chat_delivery_redirected">Hermes изменил направление ответа</string>
     <string name="chat_delivery_steered">Hermes принял уточнение</string>
     <string name="chat_delivery_started">Hermes начал обработку</string>
+    <string name="chat_delivery_cancelled">Hermes отменил отправку</string>
     <string name="chat_delivery_sending">Отправляется…</string>
     <string name="chat_delivery_unknown">Доставка не подтверждена — проверьте, прежде чем отправлять снова</string>
     <string name="chat_delivery_failed">Не отправлено</string>
