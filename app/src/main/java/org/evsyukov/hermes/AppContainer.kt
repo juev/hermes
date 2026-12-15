@@ -274,11 +274,13 @@ internal class DefaultNetworkCallback(private val changed: (Boolean) -> Unit) : 
         // Android reports initial capabilities right after onAvailable, which already woke recovery.
         if (before == null) return
         val validated = capabilities.hasCapability(NET_CAPABILITY_VALIDATED)
-        when {
-            // A VPN can keep its identity across a Wi-Fi to cellular handoff.
-            before.hasTransport(TRANSPORT_WIFI) != capabilities.hasTransport(TRANSPORT_WIFI) ||
-                before.hasTransport(TRANSPORT_CELLULAR) != capabilities.hasTransport(TRANSPORT_CELLULAR) -> changed(true)
-            before.hasCapability(NET_CAPABILITY_VALIDATED) != validated -> changed(validated)
+        val wifi = capabilities.hasTransport(TRANSPORT_WIFI)
+        val cellular = capabilities.hasTransport(TRANSPORT_CELLULAR)
+        // A VPN may briefly lose both uplinks without losing its network identity.
+        if (before.hasTransport(TRANSPORT_WIFI) != wifi || before.hasTransport(TRANSPORT_CELLULAR) != cellular) {
+            changed(wifi || cellular)
+        } else if (before.hasCapability(NET_CAPABILITY_VALIDATED) != validated) {
+            changed(validated)
         }
     }
 }
