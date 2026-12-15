@@ -153,9 +153,11 @@ data class StoredMessage(
 ) {
     internal val identity: String get() = if (uid == null) "row:$rowId" else "$role:$uid"
 
-    /** The agent may append a snapshot to a real prompt or store it as its own untyped user row. */
-    internal fun withoutTaskSnapshot(): StoredMessage {
-        if (role != "user" || hidden || displayKind != null || TASK_HEADER !in text) return this
+    /** Untyped copies of notices and task snapshots also survive in older saved pages. */
+    internal fun withoutModelNotices(): StoredMessage {
+        if (role != "user" || hidden || displayKind != null) return this
+        if (OLD_NOTICES.any { text.startsWith(it) } || processBatchHeader.matchesAt(text, 0)) return copy(hidden = true)
+        if (TASK_HEADER !in text) return this
         val block = taskSnapshot() ?: return this
         val before = text.substring(0, block.first)
         val after = text.substring(block.last + 1).removePrefix("\n\n")
@@ -199,6 +201,11 @@ data class StoredMessage(
         return from..end.range.last
     }
 }
+
+private val OLD_NOTICES = listOf("[IMPORTANT: Background process ", "[ASYNC DELEGATION BATCH COMPLETE", "[System: ")
+private val processBatchHeader = Regex(
+    """\[IMPORTANT: \d+ background process results arrived while this session was busy\.[^\]\n]*]\n\n\[IMPORTANT: Background process """,
+)
 
 private const val TASK_HEADER = "[Your active task list was preserved across context compression]"
 private const val TASK_FOOTER = "[End of preserved task list]"
@@ -443,9 +450,6 @@ class ChatApi(
         /** A message the user sent while the agent worked; `display_content` holds their words. */
         private const val STEER = "steer"
 
-        /** Openings of what the server told the model on its own: a finished process, subagents, a nudge. */
-        private val OLD_NOTICES = listOf("[IMPORTANT: Background process ", "[ASYNC DELEGATION BATCH COMPLETE", "[System: ")
-
         fun summary(obj: JsonObject, idKey: String = "id"): ChatSummary? {
             val id = obj.string(idKey) ?: obj.string("id") ?: return null
             val started = obj.double("started_at") ?: obj.double("session_started") ?: 0.0
@@ -509,11 +513,9 @@ class ChatApi(
             // A user row of another kind is what the server told the model on its own: a finished
             // background process, results of subagents, a notice. The user did not write it.
             val toModel = role == "user" && kind != null && kind != STEER
-            // Older servers wrote the same notices without a kind; only their opening tells them apart.
             val summary = obj.flag("_compressed_summary")
             val projection = (obj["display_content"] as? JsonPrimitive)?.takeIf { it.isString }?.content
             val shown = projection ?: if (summary) "" else text
-            val oldNotice = role == "user" && kind == null && OLD_NOTICES.any { shown.startsWith(it) }
             return StoredMessage(
                 rowId = obj.long("id") ?: 0,
                 role = role,
@@ -527,13 +529,13 @@ class ChatApi(
                 toolName = obj.string("tool_name"),
                 toolCallId = obj.string("tool_call_id"),
                 timestamp = obj.double("timestamp") ?: 0.0,
-                hidden = kind == "hidden" || toModel || oldNotice || summary && shown.isBlank(),
+                hidden = kind == "hidden" || toModel || summary && shown.isBlank(),
                 images = if (summary) emptyList() else images,
                 displayKind = kind,
                 uid = (obj["message_uid"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf(String::isNotBlank),
                 compacted = obj.flag("compacted"),
                 submissionId = (obj["display_metadata"] as? JsonObject)?.string("submission_id"),
-            ).withoutTaskSnapshot()
+            ).withoutModelNotices()
         }
 
         /** SQLite keeps flags as 0 and 1; the router turns some of them into booleans. */

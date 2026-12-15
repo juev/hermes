@@ -88,8 +88,8 @@ class ResponseCache(
         if (parts.isEmpty()) return null
         val summary = HermesJson.decodeFromString<ChatSummary>(parts.first())
         val page = HermesJson.decodeFromString<HistoryPage>(parts.drop(1).joinToString(""))
-        // Chats saved before the snapshot filter bypass ChatApi.message on offline open.
-        return summary to page.copy(rows = page.rows.map { it.withoutTaskSnapshot() }, receiptRows = emptyList())
+        // Offline pages bypass ChatApi.message and may predate the notice filter.
+        return summary to page.copy(rows = page.rows.map { it.withoutModelNotices() }, receiptRows = emptyList())
     }
 
     internal suspend fun save(server: String, key: String, summary: ChatSummary, page: HistoryPage) {
