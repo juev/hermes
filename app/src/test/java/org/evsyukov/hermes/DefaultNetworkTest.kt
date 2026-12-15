@@ -3,6 +3,7 @@ package org.evsyukov.hermes
 import android.app.Application
 import android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED
 import android.net.NetworkCapabilities.TRANSPORT_CELLULAR
+import android.net.NetworkCapabilities.TRANSPORT_ETHERNET
 import android.net.NetworkCapabilities.TRANSPORT_VPN
 import android.net.NetworkCapabilities.TRANSPORT_WIFI
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -65,6 +66,23 @@ class DefaultNetworkTest {
         callback.onCapabilitiesChanged(wifi, vpn())
         callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_CELLULAR))
         assertThat(signals).containsExactly(true, false, true).inOrder()
+    }
+
+    @Test
+    fun `a VPN switching from wifi to ethernet wakes recovery without validation`() {
+        callback.onAvailable(wifi)
+        callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_WIFI))
+        callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_ETHERNET))
+        callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_ETHERNET))
+        assertThat(signals).containsExactly(true, true).inOrder()
+    }
+
+    @Test
+    fun `gaining validation wakes recovery even when the VPN stops reporting its uplink`() {
+        callback.onAvailable(wifi)
+        callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_WIFI))
+        callback.onCapabilitiesChanged(wifi, vpn().also { shadowOf(it).addCapability(NET_CAPABILITY_VALIDATED) })
+        assertThat(signals).containsExactly(true, true).inOrder()
     }
 
     @Test
