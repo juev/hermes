@@ -1714,6 +1714,10 @@ class ChatController(
                     (!bound || joinAnswer.boundRevision == currentEventRevision)
                 ) {
                     // A complete turn can pass while offline, including its message.start.
+                    if (current && stillCurrent && !canonicalGateway) {
+                        val key = joinAnswer.owner to live
+                        if (session.legacyAdmissions[key]?.isLocked != true) session.legacyAwaitingStart.remove(key)
+                    }
                     awaitingStart = false
                     sends.discard(joinAnswer.activity)
                 }
@@ -1725,11 +1729,13 @@ class ChatController(
     /** Runs [block] on the live session; a session the server dropped is joined again once. */
     @Volatile internal var beforeLiveRecovery: (suspend () -> Unit)? = null
 
-    private suspend fun <T> withLive(starting: Boolean = false, recover: Boolean = true, block: suspend (String) -> T): T {
+    private suspend fun <T> withLive(
+        starting: Boolean = false, recover: Boolean = true, hasPhoto: Boolean = false, block: suspend (String) -> T,
+    ): T {
         val origin = operation()
         val live = ensureLive(starting)
         val on = origin.transport.get()
-        suspend fun invoke(id: String): T = if (starting) withPictureStaging(id, block) else block(id)
+        suspend fun invoke(id: String): T = if (starting) withPictureStaging(id, hasPhoto, block) else block(id)
         return try { invoke(live) } catch (error: RpcException) {
             if (!error.sessionGone()) throw error
             beforeLiveRecovery?.invoke()
@@ -1759,8 +1765,15 @@ class ChatController(
     /** The ordinary prompt path; [sent] is what the server takes when it differs from the shown [text]. */
     private fun submitPrompt(text: String, sent: String, attachments: List<LocalAttachment>, fromComposer: Boolean = false): Boolean {
         var start: (() -> Unit)? = null
+        val hasPhoto = attachments.any { it.image }
         withRoot(publicAction = "send") { origin ->
             if (text.isBlank() && attachments.isEmpty()) return@withRoot
+            if (!canonicalGateway && hasPhoto &&
+                (awaitingStart || liveId?.let { (origin.owner to it) in session.legacyAwaitingStart } == true)) {
+                // Returning false leaves the composer and its attachments untouched.
+                edit { it.copy(error = strings.get(R.string.error_picture_wait_start)) }
+                return@withRoot
+            }
             val sendId = sends.begin()
             val key = "local$localNamespace:${keys.incrementAndGet()}"
             val shown = attachments.map { Attachment(it.name, it.name, it.image) }
@@ -1799,12 +1812,12 @@ class ChatController(
                             edit { it.copy(connecting = false) }
                         }
                         val socketMillis = System.currentTimeMillis() - started
-                        withLive(starting = true, recover = !fromComposer) { live ->
+                        withLive(starting = true, recover = !fromComposer, hasPhoto = hasPhoto) { live ->
                             val sessionMillis = System.currentTimeMillis() - started
                             hold.live(live)
                             val images = mutableListOf<JsonObject>()
                             // Explicit staging prevents a failed upload from attaching to a later prompt.
-                            if (canonicalGateway && attachments.any { it.image }) rpc("runtime.describe")
+                            if (canonicalGateway && hasPhoto) rpc("runtime.describe")
                             val refs = attachments.mapNotNull { attach(live, it, images) }
                             // The words first: the server titles the chat by the start of its first message.
                             val prompt = buildString {
@@ -1817,7 +1830,7 @@ class ChatController(
                             val correction = if (fromComposer && attachments.isEmpty()) busyCorrection(live, prompt) else null
                             sends.submitted(sendId)
                             submitted = true
-                            val ack = submitPromptRpc(live, prompt, submissionId, correction, images)
+                            val ack = trackLegacyStart(live) { submitPromptRpc(live, prompt, submissionId, correction, images) }
                             val delivery = receiptDelivery(ack)
                             if (delivery == Delivery.FAILED || delivery == Delivery.UNKNOWN || delivery == Delivery.CANCELLED) {
                                 hold.release()
@@ -2143,10 +2156,29 @@ class ChatController(
         } }
     }
 
-    private suspend fun <T> withPictureStaging(live: String, submit: suspend (String) -> T): T {
+    // A legacy worker takes shared images before START, not necessarily before the streaming reply.
+    private suspend fun trackLegacyStart(live: String, submit: suspend () -> JsonElement): JsonElement {
+        if (canonicalGateway) return submit()
+        val key = operation().owner to live
+        val added = session.legacyAwaitingStart.add(key)
+        try {
+            val ack = submit()
+            if (added && receiptDelivery(ack) in setOf(Delivery.REDIRECTED, Delivery.STEERED, Delivery.FAILED, Delivery.CANCELLED)) {
+                session.legacyAwaitingStart.remove(key)
+            }
+            return ack
+        } catch (error: RpcException) {
+            if (added && deliveryFor(error, submitted = true) == Delivery.FAILED) session.legacyAwaitingStart.remove(key)
+            throw error
+        }
+    }
+
+    private suspend fun <T> withPictureStaging(live: String, hasPhoto: Boolean = false, submit: suspend (String) -> T): T {
         if (canonicalGateway) return submit(live)
         // A reopened controller must not detach or consume another controller's in-flight pictures.
-        return session.legacyAdmissions.getOrPut(operation().owner to live) { Mutex() }.withLock {
+        val key = operation().owner to live
+        return session.legacyAdmissions.getOrPut(key) { Mutex() }.withLock {
+            if (hasPhoto && key in session.legacyAwaitingStart) throw IOException(strings.get(R.string.error_picture_wait_start))
             if (live in session.unconfirmedPictures) throw IOException(strings.get(R.string.error_picture_unconfirmed))
             for (picture in session.stagedPictures.filter { it.first == live }) {
                 // A streaming ACK can precede the worker taking the picture. Detach is idempotent.
@@ -2289,7 +2321,9 @@ class ChatController(
                     sends.submitted(sendId)
                     submitted = true
                     val proofOrigin = ReceiptOrigin(origin.owner.profileId, origin.owner.generation, live, operation().transport.get(), liveRemoteProfile)
-                    val ack = rpc("prompt.submit", buildJsonObject { put("session_id", live); put("text", text) })
+                    val ack = trackLegacyStart(live) {
+                        rpc("prompt.submit", buildJsonObject { put("session_id", live); put("text", text) })
+                    }
                     publish(origin.owner) { synchronized(lock) { observationBook.bind(observationId, again.key, proofOrigin, text, ack); syncObservations() } }
                     markDelivery(again.key, Delivery.SENT)
                     hold?.submitted()
@@ -2856,6 +2890,7 @@ class ChatController(
         when (event.type) {
             "message.start" -> {
                 awaitingStart = false
+                if (!canonicalGateway) session.legacyAwaitingStart.remove(origin to live)
                 sends.started()
             }
             // The turn this chat's send waited for is over: an idle answer taken before that send is
