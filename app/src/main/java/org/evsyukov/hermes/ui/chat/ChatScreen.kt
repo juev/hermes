@@ -317,12 +317,13 @@ fun ChatScreen(
     val chatId = state.storedId
     // The visible row may have no server ID, or share one with another copy.
     var screenPosition by remember(controller, chatId) { mutableStateOf<Pair<String, Int>?>(null) }
-    LaunchedEffect(controller, chatId, state.readingReady, reversed, leading) {
+    // Even a partially failed backfill can restore a hidden anchor without changing visible rows.
+    LaunchedEffect(controller, chatId, state.readingReady, state.hasEarlier, state.earlierError, reversed, leading) {
         controller.capturePosition = null
         if (reversed.isEmpty() || !state.readingReady) return@LaunchedEffect
         val seen = draft.shownItems
         draft.shownItems = shownRows
-        val saved = controller.readingPosition
+        val saved = controller.readingTarget()
         val last = displayedItems.lastOrNull()
         val localPrompt = (last as? ChatItem.User)?.takeIf { it.rowId == null }?.key
         val sent = localPrompt != null && localPrompt != draft.lastLocalPrompt && seen >= 0

@@ -224,6 +224,8 @@ class ChatController(
         }
     }
 
+    internal fun readingTarget() = readingPosition?.onPage(synchronized(lock) { visiblePage })
+
     internal fun rememberPosition(id: String, position: ReadingPosition?) {
         val place = readingPlace ?: return
         if (closed || !_state.value.readingReady || place.id != id || !place.current()) return

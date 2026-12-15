@@ -295,7 +295,10 @@ fun transcriptOf(messages: List<StoredMessage>): List<ChatItem> {
     val seen = hashSetOf<String>()
     for (m in messages) {
         if (m.uid != null && !seen.add(m.identity)) continue
-        if (m.hidden) continue
+        if (m.hidden) {
+            if (m.isProcessBatch) flush()
+            continue
+        }
         // The parser gives 0.0 to a row the server wrote without a time.
         val time = m.timestamp.takeIf { it != 0.0 }
         when (m.role) {

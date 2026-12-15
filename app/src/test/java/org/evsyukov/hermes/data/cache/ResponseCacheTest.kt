@@ -15,6 +15,7 @@ import org.evsyukov.hermes.chat.transcriptOf
 import org.evsyukov.hermes.data.remote.ChatSummary
 import org.evsyukov.hermes.data.remote.HistoryPage
 import org.evsyukov.hermes.data.remote.StoredMessage
+import org.evsyukov.hermes.data.remote.processBatch
 import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -58,6 +59,25 @@ class ResponseCacheTest {
         assertThat(cache.position("home", fresh)).isEqualTo(mark)
         cache.savePosition("home", fresh, null)
         assertThat(cache.position("home", fresh)).isNull()
+    }
+
+    @Test
+    fun `old saved process batches disappear offline without losing paging anchors`() = runBlocking {
+        val summary = ChatSummary("s", "Chat", "", "", null, 0.0, 0.0, 2, false, false, false)
+        val old = StoredMessage(1, "user", processBatch, null, emptyList(), null, null, 1.0, false, emptyList())
+        val rows = listOf(old, old.copy(rowId = 2, role = "assistant", text = "Done"))
+        cache.save("home", "history:s", summary, HistoryPage(rows, "s", null, hasEarlier = true))
+
+        val page = cache.saved("home", "history:s")!!.second
+        assertThat(page.rows.map { it.rowId }).containsExactly(1L, 2L).inOrder()
+        assertThat(page.hasEarlier).isTrue()
+        assertThat(page.rows.first().hidden).isTrue()
+        val oldMark = ReadingPosition("u1", 500)
+        val recent = page.copy(rows = page.rows.drop(1))
+        assertThat(oldMark.onPage(recent)).isEqualTo(oldMark)
+        assertThat(transcriptOf(recent.rows)).isEqualTo(transcriptOf(page.rows))
+        assertThat(oldMark.onPage(page)).isEqualTo(ReadingPosition("a2", 0))
+        assertThat((transcriptOf(page.rows).single() as ChatItem.Assistant).text).isEqualTo("Done")
     }
 
     @Test
