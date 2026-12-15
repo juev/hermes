@@ -203,7 +203,7 @@ class ChatScreenStateTest {
     }
 
     @Test
-    fun `queue leaves the active answer streaming and sends the follow-up after completion`() = runBlocking<Unit> {
+    fun `queue hands off before completion and leaves the active answer streaming`() = runBlocking<Unit> {
         val chat = runningChat()
         val draft = ChatDraft().apply { text = "follow-up" }
         compose.setContent { HermesTheme { Screen(chat, draft) } }
@@ -215,7 +215,13 @@ class ChatScreenStateTest {
         assertThat(draft.text).isEmpty()
         gateway.delta("first answer")
         withTimeout(5_000) { chat.state.first { state -> state.items.filterIsInstance<ChatItem.Assistant>().any { it.text == "first answer" && it.streaming } } }
-        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        val queued = kotlinx.coroutines.withTimeoutOrNull(4_000) {
+            while (gateway.count("prompt.submit") < 2) delay(10)
+            gateway.calls.last { it.first == "prompt.submit" }.second
+        }
+        assertThat(queued?.get("queued")).isEqualTo(JsonPrimitive(true))
+        assertThat(queued?.string("text")).isEqualTo("follow-up")
+        assertThat(chat.state.value.running).isTrue()
         assertThat(gateway.count("session.interrupt")).isEqualTo(0)
 
         gateway.complete()
