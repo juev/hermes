@@ -226,9 +226,6 @@
     <string name="composer_photo">Photo</string>
     <string name="composer_camera">Camera</string>
     <string name="composer_file">File</string>
-    <string name="composer_stop">Stop</string>
-    <string name="composer_queue">Add to queue</string>
-    <string name="chat_followups_queued">Queued on this device (%1$d): %2$s</string>
     <string name="composer_remove">Remove</string>
     <string name="chat_choice_once">Allow once</string>
     <string name="chat_choice_session">Allow in this chat</string>
@@ -272,6 +269,10 @@
     <string name="chat_command_restart_requested">Restart requested; the gateway is online.</string>
     <string name="chat_command_restart_unconfirmed">Restart requested, but the gateway did not come back in time. Check the server before trying again; the request is not repeated automatically.</string>
     <string name="chat_read_aloud">Read aloud</string>
+    <string name="chat_delivery_queued">Queued on server</string>
+    <string name="chat_delivery_redirected">Redirected by Hermes</string>
+    <string name="chat_delivery_steered">Steered by Hermes</string>
+    <string name="chat_delivery_started">Started by Hermes</string>
     <string name="chat_delivery_sending">Sending…</string>
     <string name="chat_delivery_unknown">Delivery not confirmed — check before sending again</string>
     <string name="chat_delivery_failed">Not sent</string>

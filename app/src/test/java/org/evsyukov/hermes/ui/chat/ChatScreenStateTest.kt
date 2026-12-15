@@ -5,6 +5,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -30,6 +31,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.evsyukov.hermes.AppStrings
@@ -107,6 +110,44 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `busy composer submits directly without forcing a queue or interrupt`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        chat.send("follow-up", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        val prompts = gateway.calls.filter { it.first == "prompt.submit" }.map { it.second }
+        assertThat(prompts.map { it.string("text") }).containsExactly("first", "follow-up").inOrder()
+        prompts.forEach { assertThat(it.containsKey("queued")).isFalse() }
+        assertThat(gateway.count("session.interrupt")).isEqualTo(0)
+        assertThat((chat.state.value.items.last() as? ChatItem.Assistant)?.streaming).isTrue()
+        chat.close()
+    }
+
+    @Test
+    fun `one Send follows the live Hermes setting and shows the actual receipt`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        val draft = ChatDraft().apply { text = "change direction" }
+        compose.setContent { HermesTheme { Screen(chat, draft) } }
+        compose.onNodeWithContentDescription(app.getString(R.string.common_send)).performClick()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        val redirect = gateway.calls.single { it.first == "session.redirect" }.second
+        assertThat(redirect["execution_generation"]).isEqualTo(JsonPrimitive(7L))
+        assertThat(redirect.string("text")).isEqualTo("change direction")
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        compose.onNodeWithText("Redirected by Hermes").assertExists()
+        gateway.busyMode = "queue"
+        gateway.receipt = JsonObject(mapOf("status" to JsonPrimitive("queued"), "admission_id" to JsonPrimitive("next")))
+        compose.onNode(hasSetTextAction()).performTextInput("then continue")
+        compose.onNodeWithContentDescription(app.getString(R.string.common_send)).performClick()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        compose.onNodeWithText("Queued on server").assertExists()
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        assertThat(gateway.count("session.interrupt")).isEqualTo(0)
+        chat.close()
+    }
+
+    @Test
     fun `a sent image stays a preview while waiting for the server`() {
         val chat = chat(null)
         val draft = ChatDraft()
@@ -177,51 +218,21 @@ class ChatScreenStateTest {
     }
 
     @Test
-    fun `stop keeps the follow-up and sends nothing while a turn runs`() = runBlocking<Unit> {
+    fun `files are submitted with their own prompt without stopping the reply`() = runBlocking<Unit> {
         val chat = runningChat()
         val draft = ChatDraft().apply {
             text = "follow-up"
-            attachments = listOf(LocalAttachment("note.pdf", "application/pdf", ByteArray(1)))
+            attachments = listOf(LocalAttachment("note.png", "image/png", ByteArray(1)))
         }
         compose.setContent { HermesTheme { Screen(chat, draft) } }
-        val submitted = gateway.count("prompt.submit")
-        assertThat(submitted).isEqualTo(1)
-
-        compose.onNodeWithContentDescription(app.getString(R.string.composer_stop)).performTouchInput { click(center) }
-        compose.waitForIdle()
-        withTimeout(5_000) { chat.state.first { !it.running } }
-
-        assertThat(gateway.count("prompt.submit")).isEqualTo(submitted)
-        val interrupts = gateway.calls.filter { it.first == "session.interrupt" }
-        assertThat(interrupts).hasSize(1)
-        assertThat(interrupts.single().second.string("session_id")).isEqualTo("live1")
-        assertThat(draft.text).isEqualTo("follow-up")
-        assertThat(draft.attachments.map { it.name }).containsExactly("note.pdf")
-        field("follow-up").assertExists()
-        compose.onNodeWithText("note.pdf").assertExists()
-        chat.close()
-    }
-
-    @Test
-    fun `queue leaves the active answer streaming and sends the follow-up after completion`() = runBlocking<Unit> {
-        val chat = runningChat()
-        val draft = ChatDraft().apply { text = "follow-up" }
-        compose.setContent { HermesTheme { Screen(chat, draft) } }
-        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
-
-        compose.onNodeWithContentDescription(app.getString(R.string.composer_queue)).performClick()
-        compose.waitForIdle()
-        compose.onNodeWithText("follow-up", substring = true).assertExists()
-        assertThat(draft.text).isEmpty()
+        compose.onNodeWithContentDescription(app.getString(R.string.common_send)).performTouchInput { click(center) }
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.calls.map { it.first }.filter { it in setOf("image.attach_bytes", "prompt.submit") })
+            .containsExactly("prompt.submit", "image.attach_bytes", "prompt.submit").inOrder()
+        assertThat(gateway.count("session.interrupt")).isEqualTo(0)
+        assertThat(draft.attachments).isEmpty()
         gateway.delta("first answer")
         withTimeout(5_000) { chat.state.first { state -> state.items.filterIsInstance<ChatItem.Assistant>().any { it.text == "first answer" && it.streaming } } }
-        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
-        assertThat(gateway.count("session.interrupt")).isEqualTo(0)
-
-        gateway.complete()
-        withTimeout(5_000) { while (gateway.count("prompt.submit") < 2) delay(10) }
-        assertThat(gateway.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") }).containsExactly("first", "follow-up").inOrder()
-        assertThat(chat.state.value.items.filterIsInstance<ChatItem.Assistant>().map { it.text }).contains("first answer")
         chat.close()
     }
 
@@ -253,18 +264,18 @@ class ChatScreenStateTest {
         assertThat(attempts).hasSize(2)
         assertThat(attempts.first().string("submission_id")).isNotNull()
         assertThat(attempts.last()).isEqualTo(JsonObject(attempts.first() - "submission_id"))
-        assertThat(attempts.last()["queued"]).isEqualTo(JsonPrimitive(true))
+        assertThat(attempts.last()["queued"]).isNull()
         assertThat(gateway.count("session.interrupt")).isEqualTo(0)
         chat.close()
     }
 
     @Test
-    fun `multiple follow-ups stay queued and run in order after each real completion`() = runBlocking<Unit> {
+    fun `rapid follow-ups reach Hermes in order without waiting for completion`() = runBlocking<Unit> {
         assertFollowUpOrder(legacy = false)
     }
 
     @Test
-    fun `an existing dashboard chat sends and drains follow-ups in order without submission IDs`() = runBlocking<Unit> {
+    fun `an existing dashboard chat sends follow-ups in order without submission IDs`() = runBlocking<Unit> {
         rejectUnsupportedSubmissionId()
         assertFollowUpOrder(legacy = true)
     }
@@ -277,24 +288,22 @@ class ChatScreenStateTest {
         compose.setContent { HermesTheme { Screen(chat, draft) } }
         for (text in listOf("second", "third")) {
             compose.onNode(hasSetTextAction()).performTextInput(text)
-            compose.onNodeWithContentDescription(app.getString(R.string.composer_queue)).performClick()
+            compose.onNodeWithContentDescription(app.getString(R.string.common_send)).performClick()
         }
-        assertThat(chat.followUps.entries.value.map { it.text }).containsExactly("second", "third").inOrder()
-        assertThat(attempts()).hasSize(attemptsPerPrompt)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(attempts()).hasSize(3 * attemptsPerPrompt)
         gateway.complete()
-        withTimeout(5_000) { chat.state.first { state -> state.items.filterIsInstance<ChatItem.User>().any { it.text == "second" && it.delivery == Delivery.SENT } } }
         gateway.start("second")
         gateway.delta("second answer")
         withTimeout(5_000) { chat.state.first { s -> s.items.lastOrNull().let { it is ChatItem.Assistant && it.text == "second answer" && it.streaming } } }
-        assertThat(attempts()).hasSize(2 * attemptsPerPrompt)
         gateway.complete()
-        withTimeout(5_000) { chat.state.first { state -> state.items.filterIsInstance<ChatItem.User>().any { it.text == "third" && it.delivery == Delivery.SENT } } }
+        gateway.deliver()
         val prompts = attempts().chunked(attemptsPerPrompt)
         assertThat(prompts.map { it.last().string("text") }).containsExactly("first", "second", "third").inOrder()
         val ids = prompts.map { checkNotNull(it.first().string("submission_id")) }
         assertThat(ids.toSet()).hasSize(3)
         prompts.forEach { pair ->
-            assertThat(pair.last()["queued"]).isEqualTo(JsonPrimitive(true))
+            assertThat(pair.last()["queued"]).isNull()
             if (legacy) assertThat(pair.last()).isEqualTo(JsonObject(pair.first() - "submission_id"))
         }
         assertThat(gateway.count("session.interrupt")).isEqualTo(0)
@@ -302,40 +311,261 @@ class ChatScreenStateTest {
     }
 
     @Test
-    fun `an offline completion drains only after a current idle rejoin`() = runBlocking<Unit> {
+    fun `lost receipt after acceptance keeps the row and never replays it on reconnect`() = runBlocking<Unit> {
         val chat = runningChat()
-        val draft = ChatDraft().apply { text = "after reconnect" }
+        val draft = ChatDraft().apply { text = "accepted once" }
+        val accepted = mutableListOf<String?>()
+        gateway.beforePrompt = { params ->
+            accepted += params.string("text")
+            gateway.drop()
+            throw java.io.IOException("receipt lost")
+        }
         compose.setContent { HermesTheme { Screen(chat, draft) } }
-        compose.onNodeWithContentDescription(app.getString(R.string.composer_queue)).performClick()
-        assertThat(chat.followUps.entries.value.map { it.text }).containsExactly("after reconnect")
-        gateway.drop()
+        compose.onNodeWithContentDescription(app.getString(R.string.common_send)).performClick()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        compose.onNodeWithText(app.getString(R.string.chat_delivery_unknown)).assertExists()
+        compose.onNode(hasSetTextAction()).performTextInput("still drafting")
+        val before = chat.completedLoadCycles.get()
         gateway.finishWithoutEvent()
-        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
-        gateway.establish()
-        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
-        gateway.announce()
-        withTimeout(5_000) { while (gateway.count("prompt.submit") < 2) delay(10) }
-        assertThat(gateway.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") }).containsExactly("first", "after reconnect").inOrder()
-        assertThat(gateway.count("session.interrupt")).isEqualTo(0)
+        gateway.connect()
+        withTimeout(10_000) { while (chat.completedLoadCycles.get() == before) delay(5) }
+        assertThat(accepted).containsExactly("accepted once")
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        assertThat(draft.text).isEqualTo("still drafting")
+        compose.onNodeWithText("accepted once").assertExists()
         chat.close()
     }
 
     @Test
-    fun `Stop does not use optimistic idle to release the queue`() = runBlocking<Unit> {
+    fun `a disconnect before dispatch leaves a visible failed row and preserves the new draft`() = runBlocking<Unit> {
         val chat = runningChat()
-        val draft = ChatDraft().apply { text = "already queued" }
+        val draft = ChatDraft().apply { text = "could not send" }
         compose.setContent { HermesTheme { Screen(chat, draft) } }
-        compose.onNodeWithContentDescription(app.getString(R.string.composer_queue)).performClick()
-        compose.onNode(hasSetTextAction()).performTextInput("still drafting")
-        compose.onNodeWithContentDescription(app.getString(R.string.composer_stop)).performClick()
-        withTimeout(5_000) { chat.state.first { !it.running } }
+        gateway.drop()
+        compose.onNodeWithContentDescription(app.getString(R.string.common_send)).performClick()
+        compose.onNode(hasSetTextAction()).performTextInput("keep me")
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        compose.onNodeWithText("could not send").assertExists()
+        compose.onNodeWithText(app.getString(R.string.chat_delivery_failed)).assertExists()
+        assertThat(draft.text).isEqualTo("keep me")
         assertThat(gateway.count("prompt.submit")).isEqualTo(1)
-        assertThat(chat.followUps.entries.value.map { it.text }).containsExactly("already queued")
-        assertThat(draft.text).isEqualTo("still drafting")
+        chat.close()
+    }
+
+    @Test
+    fun `idle info before completion cannot move the streaming answer onto a follow-up`() = runBlocking<Unit> {
+        val chat = runningChat()
+        gateway.delta("first part")
+        gateway.event("session.info", JsonObject(mapOf("running" to JsonPrimitive(false))))
+        gateway.deliver()
+        chat.send("second", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        gateway.delta(" and last")
         gateway.complete()
-        withTimeout(5_000) { while (gateway.count("prompt.submit") < 2) delay(10) }
-        assertThat(gateway.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") }).containsExactly("first", "already queued").inOrder()
-        assertThat(gateway.count("session.interrupt")).isEqualTo(1)
+        gateway.start("second")
+        gateway.delta("second reply")
+        gateway.deliver()
+        val answers = chat.state.value.items.filterIsInstance<ChatItem.Assistant>()
+        assertThat(answers.takeLast(2).map { it.text }).containsExactly("first part and last", "second reply").inOrder()
+        assertThat(answers.dropLast(1).last().streaming).isFalse()
+        chat.close()
+    }
+
+    @Test
+    fun `a legacy refusal detaches the staged picture before the next text`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        gateway.beforePrompt = { throw RpcException(4002, "refused", null) }
+        chat.send("picture", listOf(LocalAttachment("image.png", "image/png", byteArrayOf(1))), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        gateway.beforePrompt = null
+        chat.send("text", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.calls.single { it.first == "image.detach" }.second.string("path")).isEqualTo("uploads/test.png")
+        assertThat(gateway.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") })
+            .containsExactly("first", "picture", "text").inOrder()
+        assertThat(chat.state.value.running).isTrue()
+        chat.close()
+    }
+
+    @Test
+    fun `canonical files belong only to their submission and an unknown receipt is never retried`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.receipt = JsonObject(mapOf("status" to JsonPrimitive("unknown")))
+        chat.send("photo", listOf(LocalAttachment("image.png", "image/png", byteArrayOf(1))), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        val user = chat.state.value.observations.single { it.standalone }.items.single() as ChatItem.User
+        assertThat(user.delivery).isEqualTo(Delivery.UNKNOWN)
+        assertThat(gateway.count("session.redirect")).isEqualTo(0)
+        gateway.busyMode = "queue"
+        chat.send("other", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        val prompts = gateway.calls.filter { it.first == "prompt.submit" }.map { it.second }
+        assertThat(prompts).hasSize(3)
+        assertThat(prompts[1]["attachments"].toString()).contains("uploads/test.png")
+        assertThat(prompts[2].containsKey("attachments")).isFalse()
+        assertThat(chat.state.value.running).isTrue()
+        chat.close()
+    }
+
+    @Test
+    fun `server pending echoes match identity not identical text`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        gateway.receipt = JsonObject(mapOf("status" to JsonPrimitive("queued")))
+        chat.send("same", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        val id = checkNotNull(gateway.calls.last { it.first == "prompt.submit" }.second.string("submission_id"))
+        val entries = listOf(id, "other").map { JsonObject(mapOf("input_id" to JsonPrimitive(it), "text" to JsonPrimitive("same"))) }
+        gateway.event("session.info", JsonObject(mapOf("pending" to kotlinx.serialization.json.JsonArray(entries))))
+        gateway.deliver()
+        compose.setContent { HermesTheme { Screen(chat, ChatDraft()) } }
+        compose.onAllNodes(hasText("same")).assertCountEquals(2)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        chat.close()
+    }
+
+    private suspend fun ChatController.submitAndWait(text: String, files: List<LocalAttachment> = emptyList()) {
+        send(text, files, fromComposer = true)
+        withTimeout(5_000) { checkNotNull(submitCompletion).join() }
+    }
+
+    @Test
+    fun `a lost legacy upload response cannot leak a picture into the next send`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        gateway.uploadFailure = java.io.IOException("upload reply lost")
+        chat.submitAndWait("photo", listOf(LocalAttachment("photo.png", "image/png", byteArrayOf(1))))
+        gateway.uploadFailure = null
+        chat.submitAndWait("unrelated")
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        assertThat(chat.state.value.observations.flatMap { it.files }.map { it.name }).contains("photo.png")
+        chat.close()
+    }
+
+    @Test
+    fun `post commit failures stay unknown and are not replayed`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        for (reason in listOf("storage_unavailable", "internal_error", "SESSION_OWNER_UNCONFIRMED")) {
+            gateway.beforePrompt = { throw RpcException(4090, reason, buildJsonObject { put("reason", reason) }) }
+            chat.submitAndWait(reason)
+            val row = chat.state.value.observations.last { it.standalone }
+            assertThat((row.items.single() as ChatItem.User).delivery).isEqualTo(Delivery.UNKNOWN)
+        }
+        assertThat(gateway.count("prompt.submit")).isEqualTo(4)
+        chat.close()
+    }
+
+    @Test
+    fun `a missing binding is replaced only for the next explicit send`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        val resumes = gateway.count("session.resume")
+        gateway.beforePrompt = { throw RpcException(4001, "no such session", null) }
+        chat.submitAndWait("expired")
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        gateway.beforePrompt = null
+        chat.submitAndWait("next")
+        assertThat(gateway.count("session.resume")).isGreaterThan(resumes)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(3)
+        chat.close()
+    }
+
+    @Test
+    fun `start before admission reply places its user ahead of its own answer`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        gateway.receipt = buildJsonObject {
+            put("status", "queued"); put("admission_id", "admitted"); put("authority_epoch", 3)
+            put("ref", buildJsonObject { put("session_id", "live1") }); put("sequence", 2)
+        }
+        gateway.beforePrompt = {
+            gateway.complete()
+            gateway.event("message.start", admission = "admitted", generation = 8L)
+            gateway.delta("new answer")
+            gateway.deliver()
+        }
+        chat.submitAndWait("second")
+        val items = chat.state.value.items
+        val user = items.filterIsInstance<ChatItem.User>().single { it.text == "second" }
+        assertThat(user.delivery).isEqualTo(Delivery.STARTED)
+        assertThat(items[items.lastIndex - 1]).isEqualTo(user)
+        assertThat((items.last() as ChatItem.Assistant).text).isEqualTo("new answer")
+        chat.close()
+    }
+
+    @Test
+    fun `pending and terminal replies show their actual status`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        val rows = listOf("started", "unknown", "queued").map { status -> buildJsonObject {
+            put("input_id", status); put("text", status); put("status", status); put("admission_id", "id-$status")
+        } }
+        gateway.event("session.info", buildJsonObject { put("pending", kotlinx.serialization.json.JsonArray(rows)) })
+        gateway.deliver()
+        assertThat(chat.state.value.pending.map { it.delivery }).containsExactly(Delivery.STARTED, Delivery.UNKNOWN, Delivery.QUEUED).inOrder()
+        gateway.receipt = buildJsonObject { put("status", "terminal"); put("outcome", "cancelled") }
+        chat.submitAndWait("cancelled")
+        val row = chat.state.value.observations.last { it.standalone }
+        assertThat((row.items.single() as ChatItem.User).delivery).isEqualTo(Delivery.valueOf("CANCELLED"))
+        chat.close()
+    }
+
+    @Test
+    fun `a newer busy generation overtaking resume selects the current correction target`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.drop()
+        gateway.afterResume = {
+            gateway.afterResume = null
+            gateway.event("message.start", generation = 8L)
+            gateway.event("session.info", buildJsonObject { put("running", true); put("execution_generation", 9L) })
+            gateway.deliver()
+        }
+        val before = chat.completedLoadCycles.get()
+        gateway.connect()
+        withTimeout(10_000) { while (chat.completedLoadCycles.get() == before) delay(5) }
+        chat.submitAndWait("change")
+        assertThat(gateway.calls.single { it.first == "session.redirect" }.second["execution_generation"]).isEqualTo(JsonPrimitive(9L))
+        chat.close()
+    }
+
+    @Test
+    fun `queued steer is a live correction not a queued prompt`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "steer"
+        val chat = runningChat(fromComposer = true)
+        gateway.correction = JsonObject(mapOf(
+            "status" to JsonPrimitive("queued"), "execution_generation" to JsonPrimitive(7L), "text" to JsonPrimitive("note"),
+        ))
+        chat.send("note", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        val row = chat.state.value.observations.single { it.standalone }
+        assertThat((row.items.single() as ChatItem.User).delivery).isEqualTo(Delivery.STEERED)
+        assertThat(row.bindings.none { it.admissible }).isTrue()
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        assertThat(chat.state.value.running).isTrue()
+        chat.close()
+    }
+
+    @Test
+    fun `steer uses the active generation and retries only a proven non-delivery`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "steer"
+        val chat = runningChat(fromComposer = true)
+        gateway.correction = JsonObject(mapOf("status" to JsonPrimitive("rejected")))
+        chat.send("ambiguous", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        gateway.correction = JsonObject(mapOf(
+            "status" to JsonPrimitive("rejected"), "delivered" to JsonPrimitive(false),
+            "execution_generation" to JsonPrimitive(7L), "text" to JsonPrimitive("next"),
+        ))
+        chat.send("next", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.count("session.steer")).isEqualTo(2)
+        assertThat(gateway.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") }).containsExactly("first", "next").inOrder()
+        assertThat(chat.state.value.running).isTrue()
         chat.close()
     }
 

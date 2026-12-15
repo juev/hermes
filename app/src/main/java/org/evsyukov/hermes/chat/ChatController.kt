@@ -92,6 +92,7 @@ data class ChatState(
     /** Fetched canonical lane, before any optimistic working-transcript merge. */
     val storedHistory: List<ChatItem>? = null,
     val observations: List<LocalObservation> = emptyList(),
+    val pending: List<ChatItem.User> = emptyList(),
     val currentObservationId: String? = null,
     val observationStorageError: Boolean = false,
     /** Successful explicit history reads, including when a newer live turn prevented replacement. */
@@ -172,12 +173,12 @@ class ChatController(
     private val questionMemory: QuestionMemory = QuestionMemory(),
     private val wanted: () -> Boolean = { true },
     initialOwner: WorkOwner = session.owner(),
-    val followUps: FollowUpQueue = FollowUpQueue(),
 ) {
     /** Orders every change of the chat's state, its publication and the change of its visibility. */
     private val lock = Any()
-    /** Idle proof on the current transport. Local Stop and disconnect do not establish idle. */
-    private var queueIdleOn = 0L
+    private var executionGeneration: Long? = null
+    // On legacy Dashboard the server stages pictures for the next submit, not for a request ID.
+    private val stagedPictures = mutableListOf<Pair<String, String>>()
     private var stopping = false
 
     /** The chat's own state, always current but for the words in [streamed]; guarded by [lock]. */
@@ -800,7 +801,7 @@ class ChatController(
     }
 
     private val canonicalGateway: Boolean
-        get() = (socket as? org.evsyukov.hermes.data.remote.GatewaySocket)?.sessionAuthority == true
+        get() = socket.sessionAuthority
 
     private suspend fun create() = rpc(
         "session.create",
@@ -957,9 +958,9 @@ class ChatController(
                 // would never arrive.
                 val since = heardLive.get()
                 // A turn may have ended and disappeared from the live list during the outage.
-                // Only a fresh resume can confirm idle and release this chat's queued messages.
+                // Only a fresh resume can confirm idle.
                 val recovering = liveOwner == owner && validJoin() == 0L &&
-                    (_state.value.running || followUps.entries.value.isNotEmpty())
+                    _state.value.running
                 val lookup = if (recovering || summary?.active == true) null else liveSession(id)
                 val live = lookup?.getOrNull()
                 // Live nowhere the gateway knows: none of the chat's questions can still wait for an answer.
@@ -1407,6 +1408,20 @@ class ChatController(
      */
     @Volatile internal var afterLiveBound: ((Long) -> Unit)? = null
 
+    private fun updateAdmission(info: JsonObject, running: Boolean?) {
+        val generation = info.long("execution_generation")?.takeIf { it > 0 }
+        if (running == false || generation != null) executionGeneration = generation?.takeUnless { running == false }
+        val pending = info["pending"] as? JsonArray ?: return
+        val rows = pending.mapNotNull { element ->
+            val entry = element as? JsonObject ?: return@mapNotNull null
+            if (entry.bool("automation") == true || entry.string("display_kind") == "hidden") return@mapNotNull null
+            val id = entry.string("input_id")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val text = entry.string("text") ?: return@mapNotNull null
+            ChatItem.User("pending:$id", text, emptyList(), submissionId = id, delivery = Delivery.QUEUED)
+        }.distinctBy { it.submissionId }
+        edit(flush = false) { it.copy(pending = rows) }
+    }
+
     private fun takeLive(live: String, transport: Long, owner: WorkOwner) = publish(owner) { synchronized(lock) {
         liveOwner = owner
         liveId = live
@@ -1495,7 +1510,7 @@ class ChatController(
     /** The join can no longer be trusted: its connection is lost. Guarded by [lock]. */
     private fun invalidateJoin() {
         joinedOn = 0L
-        queueIdleOn = 0L
+        executionGeneration = null
         unconfirm()
     }
 
@@ -1550,6 +1565,7 @@ class ChatController(
                 stageObservations(); persistObservations()
             }
         }
+        updateAdmission(answer.answer, answer.running)
         answer.answer.string("session_id")?.let { takeLive(it, answer.transport, answer.owner) }
         answer.boundItems = _state.value.items
         answer.boundRevision = currentEventRevision
@@ -1575,6 +1591,7 @@ class ChatController(
         // What the answer says of the requests holds on the connection it came over, and confirms
         // nothing once the socket is on another one: the join over that one brings its own answer.
         val current = joinAnswer.transport != 0L && socket.transport.value == joinAnswer.transport
+        if (current && joinAnswer.boundRevision == null) synchronized(lock) { updateAdmission(result, joinAnswer.running) }
         takeLive(live, if (current) joinAnswer.transport else 0L, joinAnswer.owner)
         // A count read now may already include a connection that took the socket while this answer was
         // on its way. It is the chat's only if the socket is still on the connection the answer came
@@ -1680,10 +1697,8 @@ class ChatController(
                     // A complete turn can pass while offline, including its message.start.
                     awaitingStart = false
                     sends.discard(joinAnswer.activity)
-                    queueIdleOn = joinAnswer.transport
                 }
             }
-            wakeFollowUps(joinAnswer.owner)
         }
         live
     } ?: throw IOException("Retired chat operation")
@@ -1691,12 +1706,12 @@ class ChatController(
     /** Runs [block] on the live session; a session the server dropped is joined again once. */
     @Volatile internal var beforeLiveRecovery: (suspend () -> Unit)? = null
 
-    private suspend fun <T> withLive(starting: Boolean = false, block: suspend (String) -> T): T {
+    private suspend fun <T> withLive(starting: Boolean = false, recover: Boolean = true, block: suspend (String) -> T): T {
         val origin = operation()
         val live = ensureLive(starting)
         val on = origin.transport.get()
         return try { block(live) } catch (error: RpcException) {
-            if (!error.sessionGone()) throw error
+            if (!recover || !error.sessionGone()) throw error
             beforeLiveRecovery?.invoke()
             val forgotten = publish(origin.owner) {
                 synchronized(lock) {
@@ -1709,72 +1724,43 @@ class ChatController(
         }
     }
 
-    fun send(text: String, attachments: List<LocalAttachment>, fromComposer: Boolean = false) {
+    fun send(text: String, attachments: List<LocalAttachment>, fromComposer: Boolean = false): Boolean {
         // A recognized control command never enters the prompt path; attachments keep it a prompt.
         val command = if (attachments.isEmpty()) SlashCommands.parse(text) else null
         if (command != null) {
-            withRoot(publicAction = "command") { origin -> dispatchCommand(origin, command) }
-            return
+            var handled = false
+            withRoot(publicAction = "command") { origin -> dispatchCommand(origin, command); handled = true }
+            return handled
         }
-        submitPrompt(text, text, attachments, fromComposer = fromComposer)
-    }
-
-    private fun wakeFollowUps(owner: WorkOwner) {
-        if (followUps.entries.value.isNotEmpty()) scope.launch {
-            submitPrompt("", "", emptyList(), fromComposer = true, drain = true, owner = owner)
-        }
+        return submitPrompt(text, text, attachments, fromComposer = fromComposer)
     }
 
     /** The ordinary prompt path; [sent] is what the server takes when it differs from the shown [text]. */
-    private fun submitPrompt(
-        text: String,
-        sent: String,
-        attachments: List<LocalAttachment>,
-        fromComposer: Boolean = false,
-        drain: Boolean = false,
-        owner: WorkOwner? = null,
-    ) {
+    private fun submitPrompt(text: String, sent: String, attachments: List<LocalAttachment>, fromComposer: Boolean = false): Boolean {
         var start: (() -> Unit)? = null
-        withRoot(owner, publicAction = "send") { origin ->
-            val next = synchronized(lock) {
-                if (closed) return@withRoot
-                if (drain) {
-                    if (stopping || stopPending || awaitingStart || _state.value.running || queueIdleOn == 0L ||
-                        queueIdleOn != validJoin() || socket.state.value != SocketState.READY ||
-                        submitCompletion?.isCompleted == false
-                    ) return@withRoot
-                    followUps.take() ?: return@withRoot
-                } else {
-                    if (fromComposer && (_state.value.running || stopping || stopPending || followUps.entries.value.isNotEmpty())) {
-                        if (text.isNotBlank() || attachments.isNotEmpty()) followUps.add(text, attachments)
-                        wakeFollowUps(origin.owner)
-                        return@withRoot
-                    }
-                    null
-                }.also { queueIdleOn = 0L }
-            }
-            val text = next?.text ?: text
-            val sent = next?.text ?: sent
-            val attachments = next?.files ?: attachments
+        withRoot(publicAction = "send") { origin ->
             if (text.isBlank() && attachments.isEmpty()) return@withRoot
             val sendId = sends.begin()
             val key = "local$localNamespace:${keys.incrementAndGet()}"
             val shown = attachments.map { Attachment(it.name, it.name, it.image) }
             val submissionId = if (fromComposer) UUID.randomUUID().toString() else null
-            edit { it.copy(items = it.items + ChatItem.User(key, text, shown, delivery = Delivery.SENDING, time = nowSeconds(), submissionId = submissionId), running = true, error = null) }
-            val localUser = _state.value.items.last() as ChatItem.User
+            val standalone = fromComposer && (_state.value.running || (_state.value.items.lastOrNull() as? ChatItem.Assistant)?.streaming == true)
+            val localUser = ChatItem.User(key, text, shown, delivery = Delivery.SENDING, time = nowSeconds(), submissionId = submissionId)
+            if (!standalone) edit { it.copy(items = it.items + localUser, running = true, error = null) }
             observationBook.active?.let { id -> observationWrites[id]?.let { if (!session.observations.valid(it.ticket, _state.value.storedId.orEmpty())) observationBook.sealActive() } }
             val observationId = observationBook.begin(origin.owner.profileId, session.observationServer, _state.value.storedId.orEmpty(), origin.owner.generation, localUser,
-                attachments.map { ObservationFile(it.name, it.mime, Base64.getEncoder().encodeToString(it.bytes), key) })
+                attachments.map { ObservationFile(it.name, it.mime, Base64.getEncoder().encodeToString(it.bytes), key) }, standalone)
             observationWrites.getOrPut(observationId) { ObservationWrite(origin.owner, checkNotNull(origin.observationTicket)) }
             stageObservations()
-            edit { it.copy(observations = observationBook.snapshot(), currentObservationId = observationId) }
-            awaitingStart = true
+            edit { it.copy(observations = observationBook.snapshot(), currentObservationId = if (standalone) it.currentObservationId else observationId, error = null) }
+            if (!standalone) awaitingStart = true
             // The root's synchronous publication is complete before a service/caller callback runs.
             // In particular, no short authority monitor is held while it waits for a real join.
             start = submit@{
                 if (closed || !publicationEligible(origin)) { sends.finish(sendId); return@submit }
-                val hold = onTurnStart()
+                val hold = if (standalone) TurnHold.NONE else onTurnStart()
+                // Serialize attachment staging and admission only, never wait for the assistant turn.
+                val previous = if (fromComposer) submitCompletion else null
                 val started = System.currentTimeMillis()
                 publish(origin.owner) { if (publicationEligible(origin)) sentAt = started }
                 val submit = launchOwned(origin, start = kotlinx.coroutines.CoroutineStart.LAZY) {
@@ -1782,6 +1768,7 @@ class ChatController(
                     // unknown outcome is reported, never retried on its own, and the message stays visible.
                     var submitted = false
                     try {
+                        previous?.join()
                         synchronized(lock) { persistObservations() }
                         // A message sent before the socket is up says so instead of waiting in silence.
                         if (socket.state.value != SocketState.READY) edit { it.copy(connecting = true) }
@@ -1791,24 +1778,41 @@ class ChatController(
                             edit { it.copy(connecting = false) }
                         }
                         val socketMillis = System.currentTimeMillis() - started
-                        withLive(starting = true) { live ->
+                        withLive(starting = true, recover = !fromComposer) { live ->
                             val sessionMillis = System.currentTimeMillis() - started
                             hold.live(live)
-                            val refs = attachments.mapNotNull { attach(live, it) }
+                            if (!canonicalGateway) detachPictures(live)
+                            val images = mutableListOf<JsonObject>()
+                            // Explicit staging prevents a failed upload from attaching to a later prompt.
+                            if (canonicalGateway && attachments.any { it.image }) rpc("runtime.describe")
+                            val refs = attachments.mapNotNull { attach(live, it, images) }
                             // The words first: the server titles the chat by the start of its first message.
                             val prompt = buildString {
                                 append(sent.ifBlank { if (attachments.all { it.image }) strings.get(R.string.chat_describe_image) else strings.get(R.string.chat_look_files) })
                                 if (refs.isNotEmpty()) append("\n").append(refs.joinToString("\n"))
                             }
-                            sends.submitted(sendId)
-                            submitted = true
                             publish(origin.owner) { synchronized(lock) { observationBook.moveSession(observationId, _state.value.storedId.orEmpty()); stageObservations() } }
                             synchronized(lock) { persistObservations() }
                             val proofOrigin = ReceiptOrigin(origin.owner.profileId, origin.owner.generation, live, operation().transport.get(), liveRemoteProfile)
-                            val ack = submitPromptRpc(live, prompt, submissionId)
+                            val correction = if (fromComposer && attachments.isEmpty()) busyCorrection(live, prompt) else null
+                            sends.submitted(sendId)
+                            submitted = true
+                            val ack = submitPromptRpc(live, prompt, submissionId, correction, images)
+                            val delivery = receiptDelivery(ack)
+                            if (delivery != Delivery.FAILED && delivery != Delivery.UNKNOWN) stagedPictures.removeAll { it.first == live }
+                            if (delivery == Delivery.FAILED || delivery == Delivery.UNKNOWN) {
+                                hold.release()
+                                val message = if (delivery == Delivery.UNKNOWN) R.string.error_send_unknown else R.string.error_send_failed
+                                failDelivery(sendId, observationId, key, delivery, strings.get(message))
+                                return@withLive
+                            }
                             publish(origin.owner) { synchronized(lock) { observationBook.bind(observationId, key, proofOrigin, prompt, ack); syncObservations() } }
-                            markDelivery(key, Delivery.SENT)
-                            hold.submitted()
+                            markDelivery(key, delivery)
+                            if (delivery == Delivery.REDIRECTED || delivery == Delivery.STEERED || delivery == Delivery.QUEUED) {
+                                sends.finish(sendId)
+                                hold.release()
+                                if (!standalone) awaitingStart = false
+                            } else hold.submitted()
                             Log.i(
                                 TIMING_TAG,
                                 "Sent: socket ready after $socketMillis ms, session after $sessionMillis ms, " +
@@ -1830,19 +1834,61 @@ class ChatController(
                         hold.release()
                         sends.finish(sendId)
                     }
-                    wakeFollowUps(origin.owner)
                 }
                 submit.start()
             }
         }
-        start?.invoke()
+        start?.invoke() ?: return false
+        return true
     }
 
-    private suspend fun submitPromptRpc(live: String, prompt: String, submissionId: String?): JsonElement {
+    private suspend fun busyCorrection(live: String, prompt: String): Pair<String, JsonObject>? {
+        if (!canonicalGateway) return null
+        val generation = synchronized(lock) { executionGeneration } ?: return null
+        val config = rpc("config.get", buildJsonObject { put("session_id", live); put("key", "busy") }) as? JsonObject
+        val method = when (config?.string("value")) {
+            "interrupt" -> "session.redirect"
+            "steer" -> "session.steer"
+            else -> return null
+        }
+        return method to buildJsonObject {
+            put("session_id", live); put("text", prompt); put("execution_generation", generation)
+        }
+    }
+
+    private fun receiptDelivery(ack: JsonElement): Delivery {
+        val receipt = ack as? JsonObject ?: return Delivery.UNKNOWN
+        return when (receipt.string("status")) {
+            "queued" -> Delivery.QUEUED
+            "redirected" -> Delivery.REDIRECTED
+            "steered" -> Delivery.STEERED
+            "started" -> Delivery.STARTED
+            "streaming" -> Delivery.SENT
+            "rejected", "failed", "refused" -> Delivery.FAILED
+            "accepted", "sent", "terminal" -> Delivery.SENT
+            null -> if (!canonicalGateway && receipt.isEmpty()) Delivery.SENT else Delivery.UNKNOWN
+            else -> Delivery.UNKNOWN
+        }
+    }
+
+    private suspend fun submitPromptRpc(
+        live: String, prompt: String, submissionId: String?, correction: Pair<String, JsonObject>?, images: List<JsonObject>,
+    ): JsonElement {
+        if (correction != null) {
+            // A bare rejection can follow delivery. Fall through only with proof of non-delivery.
+            try {
+                val result = rpc(correction.first, correction.second) as? JsonObject ?: return JsonNull
+                if (result.string("status") != "rejected") return result
+                if (result["delivered"] != JsonPrimitive(false)) return JsonNull
+            } catch (error: RpcException) {
+                val reason = (error.data as? JsonObject)?.string("reason")
+                if (reason !in setOf("execution_not_ready", "stale_generation", "unsupported_control")) throw error
+            }
+        }
         val params = buildJsonObject {
             put("session_id", live)
             put("text", prompt)
-            if (submissionId != null) put("queued", true)
+            if (images.isNotEmpty()) put("attachments", JsonArray(images))
         }
         if (submissionId == null) return rpc("prompt.submit", params)
 
@@ -1851,9 +1897,9 @@ class ChatController(
             rpc("prompt.submit", withId)
         } catch (error: RpcException) {
             // The legacy Dashboard validates extras before entering the handler. Only that
-            // refusal proves the turn was not admitted; keep queued=true to avoid busy steering.
+            // refusal proves the turn was not admitted. Keep the same session and transport.
             val explanation = error.message?.substringBefore(" — ")
-            if (error.code != 4000 || explanation != "invalid params for prompt.submit: submission_id: Extra inputs are not permitted") throw error
+            if (canonicalGateway || error.code != 4000 || explanation != "invalid params for prompt.submit: submission_id: Extra inputs are not permitted") throw error
             rpc("prompt.submit", params)
         }
     }
@@ -1969,7 +2015,13 @@ class ChatController(
      * connection) after the submit went out is unknown; a refusal or a failure before it is sent.
      */
     private fun deliveryFor(e: Exception, submitted: Boolean): Delivery =
-        if (!submitted || e is RpcException) Delivery.FAILED else if (e is IOException || e is TimeoutCancellationException) Delivery.UNKNOWN else Delivery.FAILED
+        when {
+            !submitted -> Delivery.FAILED
+            e is RpcException && (e.data as? JsonObject)?.string("reason") == "SESSION_OWNER_UNCONFIRMED" -> Delivery.UNKNOWN
+            e is RpcException -> Delivery.FAILED
+            e is IOException || e is TimeoutCancellationException -> Delivery.UNKNOWN
+            else -> Delivery.FAILED
+        }
 
     private fun markDelivery(key: String, delivery: Delivery) {
         edit { state -> state.copy(items = state.items.map { item -> if (item is ChatItem.User && item.key == key) item.copy(delivery = delivery) else item }) }
@@ -1994,6 +2046,12 @@ class ChatController(
                 persistObservations()
                 return@synchronized
             }
+            if (observationBook.snapshot().any { it.id == observationId && it.standalone }) {
+                observationBook.delivery(key, delivery)
+                observationBook.failed(observationId, emptyList(), error)
+                syncObservations()
+                return@synchronized
+            }
             awaitingStart = false
             stopPending = false
             edit { state -> state.copy(
@@ -2006,11 +2064,18 @@ class ChatController(
         } }
     }
 
-    /** Pictures go to the vision queue of the next turn; other files land in the workspace and are named in the prompt. */
-    private suspend fun attach(live: String, file: LocalAttachment): String? {
+    private suspend fun detachPictures(live: String) {
+        for (picture in stagedPictures.filter { it.first == live }) {
+            rpc("image.detach", buildJsonObject { put("session_id", live); put("path", picture.second) })
+            stagedPictures.remove(picture)
+        }
+    }
+
+    /** Canonical pictures are explicit; legacy pictures must be claimed by the matching submit. */
+    private suspend fun attach(live: String, file: LocalAttachment, images: MutableList<JsonObject>): String? {
         val base64 = Base64.getEncoder().encodeToString(file.bytes)
         return if (file.image) {
-            rpc(
+            val result = rpc(
                 "image.attach_bytes",
                 buildJsonObject {
                     put("session_id", live)
@@ -2018,7 +2083,12 @@ class ChatController(
                     put("filename", file.name)
                 },
                 timeoutMillis = 120_000,
-            )
+            ) as? JsonObject
+            val path = requireNotNull(result?.string("path")?.takeIf { it.isNotBlank() })
+            if (canonicalGateway) images += buildJsonObject {
+                put("path", path)
+                put("mime", requireNotNull(result?.string("mime")))
+            } else stagedPictures += live to path
             null
         } else {
             val result = rpc(
@@ -2030,7 +2100,7 @@ class ChatController(
                 },
                 timeoutMillis = 120_000,
             ) as? JsonObject
-            result?.string("ref_text")
+            requireNotNull(result?.string("ref_text")?.takeIf { it.isNotBlank() })
         }
     }
 
@@ -2038,7 +2108,6 @@ class ChatController(
         val live = synchronized(lock) {
             if (stopping) return@withRoot
             stopping = true
-            queueIdleOn = 0L
             liveId
         }
         launchOwned(origin) {
@@ -2057,7 +2126,6 @@ class ChatController(
             }
         }.invokeOnCompletion {
             synchronized(lock) { stopping = false }
-            wakeFollowUps(origin.owner)
         }
     }
 
@@ -2641,6 +2709,14 @@ class ChatController(
         }
         if (live == null || event.sessionId != live) return
         if (event.type == "request.cancel") return
+        when (event.type) {
+            "session.info" -> updateAdmission(event.payload, event.payload.runningFlag())
+            "message.start" -> {
+                executionGeneration = event.executionGeneration ?: event.payload.long("execution_generation") ?: executionGeneration
+                event.admissionId?.let { observationBook.started(it) }
+            }
+            "message.complete", "error" -> executionGeneration = null
+        }
         // Delegated children are application state, not part of the answer: they leave the transcript
         // and the busy flag alone, and can keep reporting after the parent's turn ended.
         if (event.type.startsWith("subagent.")) {
@@ -2664,7 +2740,6 @@ class ChatController(
         }
         when (event.type) {
             "message.start" -> {
-                synchronized(lock) { queueIdleOn = 0L }
                 awaitingStart = false
                 sends.started()
             }
@@ -2740,8 +2815,6 @@ class ChatController(
                 syncObservations()
                 if (event.type == "message.complete") {
                     captureLiveProof(origin, event)
-                    queueIdleOn = event.transport
-                    wakeFollowUps(origin)
                 }
             }
             afterCurrentEvent?.invoke(event.type)

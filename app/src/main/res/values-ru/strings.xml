@@ -228,9 +228,6 @@
     <string name="composer_photo">Фото</string>
     <string name="composer_camera">Камера</string>
     <string name="composer_file">Файл</string>
-    <string name="composer_stop">Остановить</string>
-    <string name="composer_queue">Добавить в очередь</string>
-    <string name="chat_followups_queued">В очереди на устройстве (%1$d): %2$s</string>
     <string name="composer_remove">Убрать</string>
     <string name="chat_choice_once">Разрешить один раз</string>
     <string name="chat_choice_session">Разрешить в этом чате</string>
@@ -274,6 +271,10 @@
     <string name="chat_command_restart_requested">Перезапуск запрошен; gateway в сети.</string>
     <string name="chat_command_restart_unconfirmed">Перезапуск запрошен, но gateway не вернулся вовремя. Проверьте сервер перед повторной попыткой; запрос автоматически не повторяется.</string>
     <string name="chat_read_aloud">Прочитать вслух</string>
+    <string name="chat_delivery_queued">В очереди на сервере</string>
+    <string name="chat_delivery_redirected">Hermes изменил направление ответа</string>
+    <string name="chat_delivery_steered">Hermes принял уточнение</string>
+    <string name="chat_delivery_started">Hermes начал обработку</string>
     <string name="chat_delivery_sending">Отправляется…</string>
     <string name="chat_delivery_unknown">Доставка не подтверждена — проверьте, прежде чем отправлять снова</string>
     <string name="chat_delivery_failed">Не отправлено</string>

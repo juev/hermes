@@ -11,11 +11,19 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** Runs the call on OkHttp's dispatcher and cancels it with the coroutine. */
-internal suspend fun Call.await(admit: ((() -> Unit) -> Boolean)? = null): Response = suspendCancellableCoroutine { cont ->
+internal suspend fun Call.await(bufferBody: Boolean = false, admit: ((() -> Unit) -> Boolean)? = null): Response = suspendCancellableCoroutine { cont ->
     cont.invokeOnCancellation { cancel() }
     if (!cont.isActive) return@suspendCancellableCoroutine
     val callback = object : Callback {
             override fun onResponse(call: Call, response: Response) {
+                // Keep cancellation wired to Call.cancel() until a small setup response is complete.
+                if (bufferBody) try {
+                    if (response.body.source().request(1_048_577L)) throw IOException("Setup response exceeds 1 MiB")
+                } catch (e: IOException) {
+                    response.close()
+                    cont.resumeWithException(e)
+                    return
+                }
                 cont.resume(response) { _, _, _ -> response.close() }
             }
 

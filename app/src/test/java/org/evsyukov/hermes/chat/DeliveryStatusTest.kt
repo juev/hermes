@@ -20,7 +20,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -272,13 +271,13 @@ class DeliveryStatusTest {
         chat.close()
     }
 
-    @Test fun `recovery drains a queued send when start and completion were missed`() = queuedRecovery()
-    @Test fun `recovery drains a queued send when the live list forgot the chat`() = queuedRecovery(unlisted = true)
-    @Test fun `recovery drains a queued send after a stalled resume`() = queuedRecovery(timeout = true)
+    @Test fun `recovery keeps a submitted follow-up when start and completion were missed`() = followUpRecovery()
+    @Test fun `recovery keeps a submitted follow-up when the live list forgot the chat`() = followUpRecovery(unlisted = true)
+    @Test fun `recovery keeps a submitted follow-up after a stalled resume`() = followUpRecovery(timeout = true)
 
-    @Test fun `recovery survives an exhausted retry on the previous transport`() = queuedRecovery(exhaust = true)
+    @Test fun `recovery survives an exhausted retry on the previous transport`() = followUpRecovery(exhaust = true)
 
-    private fun queuedRecovery(unlisted: Boolean = false, timeout: Boolean = false, exhaust: Boolean = false) = runBlocking<Unit> {
+    private fun followUpRecovery(unlisted: Boolean = false, timeout: Boolean = false, exhaust: Boolean = false) = runBlocking<Unit> {
         val peer = LiveGateway()
         peer.connect()
         history = peer.storedHistory()
@@ -293,7 +292,8 @@ class DeliveryStatusTest {
                 checkNotNull(chat.submitCompletion).join()
                 assertThat(chat.lastUser()?.delivery).isEqualTo(Delivery.SENT)
                 chat.send("two", emptyList(), fromComposer = true)
-                assertThat(chat.followUps.entries.value.map { it.text }).containsExactly("two")
+                checkNotNull(chat.submitCompletion).join()
+                assertThat(peer.count("prompt.submit")).isEqualTo(2)
                 peer.drop()
                 peer.hosted = !unlisted
                 if (exhaust) {
@@ -302,7 +302,7 @@ class DeliveryStatusTest {
                     peer.connect()
                     while (chat.completedLoadCycles.get() == before) delay(5)
                     assertThat(peer.resumedOn.toList()).containsExactly(1, 2, 2).inOrder()
-                    assertThat(peer.count("prompt.submit")).isEqualTo(1)
+                    assertThat(peer.count("prompt.submit")).isEqualTo(2)
                     peer.drop()
                     peer.afterResume = null
                 }
@@ -312,17 +312,15 @@ class DeliveryStatusTest {
                 }
                 val start = System.nanoTime()
                 peer.connect()
-                val sent = withTimeoutOrNull(4_000) {
-                    chat.state.first { state -> state.items.filterIsInstance<ChatItem.User>().any { it.text == "two" && it.delivery == Delivery.SENT } }
-                }
-                check(sent != null) { "Queue stuck: joins=${peer.resumedOn}, running=${chat.state.value.running}, submits=${peer.count("prompt.submit")}" }
+                withTimeout(4_000) { while (chat.joinedTransport != peer.transport.value) delay(5) }
+                assertThat(peer.count("prompt.submit")).isEqualTo(2)
                 peer.start("two")
                 peer.delta("reply")
                 peer.complete()
                 chat.state.first { !it.running && (it.items.lastOrNull() as? ChatItem.Assistant)?.text == "reply" }
                 println("RECOVERY unlisted=$unlisted timeout=$timeout exhausted=$exhaust replyMs=${(System.nanoTime() - start) / 1_000_000}")
                 assertThat(peer.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") }).containsExactly("one", "two").inOrder()
-                assertThat(chat.followUps.entries.value).isEmpty()
+                assertThat(peer.count("prompt.submit")).isEqualTo(2)
             }
         } finally { chat.close() }
     }
