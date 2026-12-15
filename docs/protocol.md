@@ -198,7 +198,9 @@ Source: `../app/src/main/java/org/evsyukov/hermes/data/remote/` (`HermesHttp.kt`
   contains them; match by submission identity, never by text. A `queued` response to `session.steer`
   is a correction for the current execution, not a queued prompt. Admission starts can precede
   receipts: match their admission ID and live origin before placing the user row above the answer.
-  A terminal cancellation is distinct from delivery. Storage, internal and unconfirmed owner errors
+  A durable admission ID may match across sockets on the same live session, profile and authorization
+  generation. Completion proofs still require their original transport. A queued cancellation with
+  no execution generation settles only its own row. Storage, internal and unconfirmed owner errors
   after submission may follow a commit; report the uncertain outcome without replaying it.
 - Events that follow a join are not all turn events: `session.info` and `platforms.changed` arrive
   for the session itself and say what the chat is doing, not what the answer says.
@@ -519,7 +521,9 @@ Source: `../app/src/main/java/org/evsyukov/hermes/chat/Approval.kt`,
   socket. A picture is `image.attach_bytes {session_id, content_base64, filename}`. On a session
   authority, `runtime.describe` opts into explicit uploads and the submit carries only that
   message’s `attachments: [{path, mime}]`. On legacy Dashboard, the next submit claims staged
-  pictures; detach leftover paths before another submit on that session. If an upload reply is
+  pictures. Even a `streaming` receipt can precede the worker claiming them. Detach known paths
+  before the next submit on that live session, including after reopening the chat. If the server
+  actually removed a still-staged image, warn the user. If an upload reply is
   lost, its path is unknown. The client blocks further sends on that live ID for the lifetime
   of the server connection object rather than risk attaching the picture to unrelated text.
   Start a new chat to continue. Any other file is
