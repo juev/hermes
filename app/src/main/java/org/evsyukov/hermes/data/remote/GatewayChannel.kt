@@ -73,6 +73,9 @@ interface GatewayChannel {
     /** Verifies a quiet channel is still usable; a REST channel probes on its calls. */
     fun checkAlive() {}
 
+    /** A loss signal may test a live socket, but must not wake a disconnected one. */
+    fun probe() {}
+
     fun respondOwned(owner: org.evsyukov.hermes.data.server.WorkOwner, transport: Long, id: String, result: JsonElement?, error: String? = null): Boolean {
         if (transport == 0L || this.transport.value != transport) return false
         respond(id, result, error)

@@ -3,6 +3,9 @@ package org.evsyukov.hermes
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED
+import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -167,7 +170,7 @@ class AppContainer(
 
     private val _online = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
-    /** Emits when a network becomes the default one, e.g. when the phone is back online. */
+    /** Wakes offline access checks on a new route or restored validation, not on loss. */
     val online: SharedFlow<Unit> = _online.asSharedFlow()
 
     init {
@@ -194,10 +197,13 @@ class AppContainer(
         }
         // A network that came back or changed is tried at once, not after the pause of the socket.
         context.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
-            object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    connection.value?.socket?.checkAlive()
+            DefaultNetworkCallback { recover ->
+                val socket = connection.value?.socket
+                if (recover) {
+                    socket?.checkAlive()
                     _online.tryEmit(Unit)
+                } else {
+                    socket?.probe()
                 }
             },
         )
@@ -241,6 +247,54 @@ class AppContainer(
             if (!File(context.filesDir, "tailnet").deleteRecursively()) {
                 Log.w(TIMING_TAG, "Could not remove obsolete network state; will retry on next launch")
             }
+        }
+    }
+}
+
+/** Validation can wake recovery, but is not a prerequisite for reaching a private server. */
+internal class DefaultNetworkCallback(private val changed: (Boolean) -> Unit) : ConnectivityManager.NetworkCallback() {
+    // The VPN can survive a handoff or a gap between its underlying transports.
+    private val uplinks = buildList {
+        add(NetworkCapabilities.TRANSPORT_WIFI)
+        add(NetworkCapabilities.TRANSPORT_CELLULAR)
+        add(NetworkCapabilities.TRANSPORT_ETHERNET)
+        add(NetworkCapabilities.TRANSPORT_BLUETOOTH)
+        add(NetworkCapabilities.TRANSPORT_USB)
+        add(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+        add(NetworkCapabilities.TRANSPORT_LOWPAN)
+        if (Build.VERSION.SDK_INT >= 34) add(NetworkCapabilities.TRANSPORT_THREAD)
+        if (Build.VERSION.SDK_INT >= 35) add(NetworkCapabilities.TRANSPORT_SATELLITE)
+    }
+    private var current: Network? = null
+    private var previous: NetworkCapabilities? = null
+
+    override fun onAvailable(network: Network) {
+        if (current == network) return
+        current = network
+        previous = null
+        changed(true)
+    }
+
+    override fun onLost(network: Network) {
+        if (current != network) return
+        current = null
+        previous = null
+        changed(false)
+    }
+
+    override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+        if (current != network) return
+        val before = previous
+        previous = capabilities
+        // Android reports initial capabilities right after onAvailable, which already woke recovery.
+        if (before == null) return
+        val validated = capabilities.hasCapability(NET_CAPABILITY_VALIDATED)
+        val wasValidated = before.hasCapability(NET_CAPABILITY_VALIDATED)
+        val gainedRoute = uplinks.any { capabilities.hasTransport(it) && !before.hasTransport(it) }
+        if (gainedRoute || (validated && !wasValidated)) {
+            changed(true)
+        } else if (wasValidated != validated || uplinks.any { before.hasTransport(it) && !capabilities.hasTransport(it) }) {
+            changed(false)
         }
     }
 }

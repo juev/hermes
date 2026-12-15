@@ -166,6 +166,71 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `a loss probe enqueues the ping before a pending disconnect can retire the socket`() = runBlocking<Unit> {
+        server.enqueue(upgrade())
+        val strings = AppStrings(ApplicationProvider.getApplicationContext<Application>().resources)
+        val http = HermesHttp(server.url("/"), OkHttpClient(), tokens = { null }, saveTokens = {}, strings = strings)
+        // Use this event loop: a dispatched probe cannot run until the assertion yields.
+        val channel = GatewaySocket(http, this, strings)
+        socket = channel
+        try {
+            settled(channel)
+            val sent = CopyOnWriteArrayList<String>()
+            channel.onRequestEnqueued = { sent.add(it) }
+            channel.probe()
+            assertThat(sent).containsExactly("gateway.ping")
+        } finally {
+            channel.stop()
+        }
+    }
+
+    @Test
+    fun `a late ping failure cannot wake the next attempt after its setup fails`() = runBlocking<Unit> {
+        repeat(2) { server.enqueue(upgrade()) }
+        val attempts = AtomicInteger()
+        val socket = socket(firstPause = 60_000, tokens = {
+            if (attempts.incrementAndGet() == 2) throw IOException("offline before opening a socket")
+            null
+        })
+        settled(socket)
+        val release = Channel<Unit>(1)
+        socket.beforeRequestAwait = { if (it == "gateway.ping") release.receive() }
+        gateway.dropOnPing += gateway.sockets.single()
+        socket.probe()
+        withTimeout(5_000) { socket.state.first { it == SocketState.DISCONNECTED } }
+
+        socket.checkAlive()
+        withTimeout(5_000) { until { attempts.get() == 2 && socket.state.value == SocketState.DISCONNECTED } }
+        release.trySend(Unit)
+        delay(500)
+        assertThat(attempts.get()).isEqualTo(2)
+
+        socket.checkAlive()
+        withTimeout(5_000) { socket.state.first { it == SocketState.READY } }
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+        assertThat(attempts.get()).isEqualTo(3)
+    }
+
+    @Test
+    fun `loss after a disconnect leaves backoff intact until the route returns`() = runBlocking<Unit> {
+        repeat(2) { server.enqueue(upgrade()) }
+        val socket = socket(firstPause = 60_000)
+        settled(socket)
+        gateway.sockets.single().close(1012, "restart")
+        withTimeout(5_000) { until { socket.state.value == SocketState.DISCONNECTED } }
+
+        socket.probe()
+        delay(500)
+        assertThat(server.requestCount).isEqualTo(1)
+        assertThat(socket.state.value).isEqualTo(SocketState.DISCONNECTED)
+
+        socket.checkAlive()
+        withTimeout(5_000) { until { socket.state.value == SocketState.READY } }
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+        assertThat(server.requestCount).isEqualTo(2)
+    }
+
+    @Test
     fun `a socket waiting out its pause reconnects at once when asked`() = runBlocking {
         server.enqueue(MockResponse.Builder().code(503).build())
         server.enqueue(upgrade())
