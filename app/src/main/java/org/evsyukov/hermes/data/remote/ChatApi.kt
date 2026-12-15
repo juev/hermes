@@ -154,8 +154,7 @@ data class StoredMessage(
     internal val identity: String get() = if (uid == null) "row:$rowId" else "$role:$uid"
 
     internal val isProcessBatch: Boolean get() = role == "user" && submissionId.isNullOrBlank() &&
-        images.isEmpty() && processBatchHeader.matchesAt(text, 0) && text.endsWith(']') &&
-        ("\n\n[INTERNAL NOTIFICATION" !in text || notificationFooter.containsMatchIn(text))
+        images.isEmpty() && processBatchHeader.matchesAt(text, 0) && notificationFooter.containsMatchIn(text)
 
     /** Untyped copies of notices and task snapshots also survive in older saved pages. */
     internal fun withoutModelNotices(): StoredMessage {

@@ -53,8 +53,7 @@ class StoredMessageTest {
     fun `batched process results without a kind never become a user bubble`() {
         val before = message("""{"id":6,"role":"assistant","content":"Waiting"}""")
         val reply = message("""{"id":8,"role":"assistant","reasoning":"checking","content":"Done"}""")
-        val withoutFooter = processBatch.substringBefore("\n\n[INTERNAL NOTIFICATION")
-        for (batch in listOf(processBatch, withoutFooter, processBatch.replace("2 background", "12 background"))) {
+        for (batch in listOf(processBatch, processBatch.replace("2 background", "12 background"))) {
             val row = user(batch)
             assertThat(row.hidden).isTrue()
             val items = transcriptOf(listOf(before, row, reply))
@@ -65,7 +64,9 @@ class StoredMessageTest {
 
     @Test
     fun `discussing a process batch and steering with its text stay visible`() {
+        val excerpt = processBatch.substringBefore("\n\n[INTERNAL NOTIFICATION")
         val prompts = listOf(
+            excerpt, "$excerpt\n\nExplain [this]",
             "Explain $processBatch", "```\n$processBatch\n```", "$processBatch\n\nWhat failed?",
             "$processBatch\n\nExplain [this]", processBatch.substringBefore("\n\n"), "[IMPORTANT: 2 things]",
         )

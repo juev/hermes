@@ -317,7 +317,8 @@ fun ChatScreen(
     val chatId = state.storedId
     // The visible row may have no server ID, or share one with another copy.
     var screenPosition by remember(controller, chatId) { mutableStateOf<Pair<String, Int>?>(null) }
-    LaunchedEffect(controller, chatId, state.readingReady, reversed, leading) {
+    // Backfill can resolve a hidden reading anchor without changing any visible rows.
+    LaunchedEffect(controller, chatId, state.readingReady, state.hasEarlier, state.earlierLoading, reversed, leading) {
         controller.capturePosition = null
         if (reversed.isEmpty() || !state.readingReady) return@LaunchedEffect
         val seen = draft.shownItems

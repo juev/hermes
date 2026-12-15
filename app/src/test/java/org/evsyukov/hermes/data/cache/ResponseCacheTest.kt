@@ -73,8 +73,10 @@ class ResponseCacheTest {
         assertThat(page.hasEarlier).isTrue()
         assertThat(page.rows.first().hidden).isTrue()
         val oldMark = ReadingPosition("u1", 500)
+        val recent = page.copy(rows = page.rows.drop(1))
+        assertThat(oldMark.onPage(recent)).isEqualTo(oldMark)
+        assertThat(transcriptOf(recent.rows)).isEqualTo(transcriptOf(page.rows))
         assertThat(oldMark.onPage(page)).isEqualTo(ReadingPosition("a2", 0))
-        assertThat(oldMark.onPage(page.copy(rows = page.rows.drop(1)))).isEqualTo(oldMark)
         assertThat((transcriptOf(page.rows).single() as ChatItem.Assistant).text).isEqualTo("Done")
     }
 
