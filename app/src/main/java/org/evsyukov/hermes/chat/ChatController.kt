@@ -1715,8 +1715,7 @@ class ChatController(
                 ) {
                     // A complete turn can pass while offline, including its message.start.
                     if (current && stillCurrent && !canonicalGateway) {
-                        val key = joinAnswer.owner to live
-                        if (session.legacyAdmissions[key]?.isLocked != true) session.legacyAwaitingStart.remove(key)
+                        session.legacyAdmission(joinAnswer.owner, live).resumedIdle()
                     }
                     awaitingStart = false
                     sends.discard(joinAnswer.activity)
@@ -1768,11 +1767,14 @@ class ChatController(
         val hasPhoto = attachments.any { it.image }
         withRoot(publicAction = "send") { origin ->
             if (text.isBlank() && attachments.isEmpty()) return@withRoot
-            if (!canonicalGateway && hasPhoto &&
-                (awaitingStart || liveId?.let { (origin.owner to it) in session.legacyAwaitingStart } == true)) {
-                // Returning false leaves the composer and its attachments untouched.
-                edit { it.copy(error = strings.get(R.string.error_picture_wait_start)) }
-                return@withRoot
+            if (!canonicalGateway && hasPhoto) {
+                val admission = liveId?.let { session.legacyAdmission(origin.owner, it) }
+                val submitting = lastSubmission?.let { it.first == origin.owner && !it.second.isCompleted } == true
+                if (submitting || admission?.staging?.isLocked == true || admission?.awaitingPickup() == true) {
+                    // Refuse before publishing the send, while the composer still owns the photo.
+                    edit { it.copy(error = strings.get(R.string.error_picture_wait_start)) }
+                    return@withRoot
+                }
             }
             val sendId = sends.begin()
             val key = "local$localNamespace:${keys.incrementAndGet()}"
@@ -2156,19 +2158,20 @@ class ChatController(
         } }
     }
 
-    // A legacy worker takes shared images before START, not necessarily before the streaming reply.
     private suspend fun trackLegacyStart(live: String, submit: suspend () -> JsonElement): JsonElement {
         if (canonicalGateway) return submit()
-        val key = operation().owner to live
-        val added = session.legacyAwaitingStart.add(key)
+        val admission = session.legacyAdmission(operation().owner, live)
+        admission.submitting() // START may overtake the receipt.
         try {
             val ack = submit()
-            if (added && receiptDelivery(ack) in setOf(Delivery.REDIRECTED, Delivery.STEERED, Delivery.FAILED, Delivery.CANCELLED)) {
-                session.legacyAwaitingStart.remove(key)
+            when (receiptDelivery(ack)) {
+                Delivery.QUEUED -> admission.queued()
+                Delivery.REDIRECTED, Delivery.STEERED, Delivery.FAILED, Delivery.CANCELLED -> admission.release()
+                else -> Unit
             }
             return ack
         } catch (error: RpcException) {
-            if (added && deliveryFor(error, submitted = true) == Delivery.FAILED) session.legacyAwaitingStart.remove(key)
+            if (deliveryFor(error, submitted = true) == Delivery.FAILED) admission.release()
             throw error
         }
     }
@@ -2176,9 +2179,9 @@ class ChatController(
     private suspend fun <T> withPictureStaging(live: String, hasPhoto: Boolean = false, submit: suspend (String) -> T): T {
         if (canonicalGateway) return submit(live)
         // A reopened controller must not detach or consume another controller's in-flight pictures.
-        val key = operation().owner to live
-        return session.legacyAdmissions.getOrPut(key) { Mutex() }.withLock {
-            if (hasPhoto && key in session.legacyAwaitingStart) throw IOException(strings.get(R.string.error_picture_wait_start))
+        val admission = session.legacyAdmission(operation().owner, live)
+        return admission.staging.withLock {
+            if (hasPhoto && admission.awaitingPickup()) throw IOException(strings.get(R.string.error_picture_wait_start))
             if (live in session.unconfirmedPictures) throw IOException(strings.get(R.string.error_picture_unconfirmed))
             for (picture in session.stagedPictures.filter { it.first == live }) {
                 // A streaming ACK can precede the worker taking the picture. Detach is idempotent.
@@ -2890,7 +2893,7 @@ class ChatController(
         when (event.type) {
             "message.start" -> {
                 awaitingStart = false
-                if (!canonicalGateway) session.legacyAwaitingStart.remove(origin to live)
+                if (!canonicalGateway) session.legacyAdmission(origin, live).boundary(event.seq, start = true)
                 sends.started()
             }
             // The turn this chat's send waited for is over: an idle answer taken before that send is
@@ -2898,6 +2901,10 @@ class ChatController(
             // older or adopted turn has no started local send and leaves the local sends alone.
             "message.complete", "error" -> {
                 awaitingStart = false
+                if (!canonicalGateway) {
+                    val failed = event.type == "error" || event.payload.string("status") == "error"
+                    session.legacyAdmission(origin, live).boundary(event.seq, start = false, failed = failed)
+                }
                 sends.ended()
             }
         }
