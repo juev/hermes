@@ -4,8 +4,15 @@ import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Delay
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -15,6 +22,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestCoroutineScheduler
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -25,7 +34,11 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.evsyukov.hermes.AppStrings
+import org.evsyukov.hermes.data.auth.TokenCipher
 import org.evsyukov.hermes.data.auth.Tokens
+import org.evsyukov.hermes.data.server.NativeResult
+import org.evsyukov.hermes.data.server.ServerProfile
+import org.evsyukov.hermes.testing.ChatTestResources
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
@@ -39,6 +52,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [36], application = Application::class)
@@ -117,6 +131,57 @@ class GatewaySocketTest {
         withTimeout(16_000) { socket.ready.first() }
         assertThat(server.requestCount).isEqualTo(2)
         assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+    }
+
+    @Test
+    @OptIn(ExperimentalCoroutinesApi::class, InternalCoroutinesApi::class)
+    fun `late ready cannot admit calls after setup timeout before cleanup`() = runBlocking<Unit> {
+        gateway.autoReady = false
+        repeat(2) { server.enqueue(upgrade()) }
+        val clock = TestCoroutineScheduler()
+        val pending = Channel<Runnable>(Channel.UNLIMITED)
+        val dispatcher = object : CoroutineDispatcher(), Delay by StandardTestDispatcher(clock) {
+            @Volatile var hold = true
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (hold) check(pending.trySend(block).isSuccess) else Dispatchers.IO.dispatch(context, block)
+            }
+        }
+        val strings = AppStrings(ApplicationProvider.getApplicationContext<Application>().resources)
+        val http = HermesHttp(server.url("/"), OkHttpClient(), tokens = { null }, strings = strings)
+        val socket = GatewaySocket(http, CoroutineScope(scope.coroutineContext + dispatcher), strings, firstPause = 0)
+        this@GatewaySocketTest.socket = socket
+        val admitted = CopyOnWriteArrayList<String>()
+        socket.onRequestEnqueued = { admitted += it }
+        withTimeout(5_000) {
+            try {
+                socket.start()
+                pending.receive().run() // Open and suspend on the handshake before advancing the deadline.
+                until { gateway.sockets.size == 1 }
+                clock.advanceTimeBy(10_000)
+                clock.runCurrent()
+                val cleanup = pending.receive()
+                val expiredCall = try {
+                    check(gateway.sockets.single().send(READY))
+                    pending.receive().run()
+                    assertThat(socket.state.value).isNotEqualTo(SocketState.READY)
+                    assertThat(socket.transport.value).isEqualTo(0L)
+                    assertThat(socket.ready.replayCache).isEmpty()
+                    assertThat(admitted).isEmpty()
+                    async(start = CoroutineStart.UNDISPATCHED) { runCatching { socket.call("test.expiredAttempt") } }
+                } finally {
+                    dispatcher.hold = false
+                    gateway.autoReady = true
+                    cleanup.run()
+                }
+                assertThat(expiredCall.await().exceptionOrNull()).isInstanceOf(IOException::class.java)
+                assertThat(admitted).isEmpty()
+                socket.ready.first()
+                assertThat(server.requestCount).isEqualTo(2)
+                assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+            } finally {
+                dispatcher.hold = false
+            }
+        }
     }
 
     @Test
@@ -303,6 +368,49 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `revoking the owner before open releases its waiter and the next owner can call`() = runBlocking<Unit> {
+        server.enqueue(upgrade())
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val resources = ChatTestResources()
+        val profile = ServerProfile("socket-retired-setup", "Retired setup", server.url("/").toString())
+        val cipher = object : TokenCipher {
+            override fun encrypt(plain: String) = plain
+            override fun decrypt(sealed: String) = sealed
+        }
+        val store = resources.store(app, cipher, scope, profile)
+        val authority = store.authority
+        val owner = authority.owner(profile.id)
+        val reading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val strings = AppStrings(app.resources)
+        val http = HermesHttp(
+            server.url("/"), OkHttpClient(),
+            tokens = { reading.complete(Unit); release.await(); null },
+            strings = strings, lifetime = authority, profileId = profile.id,
+            holdsAt = { authority.holds(profile.id, it) },
+        )
+        val socket = GatewaySocket(http, scope, strings).also { this@GatewaySocketTest.socket = it }
+        try {
+            withTimeout(5_000) {
+                val waiting = async(start = CoroutineStart.UNDISPATCHED) { runCatching { socket.awaitReady(owner) } }
+                reading.await()
+                assertThat(authority.retireAndClear(store, profile.id, owner)).isInstanceOf(NativeResult.Applied::class.java)
+                assertThat(http.holds(owner)).isFalse()
+                release.complete(Unit)
+
+                assertThat(waiting.await().exceptionOrNull()).isInstanceOf(IOException::class.java)
+                assertThat(server.requestCount).isEqualTo(0)
+                assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+                assertThat(server.requestCount).isEqualTo(1)
+            }
+        } finally {
+            release.complete(Unit)
+            socket.stop()
+            resources.finish(requireNotNull(scope.coroutineContext[Job]), emptyList())
+        }
+    }
+
+    @Test
     fun `a socket nobody started stays closed`() = runBlocking {
         server.enqueue(upgrade())
         val socket = socket()
@@ -442,7 +550,7 @@ class GatewaySocketTest {
         delay(200)
 
         // Canonical hermes-gateway-v1 frame, ids placeholder: no JSON-RPC id, the prompt is in payload.
-        val frame = """{"jsonrpc":"2.0","method":"event","params":{"type":"approval.request","session_id":"live1","seq":9,"payload":{"kind":"approval","prompt_id":"p1","execution_generation":7,"command":"rm -rf build","description":"recursive delete","choices":["once","deny"],"timeout_s":120}}}"""
+        val frame = """{"jsonrpc":"2.0","method":"event","params":{"type":"approval.request","session_id":"live1","seq":9,"execution_generation":8,"payload":{"kind":"approval","prompt_id":"p1","execution_generation":7,"command":"rm -rf build","description":"recursive delete","choices":["once","deny"],"timeout_s":120}}}"""
         socket.receive(frame, on)
         withTimeout(5_000) { until { events.any { it.type == "approval.request" } } }
         listening.forEach { it.cancel() }
@@ -451,6 +559,7 @@ class GatewaySocketTest {
         val event = events.single { it.type == "approval.request" }
         assertThat(event.sessionId).isEqualTo("live1")
         assertThat(event.transport).isEqualTo(on)
+        assertThat(event.executionGeneration).isEqualTo(8L)
         assertThat(event.payload.string("prompt_id")).isEqualTo("p1")
         assertThat(event.payload.long("execution_generation")).isEqualTo(7)
     }

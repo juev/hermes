@@ -271,23 +271,31 @@ class GatewaySocket(
     private suspend fun connectLoop(owner: WorkOwner?) {
         var pause = firstPause
         while (true) {
-            if (!http.holds(owner)) return
-            val (number, gate) = begin() ?: return
+            val (number, gate) = begin(owner) ?: return
             val closed = CompletableDeferred<Unit>()
+            val listener = Listener(number, closed, gate)
             val attemptAt = System.currentTimeMillis()
             try {
                 // Bound credentials, ticket and handshake together, never the live socket.
-                val ticketMillis = withTimeout(10_000) {
+                val (ready, ticketMillis) = withTimeout(10_000) {
                     val setup = currentCoroutineContext()[Job]
                     locked { if (attempt == number) connecting = setup }
                     val request = Request.Builder().url(socketUrl(owner)).build()
                     val elapsed = System.currentTimeMillis() - attemptAt
-                    if (http.publishWork(owner) { open(number, request, Listener(number, closed, gate)) } != true) return@withTimeout null
-                    gate.await()
-                    elapsed
-                } ?: return
-                Log.i(TAG, "Gateway ready in ${System.currentTimeMillis() - attemptAt} ms, $ticketMillis ms of them for the ticket")
-                pause = firstPause
+                    if (http.publishWork(owner) { openSocket(number, request, listener) } != true) {
+                        currentCoroutineContext().ensureActive()
+                        throw SignInRequiredException("Retired socket origin")
+                    }
+                    listener.handshake.await() to elapsed
+                }
+                // A ready frame is only a candidate until the cancellable setup has returned.
+                currentCoroutineContext().ensureActive()
+                val published = http.publishWork(owner) { markReady(number, ready.via, gate, ready.payload) }
+                    ?: throw SignInRequiredException("Retired socket origin")
+                if (published) {
+                    Log.i(TAG, "Gateway ready in ${System.currentTimeMillis() - attemptAt} ms, $ticketMillis ms of them for the ticket")
+                    pause = firstPause
+                }
                 closed.await()
             } catch (e: Exception) {
                 // A stop cancels the loop; the timeout of an attempt is a failure like any other.
@@ -305,8 +313,14 @@ class GatewaySocket(
     }
 
     /** Numbers the next attempt and hands out its gate; null once the socket is no longer wanted. */
-    private fun begin(): Pair<Long, CompletableDeferred<Unit>>? = locked {
-        if (!wanted) return@locked null
+    private fun begin(owner: WorkOwner?): Pair<Long, CompletableDeferred<Unit>>? = locked {
+        if (!wanted || connectorOwner != owner) return@locked null
+        if (!http.holds(owner)) {
+            wanted = false
+            connector = null
+            readyGate.completeExceptionally(SignInRequiredException("Retired socket origin"))
+            return@locked null
+        }
         attempt++
         connecting = null
         lose()
@@ -319,9 +333,9 @@ class GatewaySocket(
         if (attempt == number) wanted = false
     }
 
-    /** Opens the socket of attempt [number], unless a stop came in between. */
-    private fun open(number: Long, request: Request, listener: Listener): Boolean = locked {
-        if (attempt != number) return@locked false
+    /** Opens the socket of attempt [number], unless its setup has been cancelled. */
+    private fun openSocket(number: Long, request: Request, listener: Listener): Boolean = locked {
+        if (attempt != number || connecting?.isActive != true) return@locked false
         socket = http.client.newWebSocket(request, listener)
         true
     }
@@ -477,14 +491,14 @@ class GatewaySocket(
         }
     }
 
-    /** For the tests: [text] as the listener of attempt [number] hands it over, on the socket open now. */
+    /** For the tests: injects an application frame from attempt [number] on the open socket. */
     @VisibleForTesting
     internal fun receive(text: String, number: Long) {
         val via = socket ?: return
-        handle(text, via, number, readyGate)
+        handle(text, via, number)
     }
 
-    private fun handle(text: String, via: WebSocket, number: Long, gate: CompletableDeferred<Unit>) {
+    private fun handle(text: String, via: WebSocket, number: Long, listener: Listener? = null) {
         if (!current(number)) return
         // A terminal reply must finish its original waiter even after retirement. It publishes no
         // event/ready state; request() rechecks authority before returning the result to its caller.
@@ -499,10 +513,10 @@ class GatewaySocket(
             return
         }
         val origin = connectorOwner
-        http.publishWork(origin) { handleAdmitted(text, via, number, gate, origin) }
+        http.publishWork(origin) { handleAdmitted(text, via, number, listener, origin) }
     }
 
-    private fun handleAdmitted(text: String, via: WebSocket, number: Long, gate: CompletableDeferred<Unit>, owner: WorkOwner?) {
+    private fun handleAdmitted(text: String, via: WebSocket, number: Long, listener: Listener?, owner: WorkOwner?) {
         // A frame of an attempt that is over, handed over late by its listener, belongs to no connection
         // the socket has: it neither tells the app anything nor counts as a sign of life.
         if (!current(number)) return
@@ -526,9 +540,10 @@ class GatewaySocket(
                     transport = number,
                     owner = owner,
                     admissionId = (params["admission_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+                    executionGeneration = params.long("execution_generation"),
                 )
                 if (event.type == "gateway.ready") {
-                    onReady(event.payload, via, number, gate)
+                    listener?.ready(via, event.payload)
                 } else {
                     _events.tryEmit(event)
                 }
@@ -548,11 +563,16 @@ class GatewaySocket(
         }
     }
 
-    private fun onReady(payload: JsonObject, via: WebSocket, number: Long, gate: CompletableDeferred<Unit>) {
+    private fun onReady(payload: JsonObject, via: WebSocket, number: Long, gate: CompletableDeferred<Unit>, handshake: CompletableDeferred<ReadyFrame>) {
         val epoch = payload.string("replay_epoch")
         val origin = connectorOwner
         scope.launch {
-            if (http.publishWork(origin) { markReady(number, via, gate, payload) } != true) return@launch
+            if (!handshake.complete(ReadyFrame(via, payload))) return@launch
+            try {
+                gate.await()
+            } catch (_: IOException) {
+                return@launch
+            }
             // Without this the server fails approvals of this client at once instead of asking.
             try {
                 request(via, "client.capabilities", buildJsonObject { put("server_requests", true) }, timeoutMillis = 15_000)
@@ -573,6 +593,8 @@ class GatewaySocket(
      */
     private fun markReady(number: Long, via: WebSocket, gate: CompletableDeferred<Unit>, payload: JsonObject): Boolean = locked {
         if (attempt != number || gate.isCompleted) return@locked false
+        // withTimeout can return a result from an unsuspended block despite its own cancellation.
+        if (connecting?.isCancelled == true) throw IOException(strings.get(R.string.error_connection_failed))
         connecting = null
         sessionAuthority = payload.bool("session_authority") ?: false
         pings = payload.bool("heartbeat") == true
@@ -611,12 +633,18 @@ class GatewaySocket(
         }
     }
 
+    private data class ReadyFrame(val via: WebSocket, val payload: JsonObject)
+
     private inner class Listener(
         private val number: Long,
         private val closed: CompletableDeferred<Unit>,
         private val gate: CompletableDeferred<Unit>,
     ) : WebSocketListener() {
-        override fun onMessage(webSocket: WebSocket, text: String) = handle(text, webSocket, number, gate)
+        val handshake = CompletableDeferred<ReadyFrame>()
+
+        fun ready(via: WebSocket, payload: JsonObject) = onReady(payload, via, number, gate, handshake)
+
+        override fun onMessage(webSocket: WebSocket, text: String) = handle(text, webSocket, number, this)
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
             webSocket.close(code, null)
@@ -624,13 +652,17 @@ class GatewaySocket(
 
         override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
             if (code == 4401) Log.w(TAG, "Gateway refused the sign-in")
-            closed.complete(Unit)
-            gate.completeExceptionally(IOException(strings.get(R.string.error_server_closed, code, reason)))
+            ended(IOException(strings.get(R.string.error_server_closed, code, reason)))
         }
 
         override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+            ended(IOException(t.message ?: strings.get(R.string.error_connection_failed), t))
+        }
+
+        private fun ended(error: IOException) {
+            gate.completeExceptionally(error)
+            handshake.completeExceptionally(error)
             closed.complete(Unit)
-            gate.completeExceptionally(IOException(t.message ?: strings.get(R.string.error_connection_failed), t))
         }
     }
 
