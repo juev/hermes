@@ -218,6 +218,36 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `a legacy photo stays in the draft until the preceding worker has started`() = runBlocking<Unit> {
+        gateway.connect()
+        val chat = chat("s1")
+        withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+        chat.submitAndWait("first")
+        assertThat(chat.state.value.items.filterIsInstance<ChatItem.User>().single().delivery).isEqualTo(Delivery.SENT)
+        val photo = LocalAttachment("private.png", "image/png", byteArrayOf(1))
+        val draft = ChatDraft().apply { text = "only for second"; attachments = listOf(photo) }
+        compose.setContent { HermesTheme { Screen(chat, draft) } }
+        val send = compose.onNodeWithContentDescription(app.getString(R.string.common_send))
+        send.performTouchInput { click(center) }
+        compose.waitForIdle()
+        assertThat(draft.text).isEqualTo("only for second")
+        assertThat(draft.attachments).containsExactly(photo)
+        assertThat(chat.state.value.error).isNotEmpty()
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(0)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        gateway.start("first")
+        gateway.deliver()
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(0)
+        send.performTouchInput { click(center) }
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+        assertThat(gateway.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") })
+            .containsExactly("first", "only for second").inOrder()
+        assertThat(draft.attachments).isEmpty()
+        chat.close()
+    }
+
+    @Test
     fun `files are submitted with their own prompt without stopping the reply`() = runBlocking<Unit> {
         val chat = runningChat()
         val draft = ChatDraft().apply {
