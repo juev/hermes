@@ -521,7 +521,9 @@ Source: `../app/src/main/java/org/evsyukov/hermes/chat/Approval.kt`,
   socket. A picture is `image.attach_bytes {session_id, content_base64, filename}`. On a session
   authority, `runtime.describe` opts into explicit uploads and the submit carries only that
   message’s `attachments: [{path, mime}]`. On legacy Dashboard, the next submit claims staged
-  pictures. Even a `streaming` receipt can precede the worker claiming them. Detach known paths
+  pictures. Even a `streaming` receipt can precede the worker claiming them. Before the preceding
+  worker starts, keep a new photo and caption in the composer and ask for an explicit Send after
+  `message.start`. Never enqueue that draft. Text-only submissions remain available. Detach known paths
   before the next submit on that live session, including after reopening the chat. If the server
   actually removed a still-staged image, warn the user. If an upload reply is
   lost, its path is unknown. The client blocks further sends on that live ID for the lifetime

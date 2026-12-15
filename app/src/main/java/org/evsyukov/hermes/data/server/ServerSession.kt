@@ -54,6 +54,7 @@ class ServerSession(
     // Legacy image staging belongs to the live session, even if the screen is reopened.
     internal val unconfirmedPictures = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     internal val stagedPictures = java.util.concurrent.ConcurrentHashMap.newKeySet<Pair<String, String>>()
+    internal val legacyAwaitingStart = java.util.concurrent.ConcurrentHashMap.newKeySet<Pair<WorkOwner, String>>()
     internal val legacyAdmissions = java.util.concurrent.ConcurrentHashMap<Pair<WorkOwner, String>, kotlinx.coroutines.sync.Mutex>()
     val observationServer: String get() = profile.url.toString()
 

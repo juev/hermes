@@ -516,6 +516,7 @@ internal class LiveGateway : GatewayChannel {
         if (_state.value != SocketState.READY) throw IOException("no connection")
     }
 
+    @Volatile var beforeUpload: (suspend () -> Unit)? = null
     @Volatile var uploadFailure: IOException? = null
     @Volatile var beforePrompt: (suspend (JsonObject) -> Unit)? = null
 
@@ -528,7 +529,10 @@ internal class LiveGateway : GatewayChannel {
     override suspend fun call(method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
         if (_state.value != SocketState.READY) throw IOException("no connection")
         calls += method to params
-        if (method == "image.attach_bytes") uploadFailure?.let { throw it }
+        if (method == "image.attach_bytes") {
+            beforeUpload?.invoke()
+            uploadFailure?.let { throw it }
+        }
         if (method == "prompt.submit") beforePrompt?.invoke(params)
         return when (method) {
             "config.get" -> buildJsonObject { put("value", busyMode) }
