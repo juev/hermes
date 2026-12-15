@@ -1574,7 +1574,8 @@ class ChatController(
         answer.answer.string("session_id")?.let { takeLive(it, answer.transport, answer.owner) }
         answer.boundItems = _state.value.items
         answer.boundRevision = currentEventRevision
-        // The latest turn boundary can overtake the snapshot; never replay a boundary it already reflects.
+        // A completion and the next start can both overtake the same running snapshot.
+        val newerSend = sends.protects(answer.activity)
         val cursor = resumeCursor
         for (frame in earlyTurns.orEmpty()) {
             if (frame.sessionId != liveId || frame.transport == 0L || frame.transport != answer.transport || frame.transport != validJoin()) continue
@@ -1583,10 +1584,13 @@ class ChatController(
                 admissionEvent(frame, answer.owner, null)
             } else if (frame.type == "session.info") {
                 updateAdmission(frame.payload, frame.payload.runningFlag())
-            } else if (!sends.protects(answer.activity)) {
+            } else if (!newerSend) {
                 val started = frame.type == "message.start"
-                if (answer.running != null && started != answer.running) applyEvent(frame, answer.owner)
-                else if (started) executionGeneration = frame.executionGeneration ?: frame.payload.long("execution_generation") ?: executionGeneration
+                if ((cursor != null && frame.seq != null) || (answer.running != null && started != _state.value.running)) {
+                    applyEvent(frame, answer.owner)
+                } else if (started) {
+                    executionGeneration = frame.executionGeneration ?: frame.payload.long("execution_generation") ?: executionGeneration
+                }
             }
         }
     } }
@@ -2794,10 +2798,8 @@ class ChatController(
                     val id = event.sessionId ?: return@synchronized
                     if (event.type == "message.start" || event.type == "message.complete" || event.type == "session.info") {
                         earlyTurns?.let { frames ->
-                            // Retain the last turn boundary and the last snapshot in wire order.
-                            if (!event.cancelledInQueue()) frames.removeAll {
-                                it.sessionId == id && !it.cancelledInQueue() && (it.type == "session.info") == (event.type == "session.info")
-                            }
+                            // Coalesce snapshots only. Turn boundaries carry independent admission IDs.
+                            if (event.type == "session.info") frames.removeAll { it.sessionId == id && it.type == event.type }
                             frames.add(event)
                         }
                     }

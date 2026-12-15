@@ -420,7 +420,10 @@ class ChatScreenStateTest {
         val entries = listOf(id, "other").map { JsonObject(mapOf("input_id" to JsonPrimitive(it), "text" to JsonPrimitive("same"))) }
         gateway.event("session.info", JsonObject(mapOf("pending" to kotlinx.serialization.json.JsonArray(entries))))
         gateway.deliver()
+        assertThat(chat.state.value.pending.map { it.submissionId }).containsExactly(id, "other")
         compose.setContent { HermesTheme { Screen(chat, ChatDraft()) } }
+        // Both user bubbles parse their Markdown off the Compose clock.
+        compose.waitUntil(5_000) { compose.onAllNodes(hasText("same")).fetchSemanticsNodes().size >= 2 }
         compose.onAllNodes(hasText("same")).assertCountEquals(2)
         assertThat(gateway.count("prompt.submit")).isEqualTo(2)
         chat.close()
@@ -626,6 +629,7 @@ class ChatScreenStateTest {
         gateway.deliver()
         assertThat(chat.state.value.pending.single().delivery).isEqualTo(Delivery.STARTED)
         compose.setContent { HermesTheme { Screen(chat, ChatDraft()) } }
+        compose.waitUntil(5_000) { compose.onAllNodes(hasText("local prompt")).fetchSemanticsNodes().isNotEmpty() }
         compose.onAllNodes(hasText("local prompt")).assertCountEquals(1)
         compose.onNodeWithText(app.getString(R.string.chat_delivery_started)).assertExists()
         compose.onNodeWithText(app.getString(R.string.chat_delivery_queued)).assertDoesNotExist()
