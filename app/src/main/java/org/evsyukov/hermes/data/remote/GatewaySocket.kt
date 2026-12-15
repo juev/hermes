@@ -250,7 +250,7 @@ class GatewaySocket(
                 false
             }
             if (!alive) locked retry@{
-                if (socket !== probed || !http.holds(connectorOwner) || _state.value == SocketState.CONNECTING) return@retry
+                if (socket !== probed || !http.holds(connectorOwner)) return@retry
                 Log.i(TAG, "Gateway socket dead after ${System.currentTimeMillis() - sentAt} ms of checking, reconnecting")
                 probed.cancel()
                 // The loop tries again at once instead of after its pause.
@@ -294,6 +294,10 @@ class GatewaySocket(
         if (!wanted) return@locked null
         attempt++
         lose()
+        // A delayed probe or a queued wakeup belongs to the previous attempt, even if setup fails before open.
+        socket = null
+        probing?.cancel()
+        wakeup.tryReceive()
         _state.value = SocketState.CONNECTING
         attempt to readyGate
     }
