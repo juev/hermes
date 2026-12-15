@@ -14,6 +14,7 @@ import kotlinx.serialization.json.JsonObject
  * websocket that drops and comes back.
  */
 interface GatewayChannel {
+    val sessionAuthority: Boolean get() = false
     val state: StateFlow<SocketState>
 
     /** Events of the sessions; nothing is kept for a collector that comes late. */

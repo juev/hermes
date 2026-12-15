@@ -58,6 +58,10 @@ import java.util.concurrent.atomic.AtomicReference
  * real clock: the test drives the turn.
  */
 internal class LiveGateway : GatewayChannel {
+    override var sessionAuthority = false
+    var busyMode = "queue"
+    var correction: JsonObject = buildJsonObject { put("status", "redirected") }
+    var receipt: JsonObject = JsonObject(emptyMap())
     private val _state = MutableStateFlow(SocketState.DISCONNECTED)
     override val state: StateFlow<SocketState> = _state
 
@@ -283,7 +287,7 @@ internal class LiveGateway : GatewayChannel {
 
     private fun stamp(type: String, payload: JsonObject): GatewayEvent {
         seq += 1
-        return GatewayEvent(type, "live1", seq, payload, transport = _transport.value)
+        return GatewayEvent(type, "live1", seq, payload, transport = _transport.value, executionGeneration = if (sessionAuthority) 7L else null)
     }
 
     /** The user's message was taken and a turn starts on the server. */
@@ -525,6 +529,9 @@ internal class LiveGateway : GatewayChannel {
         calls += method to params
         if (method == "prompt.submit") beforePrompt?.invoke(params)
         return when (method) {
+            "config.get" -> buildJsonObject { put("value", busyMode) }
+            "session.redirect", "session.steer" -> correction
+            "prompt.submit" -> receipt
             "slash.exec" -> {
                 slashError?.let { throw it }
                 slashAnswer ?: JsonObject(emptyMap())

@@ -45,7 +45,7 @@ import java.util.concurrent.atomic.AtomicLong
  * An event of a session. [transport] is not on the wire: it is the connection, by
  * [GatewayChannel.transport], the frame came over, 0 for one the app made itself.
  */
-data class GatewayEvent(val type: String, val sessionId: String?, val seq: Long?, val payload: JsonObject, val transport: Long = 0L, val owner: WorkOwner? = null, val admissionId: String? = null)
+data class GatewayEvent(val type: String, val sessionId: String?, val seq: Long?, val payload: JsonObject, val transport: Long = 0L, val owner: WorkOwner? = null, val admissionId: String? = null, val executionGeneration: Long? = null)
 
 /**
  * A question the server asks the client (approval, clarify); answered with [GatewaySocket.respond].
@@ -95,7 +95,7 @@ class GatewaySocket(
     private var readyOn: WebSocket? = null
 
     @Volatile
-    var sessionAuthority: Boolean = false
+    override var sessionAuthority: Boolean = false
         private set
 
     private val pending = PendingCalls()

@@ -120,6 +120,45 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `late ready cannot admit calls after foreground cancellation before cleanup`() = runBlocking<Unit> {
+        gateway.autoReady = false
+        repeat(2) { server.enqueue(upgrade()) }
+        val pending = Channel<Runnable>(Channel.UNLIMITED)
+        val dispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+            @Volatile var hold = false
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                if (hold) check(pending.trySend(block).isSuccess) else Dispatchers.IO.dispatch(context, block)
+            }
+        }
+        val strings = AppStrings(ApplicationProvider.getApplicationContext<Application>().resources)
+        val http = HermesHttp(server.url("/"), OkHttpClient(), tokens = { null }, saveTokens = {}, strings = strings)
+        val socket = GatewaySocket(http, CoroutineScope(scope.coroutineContext + dispatcher), strings, probeMillis = 0)
+        this@GatewaySocketTest.socket = socket
+        withTimeout(5_000) {
+            socket.start()
+            until { gateway.sockets.size == 1 }
+            dispatcher.hold = true
+            socket.checkAlive()
+            pending.receive().run() // Expire the attempt, but defer its cancellation cleanup.
+            val cleanup = pending.receive()
+            try {
+                gateway.sockets.single().send(READY)
+                pending.receive().run()
+                assertThat(socket.state.value).isNotEqualTo(SocketState.READY)
+                assertThat(socket.transport.value).isEqualTo(0L)
+                assertThat(gateway.methods).isEmpty()
+            } finally {
+                dispatcher.hold = false
+                gateway.autoReady = true
+                cleanup.run()
+            }
+            socket.ready.first()
+            assertThat(socket.call("test.afterHandoff").jsonObject).isEmpty()
+            assertThat(gateway.sockets).hasSize(2)
+        }
+    }
+
+    @Test
     fun `a foreground check during handshake leaves a timely ready alone`() = runBlocking<Unit> {
         gateway.autoReady = false
         server.enqueue(upgrade())

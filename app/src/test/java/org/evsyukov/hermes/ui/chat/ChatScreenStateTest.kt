@@ -120,6 +120,31 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `one Send follows the live Hermes setting and shows the actual receipt`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        val draft = ChatDraft().apply { text = "change direction" }
+        compose.setContent { HermesTheme { Screen(chat, draft) } }
+        compose.onNodeWithContentDescription(app.getString(R.string.common_send)).performClick()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        val redirect = gateway.calls.single { it.first == "session.redirect" }.second
+        assertThat(redirect["execution_generation"]).isEqualTo(JsonPrimitive(7L))
+        assertThat(redirect.string("text")).isEqualTo("change direction")
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        compose.onNodeWithText("Redirected by Hermes").assertExists()
+        gateway.busyMode = "queue"
+        gateway.receipt = JsonObject(mapOf("status" to JsonPrimitive("queued"), "admission_id" to JsonPrimitive("next")))
+        compose.onNode(hasSetTextAction()).performTextInput("then continue")
+        compose.onNodeWithContentDescription(app.getString(R.string.common_send)).performClick()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        compose.onNodeWithText("Queued on server").assertExists()
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        assertThat(gateway.count("session.interrupt")).isEqualTo(0)
+        chat.close()
+    }
+
+    @Test
     fun `a sent image stays a preview while waiting for the server`() {
         val chat = chat(null)
         val draft = ChatDraft()
