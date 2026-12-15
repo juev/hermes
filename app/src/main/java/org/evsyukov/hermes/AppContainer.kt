@@ -194,11 +194,9 @@ class AppContainer(
         }
         // A network that came back or changed is tried at once, not after the pause of the socket.
         context.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
-            object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    connection.value?.socket?.checkAlive()
-                    _online.tryEmit(Unit)
-                }
+            DefaultNetworkCallback { available ->
+                connection.value?.socket?.checkAlive()
+                if (available) _online.tryEmit(Unit)
             },
         )
         // Connected clients can check sooner; the periodic check remains a fallback.
@@ -243,6 +241,10 @@ class AppContainer(
             }
         }
     }
+}
+
+internal class DefaultNetworkCallback(private val changed: (Boolean) -> Unit) : ConnectivityManager.NetworkCallback() {
+    override fun onAvailable(network: Network) = changed(true)
 }
 
 private const val MEGABYTE = 1_048_576L
