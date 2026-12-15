@@ -92,6 +92,32 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `a stalled handshake is replaced without a network notification`() = runBlocking<Unit> {
+        server.enqueue(MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {}).build())
+        server.enqueue(upgrade())
+        val socket = socket(firstPause = 50)
+        socket.start()
+        withTimeout(16_000) { socket.ready.first() }
+        assertThat(server.requestCount).isEqualTo(2)
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+    }
+
+    @Test
+    fun `a foreground check during handshake leaves a timely ready alone`() = runBlocking<Unit> {
+        gateway.autoReady = false
+        server.enqueue(upgrade())
+        val socket = socket()
+        socket.start()
+        withTimeout(5_000) { until { gateway.sockets.isNotEmpty() } }
+        repeat(3) { socket.checkAlive() }
+        gateway.sockets.single().send(READY)
+        withTimeout(5_000) { socket.ready.first() }
+        delay(750)
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+        assertThat(server.requestCount).isEqualTo(1)
+    }
+
+    @Test
     fun `a healthy socket survives the app coming to the front, with its call in flight`() = runBlocking {
         repeat(2) { server.enqueue(upgrade()) }
         val socket = socket()

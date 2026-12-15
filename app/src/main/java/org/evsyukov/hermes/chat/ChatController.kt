@@ -181,7 +181,7 @@ class ChatController(
     /** Idle proof on the current transport. Local Stop and disconnect do not establish idle. */
     private var queueIdleOn = 0L
     private var stopping = false
-    private var dispatchingFollowUp = false
+    private var composerSubmitting = false
 
     /** The chat's own state, always current but for the words in [streamed]; guarded by [lock]. */
     private val _state = MutableStateFlow(
@@ -1745,35 +1745,37 @@ class ChatController(
                 if (closed) return@withRoot
                 if (drain) {
                     val joined = validJoin()
-                    if (stopping || stopPending || dispatchingFollowUp || joined == 0L || liveOwner != origin.owner ||
+                    if (stopping || stopPending || composerSubmitting || joined == 0L || liveOwner != origin.owner ||
                         joined != origin.transport.get() || socket.state.value != SocketState.READY ||
                         submitCompletion?.isCompleted == false
                     ) return@withRoot
                     val head = followUps.entries.value.firstOrNull() ?: return@withRoot
                     duringReply = _state.value.running
                     // Files use a session-wide staging area. Only text can bypass the idle fence.
-                    if (duringReply && head.files.isNotEmpty()) return@withRoot
-                    if (!duringReply && (awaitingStart || queueIdleOn != joined)) return@withRoot
-                    dispatchingFollowUp = true
-                    followUps.take()
+                    if (head.files.isNotEmpty() && (duringReply || awaitingStart || queueIdleOn != joined)) return@withRoot
+                    followUps.take() ?: return@withRoot
                 } else {
-                    if (fromComposer && (_state.value.running || stopping || stopPending || dispatchingFollowUp || followUps.entries.value.isNotEmpty())) {
+                    if (fromComposer && (_state.value.running || stopping || stopPending || composerSubmitting || followUps.entries.value.isNotEmpty())) {
                         if (text.isNotBlank() || attachments.isNotEmpty()) followUps.add(text, attachments)
                         wakeFollowUps(origin.owner)
                         return@withRoot
                     }
+                    if (text.isBlank() && attachments.isEmpty()) return@withRoot
                     null
-                }.also { queueIdleOn = 0L }
+                }.also {
+                    if (fromComposer) composerSubmitting = true
+                    queueIdleOn = 0L
+                }
             }
             val text = next?.text ?: text
             val sent = next?.text ?: sent
             val attachments = next?.files ?: attachments
-            if (text.isBlank() && attachments.isEmpty()) return@withRoot
             val sendId = sends.begin()
             val key = "local$localNamespace:${keys.incrementAndGet()}"
             val shown = attachments.map { Attachment(it.name, it.name, it.image) }
             val submissionId = if (fromComposer) UUID.randomUUID().toString() else null
             val localUser = ChatItem.User(key, text, shown, delivery = Delivery.SENDING, time = nowSeconds(), submissionId = submissionId)
+            if (!duringReply) appendFollowUps()
             edit {
                 if (duringReply) it.copy(following = it.following + localUser)
                 else it.copy(items = it.items + localUser, running = true, error = null)
@@ -1789,7 +1791,7 @@ class ChatController(
             // In particular, no short authority monitor is held while it waits for a real join.
             start = submit@{
                 if (closed || !publicationEligible(origin)) {
-                    if (drain) synchronized(lock) { dispatchingFollowUp = false }
+                    if (fromComposer) synchronized(lock) { composerSubmitting = false }
                     failDelivery(sendId, observationId, key, Delivery.FAILED, strings.get(R.string.error_send_failed), duringReply)
                     return@submit
                 }
@@ -1845,7 +1847,7 @@ class ChatController(
                 }
                 submitCompletion = submit
                 submit.invokeOnCompletion { cause ->
-                    if (drain) synchronized(lock) { dispatchingFollowUp = false }
+                    if (fromComposer) synchronized(lock) { composerSubmitting = false }
                     if (cause != null) {
                         hold.release()
                         sends.finish(sendId)

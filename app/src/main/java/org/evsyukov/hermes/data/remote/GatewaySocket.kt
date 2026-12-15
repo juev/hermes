@@ -103,6 +103,7 @@ class GatewaySocket(
     @Volatile
     private var socket: WebSocket? = null
     private var connector: Job? = null
+    private var connecting: Job? = null
     private var heartbeat: Job? = null
     private var probing: Job? = null
 
@@ -224,7 +225,18 @@ class GatewaySocket(
         if (!wanted) return
         when (_state.value) {
             SocketState.DISCONNECTED -> wakeup.trySend(Unit)
-            SocketState.CONNECTING -> Unit
+            SocketState.CONNECTING -> {
+                val number = locked { attempt }
+                scope.launch {
+                    delay(probeMillis)
+                    locked {
+                        if (wanted && attempt == number && _state.value == SocketState.CONNECTING) {
+                            wakeup.trySend(Unit)
+                            connecting?.cancel()
+                        }
+                    }
+                }
+            }
             SocketState.READY -> if (pings) probe()
         }
     }
@@ -264,10 +276,16 @@ class GatewaySocket(
             val closed = CompletableDeferred<Unit>()
             val attemptAt = System.currentTimeMillis()
             try {
-                val request = Request.Builder().url(socketUrl(owner)).build()
-                val ticketMillis = System.currentTimeMillis() - attemptAt
-                if (http.publishWork(owner) { open(number, request, Listener(number, closed, gate)) } != true) return
-                withTimeout(20_000) { gate.await() }
+                // Bound credentials, ticket and handshake together, never the live socket.
+                val ticketMillis = withTimeout(10_000) {
+                    val setup = currentCoroutineContext()[Job]
+                    locked { if (attempt == number) connecting = setup }
+                    val request = Request.Builder().url(socketUrl(owner)).build()
+                    val elapsed = System.currentTimeMillis() - attemptAt
+                    if (http.publishWork(owner) { open(number, request, Listener(number, closed, gate)) } != true) return@withTimeout null
+                    gate.await()
+                    elapsed
+                } ?: return
                 Log.i(TAG, "Gateway ready in ${System.currentTimeMillis() - attemptAt} ms, $ticketMillis ms of them for the ticket")
                 pause = firstPause
                 closed.await()
@@ -282,7 +300,7 @@ class GatewaySocket(
             }
             if (!finish(number, gate)) return
             withTimeoutOrNull(pause) { wakeup.receive() }
-            pause = (pause * 2).coerceAtMost(30_000L)
+            pause = (pause * 2).coerceAtMost(5_000L)
         }
     }
 
@@ -290,6 +308,7 @@ class GatewaySocket(
     private fun begin(): Pair<Long, CompletableDeferred<Unit>>? = locked {
         if (!wanted) return@locked null
         attempt++
+        connecting = null
         lose()
         _state.value = SocketState.CONNECTING
         attempt to readyGate
@@ -554,7 +573,8 @@ class GatewaySocket(
      */
     private fun markReady(number: Long, via: WebSocket, gate: CompletableDeferred<Unit>, payload: JsonObject): Boolean = locked {
         if (attempt != number || gate.isCompleted) return@locked false
-        sessionAuthority = payload.bool("session_authority") ?: false
+        connecting = null
+        sessionAuthority = payload.bool("session_authority") == true
         pings = payload.bool("heartbeat") == true
         pending.open(via)
         // The connection is the socket's from READY on, before the gateway is counted in [connections].
