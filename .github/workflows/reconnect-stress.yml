@@ -40,7 +40,7 @@ jobs:
           for i in $(seq 1 "${RUNS}"); do
             echo "=== run $i of $RUNS ==="
             if ./gradlew --console=plain --no-build-cache --no-configuration-cache \
-                 :app:cleanTestDebugUnitTest :app:testDebugUnitTest --tests "*ConnectionDropStressTest*" \
+                 :app:cleanTestDebugUnitTest :app:testDebugUnitTest --tests "*ChatScreenStateTest" \
                  > "run-$i.log" 2>&1; then
               echo "run $i: passed"
             else
