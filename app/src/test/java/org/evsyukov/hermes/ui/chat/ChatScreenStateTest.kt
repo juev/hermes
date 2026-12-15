@@ -425,6 +425,24 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `queued steer is a live correction not a queued prompt`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "steer"
+        val chat = runningChat(fromComposer = true)
+        gateway.correction = JsonObject(mapOf(
+            "status" to JsonPrimitive("queued"), "execution_generation" to JsonPrimitive(7L), "text" to JsonPrimitive("note"),
+        ))
+        chat.send("note", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        val row = chat.state.value.observations.single { it.standalone }
+        assertThat((row.items.single() as ChatItem.User).delivery).isEqualTo(Delivery.STEERED)
+        assertThat(row.bindings.none { it.admissible }).isTrue()
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        assertThat(chat.state.value.running).isTrue()
+        chat.close()
+    }
+
+    @Test
     fun `steer uses the active generation and retries only a proven non-delivery`() = runBlocking<Unit> {
         gateway.sessionAuthority = true
         gateway.busyMode = "steer"
@@ -433,7 +451,10 @@ class ChatScreenStateTest {
         chat.send("ambiguous", emptyList(), fromComposer = true)
         withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
         assertThat(gateway.count("prompt.submit")).isEqualTo(1)
-        gateway.correction = JsonObject(mapOf("status" to JsonPrimitive("rejected"), "delivered" to JsonPrimitive(false)))
+        gateway.correction = JsonObject(mapOf(
+            "status" to JsonPrimitive("rejected"), "delivered" to JsonPrimitive(false),
+            "execution_generation" to JsonPrimitive(7L), "text" to JsonPrimitive("next"),
+        ))
         chat.send("next", emptyList(), fromComposer = true)
         withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
         assertThat(gateway.count("session.steer")).isEqualTo(2)
