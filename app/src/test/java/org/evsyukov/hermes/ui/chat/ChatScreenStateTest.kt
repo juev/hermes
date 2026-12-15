@@ -431,6 +431,94 @@ class ChatScreenStateTest {
         withTimeout(5_000) { checkNotNull(submitCompletion).join() }
     }
 
+    private fun queuedReceipt(id: String) = buildJsonObject {
+        put("status", "queued"); put("admission_id", id); put("authority_epoch", 3)
+        put("ref", buildJsonObject { put("session_id", "live1") }); put("sequence", 2)
+    }
+
+    @Test
+    fun `a queued cancellation event settles only its admission and not the executing answer`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        gateway.receipt = queuedReceipt("cancel-this")
+        chat.submitAndWait("cancel this")
+        gateway.delta("still")
+        gateway.event("message.complete", buildJsonObject {
+            put("outcome", "cancelled"); put("text", ""); put("admission_id", "cancel-this")
+        }, admission = "cancel-this", generation = null)
+        gateway.delta(" running")
+        gateway.deliver()
+        val state = chat.state.value
+        assertThat(state.running).isTrue()
+        val answer = state.items.filterIsInstance<ChatItem.Assistant>().single()
+        assertThat(answer.text).isEqualTo("still running")
+        assertThat(answer.streaming).isTrue()
+        assertThat((state.observations.last { it.standalone }.items.single() as ChatItem.User).delivery).isEqualTo(Delivery.CANCELLED)
+        gateway.busyMode = "interrupt"
+        chat.submitAndWait("redirect")
+        assertThat(gateway.calls.single { it.first == "session.redirect" }.second["execution_generation"]).isEqualTo(JsonPrimitive(7L))
+        chat.close()
+    }
+
+    @Test
+    fun `a queued receipt on the previous connection matches its start after resume`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.loadCompletion).join() }
+        gateway.receipt = queuedReceipt("survivor")
+        chat.submitAndWait("survives")
+        val key = chat.state.value.observations.last { it.standalone }.items.single().key
+        val before = chat.completedLoadCycles.get()
+        gateway.drop()
+        gateway.connect()
+        withTimeout(10_000) { while (chat.completedLoadCycles.get() == before) delay(5) }
+        gateway.complete()
+        gateway.event("message.start", admission = "survivor", generation = 8L)
+        gateway.delta("new answer")
+        gateway.deliver()
+        val state = chat.state.value
+        assertThat(state.items.map { it.key }).contains(key)
+        val user = state.items[state.items.lastIndex - 1] as ChatItem.User
+        assertThat(user.key).isEqualTo(key)
+        assertThat(user.delivery).isEqualTo(Delivery.STARTED)
+        assertThat((state.items.last() as ChatItem.Assistant).text).isEqualTo("new answer")
+        chat.close()
+    }
+
+    @Test
+    fun `a streaming receipt does not certify that the legacy worker claimed a photo`() = runBlocking<Unit> {
+        gateway.connect()
+        val session = server.session(app, scope, db)
+        suspend fun open(): ChatController {
+            val chat = ChatController(session, gateway, scope, strings, "s1")
+            withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+            return chat
+        }
+        val first = open()
+        first.submitAndWait("photo", listOf(LocalAttachment("photo.png", "image/png", byteArrayOf(1))))
+        assertThat(first.state.value.items.filterIsInstance<ChatItem.User>().single().delivery).isEqualTo(Delivery.SENT)
+        first.close()
+        val next = open()
+        next.submitAndWait("different text")
+        assertThat(gateway.calls.map { it.first }.filter { it in setOf("image.attach_bytes", "image.detach", "prompt.submit") })
+            .containsExactly("image.attach_bytes", "prompt.submit", "image.detach", "prompt.submit").inOrder()
+        assertThat(gateway.calls.single { it.first == "image.detach" }.second.string("path")).isEqualTo("uploads/test.png")
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        next.close()
+    }
+
+    @Test
+    fun `an internal RPC error without data leaves delivery unknown without replay`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        gateway.beforePrompt = { throw RpcException(-32603, "Internal error", null) }
+        chat.submitAndWait("possibly committed")
+        val row = chat.state.value.observations.last { it.standalone }
+        assertThat((row.items.single() as ChatItem.User).delivery).isEqualTo(Delivery.UNKNOWN)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        chat.close()
+    }
+
     @Test
     fun `a late cancellation leaves a different running answer intact`() = runBlocking<Unit> {
         gateway.sessionAuthority = true
