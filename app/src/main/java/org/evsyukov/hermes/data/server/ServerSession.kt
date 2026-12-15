@@ -245,7 +245,7 @@ class ServerSession(
 
     suspend fun authInfo(expected: WorkOwner? = null): AuthInfo {
         val request = Request.Builder().url(http.endpoint("api/status").build()).build()
-        val status = client.newCall(request).await { enqueue ->
+        val status = client.newCall(request).await(bufferBody = true) { enqueue ->
             if (expected == null) { enqueue(); true } else publish(expected) { enqueue(); true } == true
         }.consume { response ->
             if (!response.isSuccessful) throw errorOf(response)

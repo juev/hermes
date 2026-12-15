@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.evsyukov.hermes.AppContainer
 import org.evsyukov.hermes.Connection
 import org.evsyukov.hermes.R
@@ -51,6 +52,7 @@ import org.evsyukov.hermes.ui.chat.DraftKey
 import org.evsyukov.hermes.ui.chat.Shared
 import org.evsyukov.hermes.ui.viewer.ViewerFile
 import java.io.File
+import java.net.SocketTimeoutException
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -178,13 +180,13 @@ internal suspend fun checkServer(
     authRequired: suspend () -> Boolean,
     signedIn: suspend () -> Boolean,
     openSocket: () -> Unit,
-): Access {
+): Access = withTimeoutOrNull(10_000) {
     if (hasTokens) openSocket()
     val required = authRequired()
-    if (required && (!hasTokens || !signedIn())) return Access.SIGN_IN
+    if (required && (!hasTokens || !signedIn())) return@withTimeoutOrNull Access.SIGN_IN
     openSocket()
-    return Access.OK
-}
+    Access.OK
+} ?: throw SocketTimeoutException()
 
 enum class LocalSignOutResult { COMPLETE, INCOMPLETE, SUPERSEDED, REJECTED, FAILED }
 
@@ -415,7 +417,7 @@ class MainViewModel(
                 container.lifetime.publish(owner) {
                     if (container.connection.value === origin) {
                         if (e is SignInRequiredException) _access.value = Access.SIGN_IN else {
-                            _accessError.value = e.message ?: e.javaClass.simpleName
+                            _accessError.value = e.message ?: container.strings.get(R.string.error_connection_failed)
                             _access.value = Access.OFFLINE
                             recovery.checkFailed(since)
                         }

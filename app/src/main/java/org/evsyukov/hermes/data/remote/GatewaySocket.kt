@@ -574,7 +574,7 @@ class GatewaySocket(
     private fun markReady(number: Long, via: WebSocket, gate: CompletableDeferred<Unit>, payload: JsonObject): Boolean = locked {
         if (attempt != number || gate.isCompleted) return@locked false
         connecting = null
-        sessionAuthority = payload.bool("session_authority") == true
+        sessionAuthority = payload.bool("session_authority") ?: false
         pings = payload.bool("heartbeat") == true
         pending.open(via)
         // The connection is the socket's from READY on, before the gateway is counted in [connections].

@@ -163,6 +163,8 @@ Source: `../app/src/main/java/org/evsyukov/hermes/data/remote/` (`HermesHttp.kt`
 - A request from the server carries an `id` and a `method`; the client answers with the same `id` and a
   `result`, or with an `error` whose `code` is `-32000`, which means "the person said no" and not a
   protocol error.
+- The initial access check has a 10-second deadline. A failed check retries every 5 seconds
+  in the foreground on the same network, unless a check is already active or sign-in is needed.
 - A connection attempt has a shared 10-second budget for credentials, the ticket and
   `gateway.ready`. A foreground or network check gives a connecting attempt another
   5 seconds at most before requesting a replacement. Retry pauses grow up to 5 seconds.

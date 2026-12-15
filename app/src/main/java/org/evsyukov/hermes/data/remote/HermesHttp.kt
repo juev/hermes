@@ -146,7 +146,7 @@ class HermesHttp(
         }
         val body = JsonObject(mapOf("refresh_token" to JsonPrimitive(current.refreshToken), "provider" to JsonPrimitive(current.provider)))
         val request = Request.Builder().url(endpoint("auth/native/refresh").build()).post(body.toBody()).build()
-        return client.newCall(request).await { enqueue -> publishWork(lifetime?.let { WorkOwner(profileId, at) }) { enqueue(); true } == true }.consume { response ->
+        return client.newCall(request).await(bufferBody = true) { enqueue -> publishWork(lifetime?.let { WorkOwner(profileId, at) }) { enqueue(); true } == true }.consume { response ->
             when {
                 response.isSuccessful -> {
                     val fresh = parseTokens(response.body.string(), current)
@@ -199,7 +199,10 @@ class HermesHttp(
         if (token != null) builder.header("Authorization", "Bearer $token")
         val origin = lifetime?.let { WorkOwner(profileId, at) }
         val client = if (transportRetry) client else onceClient
-        return client.newCall(builder.build()).await { enqueue -> publishWork(origin) { enqueue(); true } == true }
+        val request = builder.build()
+        val path = request.url.encodedPath
+        val setup = path.endsWith("/api/auth/ws-ticket") || path.endsWith("/api/system/stats")
+        return client.newCall(request).await(bufferBody = setup) { enqueue -> publishWork(origin) { enqueue(); true } == true }
     }
 
     /** A client that never repeats a request on a connection failure: a lost answer stays unknown. */
