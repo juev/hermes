@@ -177,8 +177,7 @@ class ChatController(
     /** Orders every change of the chat's state, its publication and the change of its visibility. */
     private val lock = Any()
     private var executionGeneration: Long? = null
-    // On legacy Dashboard the server stages pictures for the next submit, not for a request ID.
-    private val stagedPictures = mutableListOf<Pair<String, String>>()
+    private var resumeCursor: Long? = null
     private var stopping = false
 
     /** The chat's own state, always current but for the words in [streamed]; guarded by [lock]. */
@@ -1514,6 +1513,7 @@ class ChatController(
     private fun invalidateJoin() {
         joinedOn = 0L
         answerKeys.clear()
+        resumeCursor = null
         executionGeneration = null
         unconfirm()
     }
@@ -1569,12 +1569,13 @@ class ChatController(
                 stageObservations(); persistObservations()
             }
         }
+        resumeCursor = answer.answer.long("last_sequence")
         updateAdmission(answer.answer, answer.running)
         answer.answer.string("session_id")?.let { takeLive(it, answer.transport, answer.owner) }
         answer.boundItems = _state.value.items
         answer.boundRevision = currentEventRevision
         // The latest turn boundary can overtake the snapshot; never replay a boundary it already reflects.
-        val cursor = answer.answer.long("last_sequence")
+        val cursor = resumeCursor
         for (frame in earlyTurns.orEmpty()) {
             if (frame.sessionId != liveId || frame.transport == 0L || frame.transport != answer.transport || frame.transport != validJoin()) continue
             if (cursor != null && frame.seq != null && frame.seq <= cursor) continue
@@ -1600,7 +1601,10 @@ class ChatController(
         // What the answer says of the requests holds on the connection it came over, and confirms
         // nothing once the socket is on another one: the join over that one brings its own answer.
         val current = joinAnswer.transport != 0L && socket.transport.value == joinAnswer.transport
-        if (current && joinAnswer.boundRevision == null) synchronized(lock) { updateAdmission(result, joinAnswer.running) }
+        if (current && joinAnswer.boundRevision == null) synchronized(lock) {
+            resumeCursor = result.long("last_sequence")
+            updateAdmission(result, joinAnswer.running)
+        }
         takeLive(live, if (current) joinAnswer.transport else 0L, joinAnswer.owner)
         // A count read now may already include a connection that took the socket while this answer was
         // on its way. It is the chat's only if the socket is still on the connection the answer came
@@ -1719,7 +1723,8 @@ class ChatController(
         val origin = operation()
         val live = ensureLive(starting)
         val on = origin.transport.get()
-        return try { block(live) } catch (error: RpcException) {
+        suspend fun invoke(id: String): T = if (starting) withPictureStaging(id, block) else block(id)
+        return try { invoke(live) } catch (error: RpcException) {
             if (!error.sessionGone()) throw error
             beforeLiveRecovery?.invoke()
             val forgotten = publish(origin.owner) {
@@ -1730,7 +1735,7 @@ class ChatController(
             } == true
             if (!forgotten) throw IOException("Retired live binding", error)
             if (!recover) throw error // Only the next explicit Send may use a fresh binding.
-            block(ensureLive(starting))
+            invoke(ensureLive(starting))
         }
     }
 
@@ -1791,7 +1796,6 @@ class ChatController(
                         withLive(starting = true, recover = !fromComposer) { live ->
                             val sessionMillis = System.currentTimeMillis() - started
                             hold.live(live)
-                            if (!canonicalGateway) detachPictures(live)
                             val images = mutableListOf<JsonObject>()
                             // Explicit staging prevents a failed upload from attaching to a later prompt.
                             if (canonicalGateway && attachments.any { it.image }) rpc("runtime.describe")
@@ -1809,7 +1813,9 @@ class ChatController(
                             submitted = true
                             val ack = submitPromptRpc(live, prompt, submissionId, correction, images)
                             val delivery = receiptDelivery(ack)
-                            if (delivery != Delivery.FAILED && delivery != Delivery.UNKNOWN) stagedPictures.removeAll { it.first == live }
+                            if (!canonicalGateway && delivery != Delivery.FAILED && delivery != Delivery.UNKNOWN) {
+                                session.stagedPictures.removeIf { it.first == live }
+                            }
                             if (delivery == Delivery.FAILED || delivery == Delivery.UNKNOWN || delivery == Delivery.CANCELLED) {
                                 hold.release()
                                 val message = when (delivery) {
@@ -2106,6 +2112,11 @@ class ChatController(
                 syncObservations()
                 return@synchronized
             }
+            // A START may already have given the stream to another admission on this same socket.
+            if (!awaitingStart && _state.value.running) {
+                markDelivery(key, delivery)
+                return@synchronized
+            }
             awaitingStart = false
             stopPending = false
             edit { state -> state.copy(
@@ -2118,11 +2129,16 @@ class ChatController(
         } }
     }
 
-    private suspend fun detachPictures(live: String) {
-        if (live in session.unconfirmedPictures) throw IOException(strings.get(R.string.error_picture_unconfirmed))
-        for (picture in stagedPictures.filter { it.first == live }) {
-            rpc("image.detach", buildJsonObject { put("session_id", live); put("path", picture.second) })
-            stagedPictures.remove(picture)
+    private suspend fun <T> withPictureStaging(live: String, submit: suspend (String) -> T): T {
+        if (canonicalGateway) return submit(live)
+        // A reopened controller must not detach or consume another controller's in-flight pictures.
+        return session.legacyAdmissions.getOrPut(live) { Mutex() }.withLock {
+            if (live in session.unconfirmedPictures) throw IOException(strings.get(R.string.error_picture_unconfirmed))
+            for (picture in session.stagedPictures.filter { it.first == live }) {
+                rpc("image.detach", buildJsonObject { put("session_id", live); put("path", picture.second) })
+                session.stagedPictures.remove(picture)
+            }
+            submit(live)
         }
     }
 
@@ -2152,7 +2168,7 @@ class ChatController(
                 put("path", path)
                 put("mime", requireNotNull(result?.string("mime")))
             } else {
-                stagedPictures += live to path
+                session.stagedPictures.add(live to path)
                 session.unconfirmedPictures.remove(live)
             }
             null
@@ -2236,30 +2252,30 @@ class ChatController(
             var submitted = false
             try {
                 synchronized(lock) { persistObservations() }
-                val live = ensureLive()
-                if (!canonicalGateway) detachPictures(live)
-                if (_state.value.running) rpc("session.interrupt", buildJsonObject { put("session_id", live) })
-                val historyScope = origin.chat?.let { session.historyScope(origin.owner, it) }
-                rpc("session.undo", buildJsonObject { put("session_id", live); put("intent", "retry") })
-                earlierEpoch.incrementAndGet()
-                if (origin.chat != null && historyScope != null) withContext(NonCancellable) {
-                    session.undoHistory(origin.owner, origin.chat, rowId, users.getOrNull(anchor)?.rowId, localPrompts, historyScope) { next ->
-                        val previous = readingPlace
-                        if (previous?.scope == historyScope && previous.owner == origin.owner) readingPlace = next
+                withPictureStaging(ensureLive()) { live ->
+                    if (_state.value.running) rpc("session.interrupt", buildJsonObject { put("session_id", live) })
+                    val historyScope = origin.chat?.let { session.historyScope(origin.owner, it) }
+                    rpc("session.undo", buildJsonObject { put("session_id", live); put("intent", "retry") })
+                    earlierEpoch.incrementAndGet()
+                    if (origin.chat != null && historyScope != null) withContext(NonCancellable) {
+                        session.undoHistory(origin.owner, origin.chat, rowId, users.getOrNull(anchor)?.rowId, localPrompts, historyScope) { next ->
+                            val previous = readingPlace
+                            if (previous?.scope == historyScope && previous.owner == origin.owner) readingPlace = next
+                        }
                     }
+                    val index = current.items.indexOfLast { it is ChatItem.User }
+                    val kept = if (index >= 0) current.items.subList(0, index) else current.items
+                    edit { it.copy(items = kept + again, storedHistory = kept, earlierLoading = false, running = true, error = null) }
+                    awaitingStart = true
+                    hold = onTurnStart().also { it.live(live) }
+                    sends.submitted(sendId)
+                    submitted = true
+                    val proofOrigin = ReceiptOrigin(origin.owner.profileId, origin.owner.generation, live, operation().transport.get(), liveRemoteProfile)
+                    val ack = rpc("prompt.submit", buildJsonObject { put("session_id", live); put("text", text) })
+                    publish(origin.owner) { synchronized(lock) { observationBook.bind(observationId, again.key, proofOrigin, text, ack); syncObservations() } }
+                    markDelivery(again.key, Delivery.SENT)
+                    hold?.submitted()
                 }
-                val index = current.items.indexOfLast { it is ChatItem.User }
-                val kept = if (index >= 0) current.items.subList(0, index) else current.items
-                edit { it.copy(items = kept + again, storedHistory = kept, earlierLoading = false, running = true, error = null) }
-                awaitingStart = true
-                hold = onTurnStart().also { it.live(live) }
-                sends.submitted(sendId)
-                submitted = true
-                val proofOrigin = ReceiptOrigin(origin.owner.profileId, origin.owner.generation, live, operation().transport.get(), liveRemoteProfile)
-                val ack = rpc("prompt.submit", buildJsonObject { put("session_id", live); put("text", text) })
-                publish(origin.owner) { synchronized(lock) { observationBook.bind(observationId, again.key, proofOrigin, text, ack); syncObservations() } }
-                markDelivery(again.key, Delivery.SENT)
-                hold?.submitted()
             } catch (e: Exception) {
                 if (e is CancellationException && e !is TimeoutCancellationException) throw e
                 hold?.release()
@@ -2782,6 +2798,10 @@ class ChatController(
         }
         if (live == null || event.sessionId != live) return
         if (event.type == "request.cancel") return
+        // An event already covered by resume may reach the collector after the join was bound.
+        val cursor = resumeCursor
+        if (cursor != null && event.seq != null && event.seq <= cursor &&
+            (event.type in TRANSCRIPT_EVENTS || event.type == "session.info" || event.type == "error")) return
         when (event.type) {
             "session.info" -> updateAdmission(event.payload, event.payload.runningFlag())
             "message.start" -> {

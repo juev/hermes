@@ -270,8 +270,8 @@ internal class LiveGateway : GatewayChannel {
     val latestSeq: Long get() = synchronized(lock) { seq }
 
     /** Stamps an event of `live1` and sends it. */
-    suspend fun event(type: String, payload: JsonObject = JsonObject(emptyMap()), admission: String? = null, generation: Long? = null) {
-        val event = synchronized(lock) { stamp(type, payload).let { it.copy(admissionId = admission, executionGeneration = generation ?: it.executionGeneration) } }
+    suspend fun event(type: String, payload: JsonObject = JsonObject(emptyMap()), admission: String? = null, generation: Long? = if (sessionAuthority) 7L else null) {
+        val event = synchronized(lock) { stamp(type, payload).copy(admissionId = admission, executionGeneration = generation) }
         _events.emit(event)
     }
 
