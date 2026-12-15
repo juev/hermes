@@ -94,14 +94,13 @@ internal class ObservationBook {
         val group = groups.firstOrNull { it.id == active && !it.completed && it.profile == origin.profile && it.generation == origin.generation } ?: return
         replace(group.copy(frames = group.frames + ObservedFrame(origin, type, payload)))
     }
-    @Synchronized fun started(origin: ReceiptOrigin, admissionId: String): ChatItem.User? {
-        val group = groups.singleOrNull { row -> !row.reconciled && row.bindings.any {
-            it.admissible && it.origin == origin && it.admissionId == admissionId
-        } } ?: return null
-        val binding = group.bindings.singleOrNull { it.origin == origin && it.admissionId == admissionId } ?: return null
-        val user = group.items.filterIsInstance<ChatItem.User>().singleOrNull { it.key == binding.key } ?: return null
-        delivery(user.key, Delivery.STARTED)
-        return user.copy(delivery = Delivery.STARTED)
+    @Synchronized fun admittedUser(origin: ReceiptOrigin, admissionId: String): ChatItem.User? {
+        // The durable admission can cross sockets. Do not relax transport checks on history proofs.
+        val binding = groups.asSequence().filterNot { it.reconciled }.flatMap { it.bindings }
+            .singleOrNull { it.admissible && it.admissionId == admissionId &&
+                it.origin.copy(transport = origin.transport) == origin } ?: return null
+        return groups.asSequence().flatMap { it.items }.filterIsInstance<ChatItem.User>()
+            .singleOrNull { it.key == binding.key }
     }
     @Synchronized fun delivery(key: String, delivery: Delivery) {
         groups.toList().filter { key in it.keys }.forEach { group -> replace(group.copy(items = group.items.map { item -> if (item is ChatItem.User && item.key == key) item.copy(delivery = delivery) else item })) }

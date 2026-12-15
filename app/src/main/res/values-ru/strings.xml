@@ -27,6 +27,7 @@
     <string name="notify_waiting_text">Откройте чат, чтобы ответить</string>
     <string name="chat_describe_image">Что на этом изображении?</string>
     <string name="chat_look_files">Посмотри файлы</string>
+    <string name="error_picture_unclaimed">Сервер не успел забрать предыдущее изображение. Оно откреплено, чтобы не отправить его с этим сообщением.</string>
     <string name="error_picture_unconfirmed">Загрузка изображения не подтверждена. Откройте новый чат, чтобы случайно не отправить изображение с другим сообщением.</string>
     <string name="error_send_failed">Сообщение не отправлено</string>
     <string name="error_send_unknown">Доставка не подтверждена: сообщение могло дойти до сервера. Проверьте чат, прежде чем отправлять его снова.</string>
