@@ -1,18 +1,5 @@
-name: Reconnect stress
-
-# The drop and rejoin of a chat with a card left open (#56), many times over, on
-# the runner where the flaky test used to fail. Not on a push or a schedule: a
-# hundred rounds take about ten minutes, so it is asked for by hand when the
-# reconnect path changes or a flake is suspected again.
-on:
-  workflow_dispatch:
-    inputs:
-      runs:
-        description: How many times to repeat the run
-        default: "1"
-      rounds:
-        description: Rounds of the drop and rejoin in each run
-        default: "100"
+name: Diagnose RC unit test progress
+on: workflow_dispatch
 
 permissions:
   contents: read
@@ -20,9 +7,12 @@ permissions:
 jobs:
   stress:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: 76ac8fcd80a9fe7e8aecc428d175ea52f5a2d286
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -33,34 +23,38 @@ jobs:
         with:
           path: ~/.m2/repository/org/robolectric/android-all-instrumented
           key: robolectric-${{ hashFiles('gradle/libs.versions.toml', 'app/build.gradle.kts') }}
-      - name: Repeat the stress test until one run fails
+      - name: Record test progress and sample stalled workers
+        timeout-minutes: 14
         run: |
-          set -u
-          echo "nproc: $(nproc)"
-          for i in $(seq 1 "${RUNS}"); do
-            echo "=== run $i of $RUNS ==="
-            if ./gradlew --console=plain --no-build-cache --no-configuration-cache \
-                 :app:cleanTestDebugUnitTest :app:testDebugUnitTest --tests "*ConnectionDropStressTest*" \
-                 > "run-$i.log" 2>&1; then
-              echo "run $i: passed"
-            else
-              echo "run $i: FAILED"
-              grep -n -A6 "FAILED" "run-$i.log" | head -60
-              mkdir -p failed
-              cp "run-$i.log" failed/
-              cp -r app/build/test-results/testDebugUnitTest failed/ 2>/dev/null || true
-              # The artifact above is uploaded either way; the job itself must not look green.
-              exit 1
+          set -eu
+          printf '%s\n' 'allprojects { tasks.withType(Test).configureEach { testLogging.events "started", "failed", "passed", "skipped" } }' > "$RUNNER_TEMP/trace.gradle"
+          ./gradlew --console=plain --no-configuration-cache -I "$RUNNER_TEMP/trace.gradle" :app:testDebugUnitTest --rerun > progress.log 2>&1 &
+          build=$!
+          while kill -0 "$build" 2>/dev/null; do
+            sleep 10
+            if (( $(date +%s) - $(stat -c %Y progress.log) < 80 )); then continue; fi
+            workers=$(jps -l | awk '/GradleWorkerMain$/ {print $1}')
+            if [[ -z "$workers" ]]; then continue; fi
+            for sample in 1 2; do
+              for pid in $workers; do
+                timeout 12s jcmd "$pid" Thread.print -l > "stack-$pid-$sample.txt" || true
+              done
+              sleep 5
+            done
+            if (( $(date +%s) - $(stat -c %Y progress.log) >= 80 )); then
+              kill "$build" || true
+              wait "$build" || true
+              exit 124
             fi
           done
-        env:
-          RUNS: ${{ inputs.runs }}
-          STRESS_ROUNDS: ${{ inputs.rounds }}
+          wait "$build"
       - if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: reconnect-stress
+          name: unit-diagnostics
+          retention-days: 2
           path: |
-            run-*.log
-            failed/
-          if-no-files-found: warn
+            progress.log
+            stack-*.txt
+            app/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: error
