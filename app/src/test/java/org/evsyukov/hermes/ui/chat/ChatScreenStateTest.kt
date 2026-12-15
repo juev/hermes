@@ -31,6 +31,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.evsyukov.hermes.AppStrings
@@ -421,6 +423,110 @@ class ChatScreenStateTest {
         compose.setContent { HermesTheme { Screen(chat, ChatDraft()) } }
         compose.onAllNodes(hasText("same")).assertCountEquals(2)
         assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        chat.close()
+    }
+
+    private suspend fun ChatController.submitAndWait(text: String, files: List<LocalAttachment> = emptyList()) {
+        send(text, files, fromComposer = true)
+        withTimeout(5_000) { checkNotNull(submitCompletion).join() }
+    }
+
+    @Test
+    fun `a lost legacy upload response cannot leak a picture into the next send`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        gateway.uploadFailure = java.io.IOException("upload reply lost")
+        chat.submitAndWait("photo", listOf(LocalAttachment("photo.png", "image/png", byteArrayOf(1))))
+        gateway.uploadFailure = null
+        chat.submitAndWait("unrelated")
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        assertThat(chat.state.value.observations.flatMap { it.files }.map { it.name }).contains("photo.png")
+        chat.close()
+    }
+
+    @Test
+    fun `post commit failures stay unknown and are not replayed`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        for (reason in listOf("storage_unavailable", "internal_error", "SESSION_OWNER_UNCONFIRMED")) {
+            gateway.beforePrompt = { throw RpcException(4090, reason, buildJsonObject { put("reason", reason) }) }
+            chat.submitAndWait(reason)
+            val row = chat.state.value.observations.last { it.standalone }
+            assertThat((row.items.single() as ChatItem.User).delivery).isEqualTo(Delivery.UNKNOWN)
+        }
+        assertThat(gateway.count("prompt.submit")).isEqualTo(4)
+        chat.close()
+    }
+
+    @Test
+    fun `a missing binding is replaced only for the next explicit send`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        val resumes = gateway.count("session.resume")
+        gateway.beforePrompt = { throw RpcException(4001, "no such session", null) }
+        chat.submitAndWait("expired")
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        gateway.beforePrompt = null
+        chat.submitAndWait("next")
+        assertThat(gateway.count("session.resume")).isGreaterThan(resumes)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(3)
+        chat.close()
+    }
+
+    @Test
+    fun `start before admission reply places its user ahead of its own answer`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        gateway.receipt = buildJsonObject {
+            put("status", "queued"); put("admission_id", "admitted"); put("authority_epoch", 3)
+            put("ref", buildJsonObject { put("session_id", "live1") }); put("sequence", 2)
+        }
+        gateway.beforePrompt = {
+            gateway.complete()
+            gateway.event("message.start", admission = "admitted", generation = 8L)
+            gateway.delta("new answer")
+            gateway.deliver()
+        }
+        chat.submitAndWait("second")
+        val items = chat.state.value.items
+        val user = items.filterIsInstance<ChatItem.User>().single { it.text == "second" }
+        assertThat(user.delivery).isEqualTo(Delivery.STARTED)
+        assertThat(items[items.lastIndex - 1]).isEqualTo(user)
+        assertThat((items.last() as ChatItem.Assistant).text).isEqualTo("new answer")
+        chat.close()
+    }
+
+    @Test
+    fun `pending and terminal replies show their actual status`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        val rows = listOf("started", "unknown", "queued").map { status -> buildJsonObject {
+            put("input_id", status); put("text", status); put("status", status); put("admission_id", "id-$status")
+        } }
+        gateway.event("session.info", buildJsonObject { put("pending", kotlinx.serialization.json.JsonArray(rows)) })
+        gateway.deliver()
+        assertThat(chat.state.value.pending.map { it.delivery }).containsExactly(Delivery.STARTED, Delivery.UNKNOWN, Delivery.QUEUED).inOrder()
+        gateway.receipt = buildJsonObject { put("status", "terminal"); put("outcome", "cancelled") }
+        chat.submitAndWait("cancelled")
+        val row = chat.state.value.observations.last { it.standalone }
+        assertThat((row.items.single() as ChatItem.User).delivery).isEqualTo(Delivery.valueOf("CANCELLED"))
+        chat.close()
+    }
+
+    @Test
+    fun `a newer busy generation overtaking resume selects the current correction target`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.drop()
+        gateway.afterResume = {
+            gateway.afterResume = null
+            gateway.event("message.start", generation = 8L)
+            gateway.event("session.info", buildJsonObject { put("running", true); put("execution_generation", 9L) })
+            gateway.deliver()
+        }
+        val before = chat.completedLoadCycles.get()
+        gateway.connect()
+        withTimeout(10_000) { while (chat.completedLoadCycles.get() == before) delay(5) }
+        chat.submitAndWait("change")
+        assertThat(gateway.calls.single { it.first == "session.redirect" }.second["execution_generation"]).isEqualTo(JsonPrimitive(9L))
         chat.close()
     }
 

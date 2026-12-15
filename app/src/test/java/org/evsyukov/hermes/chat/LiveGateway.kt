@@ -270,8 +270,8 @@ internal class LiveGateway : GatewayChannel {
     val latestSeq: Long get() = synchronized(lock) { seq }
 
     /** Stamps an event of `live1` and sends it. */
-    suspend fun event(type: String, payload: JsonObject = JsonObject(emptyMap())) {
-        val event = synchronized(lock) { stamp(type, payload) }
+    suspend fun event(type: String, payload: JsonObject = JsonObject(emptyMap()), admission: String? = null, generation: Long? = null) {
+        val event = synchronized(lock) { stamp(type, payload).let { it.copy(admissionId = admission, executionGeneration = generation ?: it.executionGeneration) } }
         _events.emit(event)
     }
 
@@ -516,6 +516,7 @@ internal class LiveGateway : GatewayChannel {
         if (_state.value != SocketState.READY) throw IOException("no connection")
     }
 
+    @Volatile var uploadFailure: IOException? = null
     @Volatile var beforePrompt: (suspend (JsonObject) -> Unit)? = null
 
     /** The answer of the reviewed command path; null answers an empty object. */
@@ -527,6 +528,7 @@ internal class LiveGateway : GatewayChannel {
     override suspend fun call(method: String, params: JsonObject, timeoutMillis: Long): JsonElement {
         if (_state.value != SocketState.READY) throw IOException("no connection")
         calls += method to params
+        if (method == "image.attach_bytes") uploadFailure?.let { throw it }
         if (method == "prompt.submit") beforePrompt?.invoke(params)
         return when (method) {
             "config.get" -> buildJsonObject { put("value", busyMode) }
@@ -552,6 +554,10 @@ internal class LiveGateway : GatewayChannel {
                         put("stored_session_id", "s1")
                         // The gateway reports the flag as 0 or 1, not as a boolean (docs/fixtures/socket/resume.json).
                         put("running", if (running) 1 else 0)
+                        if (sessionAuthority) {
+                            put("last_sequence", seq)
+                            if (running) put("execution_generation", 7L)
+                        }
                         put("info", buildJsonObject { put("model", "live-model"); put("profile_name", "synthetic") })
                         if (running) put("inflight", buildJsonObject { put("assistant", inflight.toString()) })
                         turnStartedAt?.let { put("turn_started_at", it) }
