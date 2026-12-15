@@ -107,6 +107,19 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `busy composer submits directly without forcing a queue or interrupt`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        chat.send("follow-up", emptyList(), fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        val prompts = gateway.calls.filter { it.first == "prompt.submit" }.map { it.second }
+        assertThat(prompts.map { it.string("text") }).containsExactly("first", "follow-up").inOrder()
+        prompts.forEach { assertThat(it.containsKey("queued")).isFalse() }
+        assertThat(gateway.count("session.interrupt")).isEqualTo(0)
+        assertThat((chat.state.value.items.last() as? ChatItem.Assistant)?.streaming).isTrue()
+        chat.close()
+    }
+
+    @Test
     fun `a sent image stays a preview while waiting for the server`() {
         val chat = chat(null)
         val draft = ChatDraft()
