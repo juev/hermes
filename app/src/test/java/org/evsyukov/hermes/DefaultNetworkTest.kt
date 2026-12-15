@@ -2,6 +2,9 @@ package org.evsyukov.hermes
 
 import android.app.Application
 import android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED
+import android.net.NetworkCapabilities.TRANSPORT_CELLULAR
+import android.net.NetworkCapabilities.TRANSPORT_VPN
+import android.net.NetworkCapabilities.TRANSPORT_WIFI
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
 import org.junit.Test
@@ -50,8 +53,22 @@ class DefaultNetworkTest {
     }
 
     @Test
+    fun `a VPN switching underlying transports wakes recovery without a new default network`() {
+        fun vpn(transport: Int) = ShadowNetworkCapabilities.newInstance().also {
+            shadowOf(it).addTransportType(TRANSPORT_VPN)
+            shadowOf(it).addTransportType(transport)
+        }
+        callback.onAvailable(wifi)
+        callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_WIFI))
+        callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_CELLULAR))
+        callback.onCapabilitiesChanged(wifi, vpn(TRANSPORT_CELLULAR))
+        assertThat(signals).containsExactly(true, true).inOrder()
+    }
+
+    @Test
     fun `handoff ignores late callbacks from the old network and loss never means online`() {
         callback.onAvailable(wifi)
+        callback.onAvailable(mobile)
         callback.onAvailable(mobile)
         callback.onCapabilitiesChanged(mobile, validated)
         callback.onLost(wifi)
