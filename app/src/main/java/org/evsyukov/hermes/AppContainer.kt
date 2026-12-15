@@ -5,8 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED
-import android.net.NetworkCapabilities.TRANSPORT_CELLULAR
-import android.net.NetworkCapabilities.TRANSPORT_WIFI
+import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
@@ -250,6 +249,18 @@ class AppContainer(
 
 /** Validation can wake recovery, but is not a prerequisite for reaching a private server. */
 internal class DefaultNetworkCallback(private val changed: (Boolean) -> Unit) : ConnectivityManager.NetworkCallback() {
+    // The VPN can survive a handoff or a gap between its underlying transports.
+    private val uplinks = buildList {
+        add(NetworkCapabilities.TRANSPORT_WIFI)
+        add(NetworkCapabilities.TRANSPORT_CELLULAR)
+        add(NetworkCapabilities.TRANSPORT_ETHERNET)
+        add(NetworkCapabilities.TRANSPORT_BLUETOOTH)
+        add(NetworkCapabilities.TRANSPORT_USB)
+        add(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+        add(NetworkCapabilities.TRANSPORT_LOWPAN)
+        if (Build.VERSION.SDK_INT >= 34) add(NetworkCapabilities.TRANSPORT_THREAD)
+        if (Build.VERSION.SDK_INT >= 35) add(NetworkCapabilities.TRANSPORT_SATELLITE)
+    }
     private var current: Network? = null
     private var previous: NetworkCapabilities? = null
 
@@ -274,13 +285,12 @@ internal class DefaultNetworkCallback(private val changed: (Boolean) -> Unit) : 
         // Android reports initial capabilities right after onAvailable, which already woke recovery.
         if (before == null) return
         val validated = capabilities.hasCapability(NET_CAPABILITY_VALIDATED)
-        val wifi = capabilities.hasTransport(TRANSPORT_WIFI)
-        val cellular = capabilities.hasTransport(TRANSPORT_CELLULAR)
-        // A VPN may briefly lose both uplinks without losing its network identity.
-        if (before.hasTransport(TRANSPORT_WIFI) != wifi || before.hasTransport(TRANSPORT_CELLULAR) != cellular) {
-            changed(wifi || cellular)
-        } else if (before.hasCapability(NET_CAPABILITY_VALIDATED) != validated) {
-            changed(validated)
+        val wasValidated = before.hasCapability(NET_CAPABILITY_VALIDATED)
+        val gainedRoute = uplinks.any { capabilities.hasTransport(it) && !before.hasTransport(it) }
+        if (gainedRoute || (validated && !wasValidated)) {
+            changed(true)
+        } else if (wasValidated != validated || uplinks.any { before.hasTransport(it) && !capabilities.hasTransport(it) }) {
+            changed(false)
         }
     }
 }
