@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.BufferOverflow
@@ -232,7 +233,8 @@ class GatewaySocket(
     override fun probe() = locked {
         if (!wanted || _state.value != SocketState.READY || !pings || probing?.isActive == true) return@locked
         val probed = socket ?: return@locked
-        probing = scope.launch {
+        // Enqueue the ping under the same lock as the readiness check; only the reply can wait.
+        probing = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val sentAt = System.currentTimeMillis()
             val seen = frames.get()
             val alive = try {
@@ -247,9 +249,10 @@ class GatewaySocket(
                 // The socket dropped meanwhile.
                 false
             }
-            if (!alive) {
+            if (!alive) locked retry@{
+                if (socket !== probed || !http.holds(connectorOwner) || _state.value == SocketState.CONNECTING) return@retry
                 Log.i(TAG, "Gateway socket dead after ${System.currentTimeMillis() - sentAt} ms of checking, reconnecting")
-                if (socket === probed) probed.cancel()
+                probed.cancel()
                 // The loop tries again at once instead of after its pause.
                 wakeup.trySend(Unit)
             }
