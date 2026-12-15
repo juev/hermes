@@ -20,8 +20,10 @@ drawer, a new chat from the pencil button or by pulling the chat up past its las
   chats: they have a screen of their own in the drawer, where the runs of one job under one date
   heading fold into a single row named by the job, with a count and a chevron that opens the other
   runs. Search uses the server's full-text index.
-- The message field has the attach button, the text and send; while a turn runs, send queues the
-  message, or stops the turn when the field is empty. There is no dictation button: the keyboard's
+- Send works even during a reply. Hermes decides whether to redirect, steer or queue the
+  message. The chat shows the server response; the phone does not keep a queue or replay
+  unconfirmed sends. To stop a reply explicitly, type `/stop`.
+  There is no dictation button: the keyboard's
   own voice input still types into the field, and an answer can still be read aloud. The words being
   written, the files picked and the place in the chat stay while another screen is open over it.
 - Hermes chat commands work in the field: type `/help`, `/status`, `/new`, `/stop`, `/title <name>`

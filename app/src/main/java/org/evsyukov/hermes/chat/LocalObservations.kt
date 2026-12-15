@@ -33,6 +33,7 @@ data class LocalObservation(
     val bindings: List<SubmitBinding> = emptyList(),
     val proofs: List<CompletionProof> = emptyList(),
     val completed: Boolean = false,
+    val standalone: Boolean = false,
     val error: String? = null,
     val reconciled: Boolean = false,
     val collapsed: Boolean? = null,
@@ -54,7 +55,14 @@ internal class ObservationBook {
         saved.forEach { old -> val index = groups.indexOfFirst { it.id == old.id }; if (old.id != active && index >= 0 && groups[index].revision <= old.revision) groups[index] = old }
     }
     @Synchronized fun snapshot(): List<LocalObservation> = groups.toList()
-    @Synchronized fun begin(profile: String, lineage: String, session: String, generation: Long, user: ChatItem.User, files: List<ObservationFile>): String {
+    @Synchronized fun begin(profile: String, lineage: String, session: String, generation: Long, user: ChatItem.User, files: List<ObservationFile>, standalone: Boolean = false): String {
+        // A mid-turn submission must not claim the already streaming answer.
+        if (standalone) {
+            val copy = LocalObservation(profile = profile, lineage = lineage, session = session, generation = generation,
+                keys = listOf(user.key), items = listOf(user), files = files, completed = true, standalone = true)
+            groups += copy
+            return copy.id
+        }
         var group = groups.firstOrNull { it.id == active }
         if (group == null || group.completed || group.generation != generation || group.session != session) {
             group = LocalObservation(profile = profile, lineage = lineage, session = session, generation = generation)
@@ -85,6 +93,10 @@ internal class ObservationBook {
     @Synchronized fun semantic(origin: ReceiptOrigin, type: String, payload: JsonObject) {
         val group = groups.firstOrNull { it.id == active && !it.completed && it.profile == origin.profile && it.generation == origin.generation } ?: return
         replace(group.copy(frames = group.frames + ObservedFrame(origin, type, payload)))
+    }
+    @Synchronized fun started(admissionId: String) {
+        val binding = groups.asSequence().flatMap { it.bindings }.firstOrNull { it.admissionId == admissionId } ?: return
+        delivery(binding.key, Delivery.STARTED)
     }
     @Synchronized fun delivery(key: String, delivery: Delivery) {
         groups.toList().filter { key in it.keys }.forEach { group -> replace(group.copy(items = group.items.map { item -> if (item is ChatItem.User && item.key == key) item.copy(delivery = delivery) else item })) }

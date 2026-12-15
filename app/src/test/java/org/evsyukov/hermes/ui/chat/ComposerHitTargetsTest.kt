@@ -67,7 +67,7 @@ class ComposerHitTargetsTest {
                             removed += attachments.value.filter { old -> next.none { it === old } }.map { it.name }
                             attachments.value = next
                         },
-                        running = false, enterSends = false, onSend = { submitted++ }, onStop = {},
+                        enterSends = false, onSend = { submitted++ },
                         onError = {}, onOpen = { opened += it.name },
                     )
                 }

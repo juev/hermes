@@ -160,6 +160,10 @@ fun UserBubble(item: ChatItem.User, last: Boolean, actions: MessageActions, file
             Spacer(Modifier.size(4.dp))
             val note = when (item.delivery) {
                 Delivery.SENDING -> R.string.chat_delivery_sending
+                Delivery.QUEUED -> R.string.chat_delivery_queued
+                Delivery.REDIRECTED -> R.string.chat_delivery_redirected
+                Delivery.STEERED -> R.string.chat_delivery_steered
+                Delivery.STARTED -> R.string.chat_delivery_started
                 Delivery.UNKNOWN -> R.string.chat_delivery_unknown
                 else -> R.string.chat_delivery_failed
             }

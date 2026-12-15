@@ -180,22 +180,22 @@ Source: `../app/src/main/java/org/evsyukov/hermes/data/remote/` (`HermesHttp.kt`
   v0.23.6 rejects those legacy fields with `4001 invalid_params` before the handler runs.
 - A prompt goes into the live session: `prompt.submit {session_id, text}`. A turn is ended with
   `session.interrupt {session_id}`, and the live session is released with `session.close {session_id}`.
-- A non-interrupting composer submit includes `queued: true` and a fresh `submission_id` for that
-  submission. Upstream legacy handlers at v0.22.5 (`bf0203a7`) and the v0.23.0 pin (`2bd378ed`)
-  explicitly use `queued: true` to bypass the configured steer/redirect/interrupt path; the newer
-  session-authority handler in v0.23.1 (`3b421578`) requires `submission_id` and admits to a FIFO.
-  The Dashboard's legacy TUI schema accepts `queued` but rejects `submission_id` before the
-  handler with RPC `4000`, `invalid params for prompt.submit: submission_id: Extra inputs are not
-  permitted` (optionally followed by a version hint). Android retries that specific rejection once
-  on the same transport and live session, omitting only `submission_id`. It keeps `queued: true`
-  in case the session became busy since the client observed idle. Losing the ACK, timing out or
-  reconnecting does not authorize resubmission. The same rule applies if the retry's ACK is lost.
-  These schemas are source evidence; Android's compatibility and FIFO tests use simulated
-  Dashboard responses, not the reporter's deployed version.
-- In the client fallback, drafts waiting behind an active turn are a local FIFO, not a server
-  admission or a transcript row. Only dispatch its head after the active terminal frame or a
-  current confirmed idle snapshot; attach files at dispatch, never while filling the queue.
-  Do not use Stop's optimistic display state or a disconnected stream as proof of idle.
+- The composer has one Send action. A normal `prompt.submit` carries a fresh `submission_id`
+  and no forced `queued` flag. A legacy dashboard applies its own busy policy. Only the exact
+  pre-handler RPC `4000` refusal `invalid params for prompt.submit: submission_id: Extra inputs are not
+  permitted` permits one retry on that binding without the unsupported ID.
+- On a session authority, `prompt.submit` is itself FIFO admission, **not** policy selection.
+  For text during an identified execution, ask `config.get {session_id, key: "busy"}`. Use
+  `session.redirect` for `interrupt`, `session.steer` for `steer` (both with `text`, `session_id`
+  and the observed `execution_generation`), or `prompt.submit` for `queue`. No stop-then-send.
+  Files need a normal submission; keep attachment staging and its submit together. No client
+  backlog waits for a turn to end. A queued receipt is not proof the agent already saw the text.
+- Only definitive non-delivery of a correction (`rejected` with boolean `delivered: false`,
+  or an explicit `stale_generation`, `execution_not_ready` or `unsupported_control` refusal)
+  allows a normal submission instead. A timeout, disconnect, unknown outcome or ambiguous
+  correction never triggers an automatic replay. Keep outgoing rows separate from streaming
+  assistant reduction. A reconnect can show server-pending submissions before stored history
+  contains them; match by submission identity, never by text.
 - Events that follow a join are not all turn events: `session.info` and `platforms.changed` arrive
   for the session itself and say what the chat is doing, not what the answer says.
 - A reconnect has two things to catch up on, and they are different questions. The **events** a client
@@ -512,8 +512,10 @@ Source: `../app/src/main/java/org/evsyukov/hermes/chat/Approval.kt`,
   answers `400`. A client that opens the file in a browser instead of fetching it puts the token in the
   query, `?path=…&token=…`, as the Android client does — the header is what an app should use.
 - A file a person sends with a message does not go over HTTP: it goes into the live session, on the
-  socket. A picture is `image.attach_bytes {session_id, content_base64, filename}`, which puts it in
-  the vision queue of the next turn and needs nothing in the prompt; any other file is
+  socket. A picture is `image.attach_bytes {session_id, content_base64, filename}`. On a session
+  authority, `runtime.describe` opts into explicit uploads and the submit carries only that
+  message’s `attachments: [{path, mime}]`. On legacy Dashboard, the next submit claims staged
+  pictures; detach leftover paths before another submit on that session. Any other file is
   `file.attach {session_id, data_url: "data:<mime>;base64,…", name}`, whose answer carries `ref_text` —
   the line the prompt has to carry so the agent knows the file. Both take a long timeout (two minutes
   in the Android client). Read from `../app/src/main/java/org/evsyukov/hermes/chat/ChatController.kt`

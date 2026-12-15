@@ -61,7 +61,7 @@ internal class LiveGateway : GatewayChannel {
     override var sessionAuthority = false
     var busyMode = "queue"
     var correction: JsonObject = buildJsonObject { put("status", "redirected") }
-    var receipt: JsonObject = JsonObject(emptyMap())
+    var receipt: JsonObject = buildJsonObject { put("status", "streaming") }
     private val _state = MutableStateFlow(SocketState.DISCONNECTED)
     override val state: StateFlow<SocketState> = _state
 
@@ -531,6 +531,7 @@ internal class LiveGateway : GatewayChannel {
         return when (method) {
             "config.get" -> buildJsonObject { put("value", busyMode) }
             "session.redirect", "session.steer" -> correction
+            "image.attach_bytes" -> buildJsonObject { put("path", "uploads/test.png"); put("mime", "image/png") }
             "prompt.submit" -> receipt
             "slash.exec" -> {
                 slashError?.let { throw it }
@@ -604,6 +605,7 @@ internal class LiveGateway : GatewayChannel {
 internal class LiveServer(private val gateway: LiveGateway) {
     val http = MockWebServer()
     val requests = java.util.concurrent.CopyOnWriteArrayList<RecordedRequest>()
+    @Volatile var statusGate: CountDownLatch? = null
     @Volatile var inputTokens = 0L
     class Gate {
         val entered = java.util.concurrent.CountDownLatch(1)
@@ -735,6 +737,7 @@ internal class LiveServer(private val gateway: LiveGateway) {
         http.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 requests += request
+                if (request.url.encodedPath == "/api/status") statusGate?.let { check(it.await(30, TimeUnit.SECONDS)) }
                 return when (request.url.encodedPath) {
                 "/api/sessions/search" -> {
                     searches.incrementAndGet()

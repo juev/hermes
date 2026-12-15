@@ -27,9 +27,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AttachFile
 import androidx.compose.material.icons.outlined.Close
@@ -83,10 +81,8 @@ fun Composer(
     onText: (String) -> Unit,
     attachments: List<LocalAttachment>,
     onAttachments: (List<LocalAttachment>) -> Unit,
-    running: Boolean,
     enterSends: Boolean,
     onSend: () -> Unit,
-    onStop: () -> Unit,
     onError: (String) -> Unit,
     onOpen: (LocalAttachment) -> Unit,
 ) {
@@ -169,8 +165,6 @@ fun Composer(
                         capitalization = KeyboardCapitalization.Sentences,
                         imeAction = if (enterSends) ImeAction.Send else ImeAction.Default,
                     ),
-                    // A follow-up typed while a turn runs is queued by the send key, once, like the
-                    // queue button; an empty field does not pretend to submit anything.
                     keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
                     singleLine = false,
                     maxLines = 8,
@@ -179,24 +173,14 @@ fun Composer(
             }
             Spacer(Modifier.width(4.dp))
             ButtonSlot {
-                when {
-                    // Stop keeps the last place while a turn runs: a follow-up adds Queue beside it
-                    // instead of taking its place, so stopping never throws the draft away.
-                    running -> Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (canSend) {
-                            RoundButton(colors.composerBorder, colors.text, Icons.AutoMirrored.Filled.ArrowForward, stringResource(R.string.composer_queue), onSend)
-                        }
-                        RoundButton(colors.contrast, colors.onContrast, Icons.Filled.Stop, stringResource(R.string.composer_stop), onStop)
-                    }
-                    else -> RoundButton(
-                        if (canSend) colors.contrast else colors.composerBorder,
-                        colors.onContrast,
-                        Icons.Filled.ArrowUpward,
-                        stringResource(R.string.common_send),
-                        enabled = canSend,
-                        onClick = onSend,
-                    )
-                }
+                RoundButton(
+                    if (canSend) colors.contrast else colors.composerBorder,
+                    colors.onContrast,
+                    Icons.Filled.ArrowUpward,
+                    stringResource(R.string.common_send),
+                    enabled = canSend,
+                    onClick = onSend,
+                )
             }
         }
     }

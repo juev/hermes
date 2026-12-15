@@ -92,8 +92,8 @@ class StartupSendStateTest {
         openLocal = {}, onShown = { c, visible -> c.setVisible(visible) }, draft = draft,
     )
 
-    private fun stops() =
-        compose.onAllNodesWithContentDescription(app.getString(R.string.composer_stop)).fetchSemanticsNodes().size
+    private fun sendButtons() =
+        compose.onAllNodesWithContentDescription(app.getString(R.string.common_send)).fetchSemanticsNodes().size
 
     /** The chat's join has been applied: the live session is known and events of it can be taken. */
     private suspend fun ChatController.untilJoined() =
@@ -104,7 +104,7 @@ class StartupSendStateTest {
         withTimeout(5_000) { while (adoptions.get() < count) delay(10) }
 
     @Test
-    fun `a message sent before the initial idle answer is applied keeps running and its stop`() = runBlocking<Unit> {
+    fun `a message sent before the initial idle answer is applied keeps running with one Send button`() = runBlocking<Unit> {
         gateway.connect()
         server.historyGate = history
         val chat = chat()
@@ -123,7 +123,7 @@ class StartupSendStateTest {
             compose.waitForIdle()
             assertThat(adoptions.get()).isEqualTo(0)
             assertThat(chat.state.value.running).isTrue()
-            assertThat(stops()).isEqualTo(1)
+            assertThat(sendButtons()).isEqualTo(1)
 
             history.countDown()
             // The answer of the initial load's join is applied now, and it was asked before the send.
@@ -133,9 +133,9 @@ class StartupSendStateTest {
             assertWithMessage(
                 "released: adoptions=${adoptions.get()} resumes=${gateway.count("session.resume")} " +
                     "submits=${gateway.count("prompt.submit")} loading=${chat.state.value.loading} " +
-                    "running=${chat.state.value.running} stops=${stops()}",
+                    "running=${chat.state.value.running} sendButtons=${sendButtons()}",
             ).that(chat.state.value.running).isTrue()
-            assertThat(stops()).isEqualTo(1)
+            assertThat(sendButtons()).isEqualTo(1)
         } finally {
             history.countDown()
             server.historyGate = null
@@ -170,9 +170,9 @@ class StartupSendStateTest {
             assertWithMessage(
                 "released: adoptions=${adoptions.get()} resumes=${gateway.count("session.resume")} " +
                     "submits=${gateway.count("prompt.submit")} loading=${chat.state.value.loading} " +
-                    "running=${chat.state.value.running} stops=${stops()}",
+                    "running=${chat.state.value.running} sendButtons=${sendButtons()}",
             ).that(chat.state.value.running).isFalse()
-            assertThat(stops()).isEqualTo(0)
+            assertThat(sendButtons()).isEqualTo(1)
         } finally {
             history.countDown()
             server.historyGate = null
@@ -209,7 +209,7 @@ class StartupSendStateTest {
             compose.waitForIdle()
             assertThat(adoptions.get()).isEqualTo(0)
             assertThat(chat.state.value.running).isTrue()
-            assertThat(stops()).isEqualTo(1)
+            assertThat(sendButtons()).isEqualTo(1)
 
             history.countDown()
             withTimeout(5_000) { while (adoptions.get() < 1) delay(10) }
@@ -218,9 +218,9 @@ class StartupSendStateTest {
             assertWithMessage(
                 "released: adoptions=${adoptions.get()} resumes=${gateway.count("session.resume")} " +
                     "submits=${gateway.count("prompt.submit")} loading=${chat.state.value.loading} " +
-                    "running=${chat.state.value.running} stops=${stops()}",
+                    "running=${chat.state.value.running} sendButtons=${sendButtons()}",
             ).that(chat.state.value.running).isTrue()
-            assertThat(stops()).isEqualTo(1)
+            assertThat(sendButtons()).isEqualTo(1)
         } finally {
             history.countDown()
             server.historyGate = null
@@ -260,9 +260,9 @@ class StartupSendStateTest {
             assertWithMessage(
                 "released: adoptions=${adoptions.get()} resumes=${gateway.count("session.resume")} " +
                     "submits=${gateway.count("prompt.submit")} loading=${chat.state.value.loading} " +
-                    "running=${chat.state.value.running} stops=${stops()}",
+                    "running=${chat.state.value.running} sendButtons=${sendButtons()}",
             ).that(chat.state.value.running).isFalse()
-            assertThat(stops()).isEqualTo(0)
+            assertThat(sendButtons()).isEqualTo(1)
         } finally {
             history.countDown()
             server.historyGate = null
@@ -304,9 +304,9 @@ class StartupSendStateTest {
             assertWithMessage(
                 "released: adoptions=${adoptions.get()} resumes=${gateway.count("session.resume")} " +
                     "submits=${gateway.count("prompt.submit")} interrupts=${gateway.count("session.interrupt")} " +
-                    "loading=${chat.state.value.loading} running=${chat.state.value.running} stops=${stops()}",
+                    "loading=${chat.state.value.loading} running=${chat.state.value.running} sendButtons=${sendButtons()}",
             ).that(chat.state.value.running).isFalse()
-            assertThat(stops()).isEqualTo(0)
+            assertThat(sendButtons()).isEqualTo(1)
         } finally {
             history.countDown()
             server.historyGate = null
@@ -365,9 +365,9 @@ class StartupSendStateTest {
             assertWithMessage(
                 "fresh idle: adoptions=${adoptions.get()} resumes=${gateway.count("session.resume")} " +
                     "submits=${gateway.count("prompt.submit")} loading=${chat.state.value.loading} " +
-                    "running=${chat.state.value.running} stops=${stops()}",
+                    "running=${chat.state.value.running} sendButtons=${sendButtons()}",
             ).that(chat.state.value.running).isFalse()
-            assertThat(stops()).isEqualTo(0)
+            assertThat(sendButtons()).isEqualTo(1)
             assertThat(chat.state.value.items.filterIsInstance<ChatItem.Assistant>().any { it.streaming }).isFalse()
             // Neither the failed send nor the fresh idle answer submitted anything again.
             assertThat(gateway.count("prompt.submit")).isEqualTo(1)
@@ -415,9 +415,9 @@ class StartupSendStateTest {
             assertWithMessage(
                 "resumed: adoptions=${adoptions.get()} resumes=${gateway.count("session.resume")} " +
                     "submits=${gateway.count("prompt.submit")} loading=${chat.state.value.loading} " +
-                    "running=${chat.state.value.running} stops=${stops()}",
+                    "running=${chat.state.value.running} sendButtons=${sendButtons()}",
             ).that(chat.state.value.running).isTrue()
-            assertThat(stops()).isEqualTo(1)
+            assertThat(sendButtons()).isEqualTo(1)
             assertThat(gateway.count("prompt.submit")).isEqualTo(1)
             val answer = chat.state.value.items.filterIsInstance<ChatItem.Assistant>().last()
             assertThat(answer.streaming).isTrue()

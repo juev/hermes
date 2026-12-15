@@ -549,6 +549,32 @@ class RecoveryNavigationTest {
     }
 
     @Test
+    fun `a stalled status stays offline through socket readiness until HTTP succeeds and chats refresh`() = runBlocking<Unit> {
+        val wire = LiveServer(LiveGateway())
+        dependencies += AutoCloseable { wire.close() }
+        val gate = CountDownLatch(1)
+        releases += { gate.countDown() }
+        wire.statusGate = gate
+        val profile = profile("a", "Alpha", wire.http)
+        val app = start(listOf(profile), active = profile.id)
+        val vm = checkNotNull(viewModel)
+        awaitAccess(vm, Access.OFFLINE)
+        assertThat(wire.requests.any { it.url.encodedPath == "/api/status" }).isTrue()
+        val socket = current(app).socket
+        socket.start()
+        withTimeout(5_000) { await { socket.connections.value > 0 } }
+        assertThat(vm.access.value).isEqualTo(Access.OFFLINE)
+        assertThat(vm.accessError.value).isNotNull()
+        val before = wire.listCount
+        gate.countDown()
+        vm.checkAccess()
+        awaitAccess(vm, Access.OK)
+        withTimeout(5_000) { await { wire.listCount > before } }
+        assertThat(wire.requests.count { it.url.encodedPath == "/api/status" }).isAtLeast(2)
+        assertThat(vm.accessError.value).isNull()
+    }
+
+    @Test
     fun `a late answer about the old server cannot land after its connection is gone`() = runBlocking<Unit> {
         val dispatcherA = RecoveryDispatcher(failing = true, holdStatus = true)
         val profileA = profile("a", "Alpha", server(dispatcherA))

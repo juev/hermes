@@ -93,15 +93,6 @@ class ComposerSemanticsTest {
     }
 
     @Test
-    fun `a running turn exposes stop and queue as distinct buttons`() {
-        show("follow-up", running = true)
-
-        assertButton(R.string.composer_stop).assertIsEnabled()
-        assertButton(R.string.composer_queue).assertIsEnabled()
-        assertThat(app.getString(R.string.composer_stop)).isNotEqualTo(app.getString(R.string.composer_queue))
-    }
-
-    @Test
     fun `remove is a button next to every pending file`() {
         show("", listOf(LocalAttachment("report.pdf", "application/pdf", ByteArray(1))))
 
@@ -118,17 +109,15 @@ class ComposerSemanticsTest {
     @Test
     @Config(qualifiers = "ru-rRU-w360dp-h800dp")
     fun `in Russian the field name and the action descriptions are localized`() {
-        show("привет", running = true)
+        show("привет")
 
         val label = app.getString(R.string.composer_hint)
         assertThat(label).isEqualTo("Спросите Hermes")
         val field = composerField().fetchSemanticsNode()
         assertThat(field.config.getOrNull(SemanticsProperties.ContentDescription)).containsExactly(label)
         assertThat(field.config.getOrNull(SemanticsProperties.EditableText)?.text).isEqualTo("привет")
-        assertThat(app.getString(R.string.composer_stop)).isEqualTo("Остановить")
-        assertThat(app.getString(R.string.composer_queue)).isEqualTo("Добавить в очередь")
-        assertButton(R.string.composer_stop)
-        assertButton(R.string.composer_queue)
+        assertThat(app.getString(R.string.common_send)).isEqualTo("Отправить")
+        assertButton(R.string.common_send).assertIsEnabled()
     }
 
     @Test
@@ -143,7 +132,7 @@ class ComposerSemanticsTest {
         assertButton(R.string.common_send)
     }
 
-    private fun show(text: String, attachments: List<LocalAttachment> = emptyList(), running: Boolean = false) {
+    private fun show(text: String, attachments: List<LocalAttachment> = emptyList()) {
         draftText.value = text
         draftAttachments.value = attachments
         compose.setContent {
@@ -152,7 +141,7 @@ class ComposerSemanticsTest {
                     Composer(
                         text = draftText.value, onText = { draftText.value = it },
                         attachments = draftAttachments.value, onAttachments = { draftAttachments.value = it },
-                        running = running, enterSends = false, onSend = {}, onStop = {},
+                        enterSends = false, onSend = {},
                         onError = {}, onOpen = {},
                     )
                 }
@@ -174,36 +163,32 @@ class ComposerSemanticsTest {
     @Test
     @Config(qualifiers = "w360dp-h800dp", fontScale = 1.0f)
     fun `actual 360 dp en scale 1 frame`() {
-        show("follow-up / продолжение", listOf(LocalAttachment("report.pdf", "application/pdf", ByteArray(1))), running = true)
-        assertButton(R.string.composer_stop)
-        assertButton(R.string.composer_queue)
+        show("follow-up / продолжение", listOf(LocalAttachment("report.pdf", "application/pdf", ByteArray(1))))
+        assertButton(R.string.common_send).assertIsEnabled()
         frame("ComposerSemanticsTest-en-1")
     }
 
     @Test
     @Config(qualifiers = "w360dp-h800dp", fontScale = 2.0f)
     fun `actual 360 dp en scale 2 frame`() {
-        show("follow-up / продолжение", listOf(LocalAttachment("report.pdf", "application/pdf", ByteArray(1))), running = true)
-        assertButton(R.string.composer_stop)
-        assertButton(R.string.composer_queue)
+        show("follow-up / продолжение", listOf(LocalAttachment("report.pdf", "application/pdf", ByteArray(1))))
+        assertButton(R.string.common_send).assertIsEnabled()
         frame("ComposerSemanticsTest-en-2")
     }
 
     @Test
     @Config(qualifiers = "ru-rRU-w360dp-h800dp", fontScale = 1.0f)
     fun `actual 360 dp ru scale 1 frame`() {
-        show("follow-up / продолжение", listOf(LocalAttachment("report.pdf", "application/pdf", ByteArray(1))), running = true)
-        assertButton(R.string.composer_stop)
-        assertButton(R.string.composer_queue)
+        show("follow-up / продолжение", listOf(LocalAttachment("report.pdf", "application/pdf", ByteArray(1))))
+        assertButton(R.string.common_send).assertIsEnabled()
         frame("ComposerSemanticsTest-ru-1")
     }
 
     @Test
     @Config(qualifiers = "ru-rRU-w360dp-h800dp", fontScale = 2.0f)
     fun `actual 360 dp ru scale 2 frame`() {
-        show("follow-up / продолжение", listOf(LocalAttachment("report.pdf", "application/pdf", ByteArray(1))), running = true)
-        assertButton(R.string.composer_stop)
-        assertButton(R.string.composer_queue)
+        show("follow-up / продолжение", listOf(LocalAttachment("report.pdf", "application/pdf", ByteArray(1))))
+        assertButton(R.string.common_send).assertIsEnabled()
         frame("ComposerSemanticsTest-ru-2")
     }
 }

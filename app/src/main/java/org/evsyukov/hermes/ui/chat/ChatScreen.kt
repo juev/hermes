@@ -194,7 +194,7 @@ fun ChatScreen(
     val atBottom by remember(controller) { derivedStateOf { !listState.canScrollBackward } }
     // The rows are reversed with their day separators, so a separator stays above the messages of its day.
     val storedHistory = state.storedHistory
-    val displayedItems = if (storedHistory == null) state.items else {
+    val transcript = if (storedHistory == null) state.items else {
         val storedKeys = storedHistory.mapTo(HashSet()) { it.key }
         val working = state.items.associateBy { it.key }
         // A server echo can arrive before the completion receipt. Keep the local evidence intact.
@@ -205,6 +205,14 @@ fun ChatScreen(
             if (echo != null) storedKeys += echo.key
             echo?.takeUnless { it.delivery == Delivery.SENT } ?: working[item.key] ?: item
         } + state.items.filterNot { it.key in storedKeys }
+    }
+    // Mid-turn submissions are receipts, not part of the assistant stream being reduced.
+    val outgoing = state.observations.filter { it.standalone && !it.reconciled }.flatMap { it.items }
+    val displayedItems = if (outgoing.isEmpty() && state.pending.isEmpty()) transcript else {
+        val seen = transcript.filterIsInstance<ChatItem.User>().mapNotNullTo(HashSet()) { it.submissionId }
+        transcript + (outgoing + state.pending).filterIsInstance<ChatItem.User>().filter { row ->
+            row.submissionId?.let { seen.add(it) } == true
+        }
     }
     val reversed = remember(displayedItems, state.questions, state.subagents) {
         transcriptRows(displayedItems, questions = state.questions, subagents = state.subagents).asReversed()
@@ -232,7 +240,7 @@ fun ChatScreen(
     fun send(text: String = draft.text.trim()) {
         if (text.isEmpty() && draft.attachments.isEmpty()) return
         if (settings.haptics) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        controller.send(text, draft.attachments, fromComposer = true)
+        if (!controller.send(text, draft.attachments, fromComposer = true)) return
         draft.text = ""
         draft.attachments = emptyList()
         draft.fromShare = false
@@ -546,15 +554,6 @@ fun ChatScreen(
             ) { Text(error, color = colors.text, fontSize = 13.sp, maxLines = 3, overflow = TextOverflow.Ellipsis) }
         }
         Column(Modifier.navigationBarsPadding()) {
-            val queued by controller.followUps.entries.collectAsStateWithLifecycle()
-            if (queued.isNotEmpty()) {
-                val next = queued.first()
-                Text(
-                    stringResource(R.string.chat_followups_queued, queued.size, next.text.ifBlank { next.files.joinToString { it.name } }),
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                    color = colors.text, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                )
-            }
             if (quickActions) {
                 val resources = LocalResources.current
                 QuickActions(onAction = { send(quickMessage(resources.getString(it.prompt), draft.text)) }, modifier = Modifier.padding(top = 8.dp))
@@ -564,10 +563,8 @@ fun ChatScreen(
                 onText = { draft.text = it },
                 attachments = draft.attachments,
                 onAttachments = { draft.attachments = it },
-                running = state.running,
                 enterSends = settings.enterSends,
                 onSend = ::send,
-                onStop = controller::stop,
                 onError = { localError = it },
                 onOpen = openLocal,
             )

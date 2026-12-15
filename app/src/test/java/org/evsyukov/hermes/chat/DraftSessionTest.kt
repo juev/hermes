@@ -105,7 +105,7 @@ class DraftSessionTest {
         val settled = withTimeout(5_000) {
             chat.state.first { state -> state.items.filterIsInstance<ChatItem.User>().any { it.delivery != Delivery.SENDING } }
         }
-        assertThat(settled.items.filterIsInstance<ChatItem.User>().single().delivery).isEqualTo(Delivery.SENT)
+        assertThat(settled.items.filterIsInstance<ChatItem.User>().single().delivery).isEqualTo(Delivery.STARTED)
         assertThat(next("prompt.submit").string("submission_id")).isNotEmpty()
         assertThat(gateway.created.get()).isEqualTo(1)
         chat.close()
@@ -180,6 +180,8 @@ private class RecordingGateway : WebSocketListener() {
         val result = if (method == "session.create") {
             val n = created.incrementAndGet()
             """{"session_id":"live$n","stored_session_id":"s$n"}"""
+        } else if (canonical && method == "prompt.submit") {
+            """{"status":"started","admission_id":"first","execution_generation":1}"""
         } else {
             "{}"
         }
