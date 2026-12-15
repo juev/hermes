@@ -164,6 +164,7 @@ fun UserBubble(item: ChatItem.User, last: Boolean, actions: MessageActions, file
                 Delivery.REDIRECTED -> R.string.chat_delivery_redirected
                 Delivery.STEERED -> R.string.chat_delivery_steered
                 Delivery.STARTED -> R.string.chat_delivery_started
+                Delivery.CANCELLED -> R.string.chat_delivery_cancelled
                 Delivery.UNKNOWN -> R.string.chat_delivery_unknown
                 else -> R.string.chat_delivery_failed
             }

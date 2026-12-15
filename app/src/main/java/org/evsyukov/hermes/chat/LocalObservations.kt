@@ -94,9 +94,14 @@ internal class ObservationBook {
         val group = groups.firstOrNull { it.id == active && !it.completed && it.profile == origin.profile && it.generation == origin.generation } ?: return
         replace(group.copy(frames = group.frames + ObservedFrame(origin, type, payload)))
     }
-    @Synchronized fun started(admissionId: String) {
-        val binding = groups.asSequence().flatMap { it.bindings }.firstOrNull { it.admissionId == admissionId } ?: return
-        delivery(binding.key, Delivery.STARTED)
+    @Synchronized fun started(origin: ReceiptOrigin, admissionId: String): ChatItem.User? {
+        val group = groups.singleOrNull { row -> !row.reconciled && row.bindings.any {
+            it.admissible && it.origin == origin && it.admissionId == admissionId
+        } } ?: return null
+        val binding = group.bindings.singleOrNull { it.origin == origin && it.admissionId == admissionId } ?: return null
+        val user = group.items.filterIsInstance<ChatItem.User>().singleOrNull { it.key == binding.key } ?: return null
+        delivery(user.key, Delivery.STARTED)
+        return user.copy(delivery = Delivery.STARTED)
     }
     @Synchronized fun delivery(key: String, delivery: Delivery) {
         groups.toList().filter { key in it.keys }.forEach { group -> replace(group.copy(items = group.items.map { item -> if (item is ChatItem.User && item.key == key) item.copy(delivery = delivery) else item })) }

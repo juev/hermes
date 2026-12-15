@@ -494,6 +494,31 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `a later start claims only the matching admitted prompt once`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        gateway.receipt = buildJsonObject {
+            put("status", "queued"); put("admission_id", "mine"); put("authority_epoch", 3)
+            put("ref", buildJsonObject { put("session_id", "live1") }); put("sequence", 2)
+        }
+        chat.submitAndWait("second")
+        gateway.complete()
+        gateway.event("message.start", admission = "other", generation = 8L)
+        gateway.deliver()
+        assertThat(chat.state.value.items.filterIsInstance<ChatItem.User>().any { it.text == "second" }).isFalse()
+        gateway.complete()
+        repeat(2) { gateway.event("message.start", admission = "mine", generation = 9L) }
+        gateway.delta("my answer")
+        gateway.deliver()
+        val items = chat.state.value.items
+        val user = items.filterIsInstance<ChatItem.User>().single { it.text == "second" }
+        assertThat(user.delivery).isEqualTo(Delivery.STARTED)
+        assertThat(items[items.lastIndex - 1]).isEqualTo(user)
+        assertThat((items.last() as ChatItem.Assistant).text).isEqualTo("my answer")
+        chat.close()
+    }
+
+    @Test
     fun `pending and terminal replies show their actual status`() = runBlocking<Unit> {
         gateway.sessionAuthority = true
         val chat = runningChat(fromComposer = true)

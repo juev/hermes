@@ -51,6 +51,8 @@ class ServerSession(
 ) {
     private val authority = store.authority
     val observations get() = store.observations
+    // Legacy image staging belongs to the live session, even if the screen is reopened.
+    internal val unconfirmedPictures = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     val observationServer: String get() = profile.url.toString()
 
     /** Suspension gates for actual native/cleanup boundary fixtures; absent in app use. */
