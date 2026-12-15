@@ -229,8 +229,8 @@ class GatewaySocket(
         }
     }
 
-    private fun probe() = locked {
-        if (probing?.isActive == true) return@locked
+    override fun probe() = locked {
+        if (!wanted || _state.value != SocketState.READY || !pings || probing?.isActive == true) return@locked
         val probed = socket ?: return@locked
         probing = scope.launch {
             val sentAt = System.currentTimeMillis()

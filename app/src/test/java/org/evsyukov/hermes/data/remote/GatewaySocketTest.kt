@@ -166,6 +166,25 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `loss after a disconnect leaves backoff intact until the route returns`() = runBlocking<Unit> {
+        repeat(2) { server.enqueue(upgrade()) }
+        val socket = socket(firstPause = 60_000)
+        settled(socket)
+        gateway.sockets.single().close(1012, "restart")
+        withTimeout(5_000) { until { socket.state.value == SocketState.DISCONNECTED } }
+
+        socket.probe()
+        delay(500)
+        assertThat(server.requestCount).isEqualTo(1)
+        assertThat(socket.state.value).isEqualTo(SocketState.DISCONNECTED)
+
+        socket.checkAlive()
+        withTimeout(5_000) { until { socket.state.value == SocketState.READY } }
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+        assertThat(server.requestCount).isEqualTo(2)
+    }
+
+    @Test
     fun `a socket waiting out its pause reconnects at once when asked`() = runBlocking {
         server.enqueue(MockResponse.Builder().code(503).build())
         server.enqueue(upgrade())

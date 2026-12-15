@@ -199,8 +199,12 @@ class AppContainer(
         context.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
             DefaultNetworkCallback { recover ->
                 val socket = connection.value?.socket
-                if (recover || socket?.state?.value == SocketState.READY) socket?.checkAlive()
-                if (recover) _online.tryEmit(Unit)
+                if (recover) {
+                    socket?.checkAlive()
+                    _online.tryEmit(Unit)
+                } else {
+                    socket?.probe()
+                }
             },
         )
         // Connected clients can check sooner; the periodic check remains a fallback.
