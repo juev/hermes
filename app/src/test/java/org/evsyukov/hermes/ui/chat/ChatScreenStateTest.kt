@@ -319,6 +319,36 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `a legacy error notice and its terminal frame cannot release a queued text worker twice`() = runBlocking<Unit> {
+        gateway.connect()
+        val chat = chat("s1")
+        withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+        chat.submitAndWait("first")
+        gateway.receipt = buildJsonObject { put("status", "queued") }
+        chat.submitAndWait("queued text")
+        gateway.event("error", buildJsonObject { put("message", "initialization failed") })
+        gateway.event("message.complete", buildJsonObject {
+            put("status", "error"); put("error", "initialization failed"); put("text", "initialization failed")
+        })
+        gateway.deliver()
+        gateway.receipt = buildJsonObject { put("status", "streaming") }
+        chat.submitAndWait("new text")
+        gateway.start("new text")
+        gateway.deliver()
+        val photo = listOf(LocalAttachment("private.png", "image/png", byteArrayOf(1)))
+        assertThat(chat.send("photo", photo, fromComposer = true)).isFalse()
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(0)
+        gateway.complete()
+        gateway.start("queued text")
+        gateway.deliver()
+        assertThat(chat.send("photo", photo, fromComposer = true)).isTrue()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(4)
+        chat.close()
+    }
+
+    @Test
     fun `files are submitted with their own prompt without stopping the reply`() = runBlocking<Unit> {
         val chat = runningChat()
         val draft = ChatDraft().apply {
