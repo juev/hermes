@@ -2901,8 +2901,9 @@ class ChatController(
             // older or adopted turn has no started local send and leaves the local sends alone.
             "message.complete", "error" -> {
                 awaitingStart = false
-                if (!canonicalGateway) {
-                    val failed = event.type == "error" || event.payload.string("status") == "error"
+                // A legacy initialization failure emits an error notice before its terminal frame.
+                if (!canonicalGateway && event.type == "message.complete") {
+                    val failed = event.payload.string("status") == "error"
                     session.legacyAdmission(origin, live).boundary(event.seq, start = false, failed = failed)
                 }
                 sends.ended()
