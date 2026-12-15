@@ -12,6 +12,21 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class AccessRecoveryTest {
     @Test
+    fun `an offline check recovers in the foreground without a network change`() = runTest {
+        val access = MutableStateFlow(Access.OFFLINE)
+        var checks = 0
+        val recovery = OfflineRecovery(access) {
+            checks++
+            if (checks == 2) access.value = Access.OK
+        }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { recovery.follow(MutableSharedFlow()) }
+        testScheduler.advanceTimeBy(12_000)
+        assertThat(checks).isEqualTo(2)
+        testScheduler.advanceTimeBy(30_000)
+        assertThat(checks).isEqualTo(2)
+    }
+
+    @Test
     fun `a server found offline is checked again when the network comes back`() = runTest {
         val online = MutableSharedFlow<Unit>()
         val access = MutableStateFlow(Access.OFFLINE)
