@@ -210,8 +210,15 @@ fun ChatScreen(
     val outgoing = state.observations.filter { it.standalone && !it.reconciled }.flatMap { it.items }
     val displayedItems = if (outgoing.isEmpty() && state.pending.isEmpty()) transcript else {
         val seen = transcript.filterIsInstance<ChatItem.User>().mapNotNullTo(HashSet()) { it.submissionId }
-        transcript + (outgoing + state.pending).filterIsInstance<ChatItem.User>().filter { row ->
+        val extra = (outgoing + state.pending).filterIsInstance<ChatItem.User>().filter { row ->
             row.submissionId?.let { seen.add(it) } == true
+        }
+        // Keep local keys and attachments, but prefer the server's status to an older queue receipt.
+        val pending = state.pending.associateBy { it.submissionId }
+        (transcript + extra).map { item ->
+            if (item is ChatItem.User && item.delivery == Delivery.QUEUED) {
+                pending[item.submissionId]?.let { item.copy(delivery = it.delivery) } ?: item
+            } else item
         }
     }
     val reversed = remember(displayedItems, state.questions, state.subagents) {
