@@ -461,6 +461,40 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `completion and a queued start overtaking a running resume preserve both answers`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        withTimeout(5_000) { checkNotNull(chat.loadCompletion).join() }
+        gateway.delta("old answer")
+        gateway.receipt = queuedReceipt("next")
+        chat.submitAndWait("next prompt")
+        val key = chat.state.value.observations.last { it.standalone }.items.single().key
+        gateway.drop()
+        gateway.afterResume = {
+            gateway.afterResume = null
+            gateway.complete()
+            gateway.event("message.start", admission = "next", generation = 8L)
+            gateway.deliver()
+        }
+        val before = chat.completedLoadCycles.get()
+        gateway.connect()
+        withTimeout(10_000) { while (chat.completedLoadCycles.get() == before) delay(5) }
+        gateway.delta("new answer")
+        gateway.deliver()
+        val items = chat.state.value.items
+        assertThat(items.map { it.key }).contains(key)
+        val user = items[items.lastIndex - 1] as ChatItem.User
+        assertThat(user.key).isEqualTo(key)
+        assertThat(user.delivery).isEqualTo(Delivery.STARTED)
+        val old = items[items.lastIndex - 2] as ChatItem.Assistant
+        assertThat(old.text).isEqualTo("old answer")
+        assertThat(old.streaming).isFalse()
+        assertThat((items.last() as ChatItem.Assistant).text).isEqualTo("new answer")
+        assertThat(chat.state.value.running).isTrue()
+        chat.close()
+    }
+
+    @Test
     fun `a queued receipt on the previous connection matches its start after resume`() = runBlocking<Unit> {
         gateway.sessionAuthority = true
         val chat = runningChat(fromComposer = true)
