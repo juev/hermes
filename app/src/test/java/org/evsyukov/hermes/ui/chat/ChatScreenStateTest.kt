@@ -248,6 +248,77 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `starting the first legacy worker does not release photo staging for a queued text`() = runBlocking<Unit> {
+        gateway.connect()
+        val chat = chat("s1")
+        withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+        chat.submitAndWait("first")
+        gateway.receipt = buildJsonObject { put("status", "queued") }
+        chat.submitAndWait("next")
+        gateway.start("first")
+        gateway.deliver()
+        val photo = listOf(LocalAttachment("third.png", "image/png", byteArrayOf(1)))
+        assertThat(chat.send("third", photo, fromComposer = true)).isFalse()
+        gateway.complete()
+        gateway.deliver()
+        assertThat(chat.send("third", photo, fromComposer = true)).isFalse()
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(0)
+        gateway.start("next")
+        gateway.deliver()
+        assertThat(chat.send("third", photo, fromComposer = true)).isTrue()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(3)
+        chat.close()
+    }
+
+    @Test
+    fun `a second photo cannot leave the composer while a legacy upload owns staging`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        gateway.beforeUpload = { entered.complete(Unit); release.await() }
+        val photo = LocalAttachment("second.png", "image/png", byteArrayOf(2))
+        try {
+            chat.send("first upload", listOf(LocalAttachment("first.png", "image/png", byteArrayOf(1))), fromComposer = true)
+            withTimeout(5_000) { entered.await() }
+            val draft = ChatDraft().apply { text = "second upload"; attachments = listOf(photo) }
+            compose.setContent { HermesTheme { Screen(chat, draft) } }
+            compose.onNodeWithContentDescription(app.getString(R.string.common_send)).performTouchInput { click(center) }
+            gateway.complete()
+            gateway.deliver()
+            release.complete(Unit)
+            withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+            assertThat(draft.text).isEqualTo("second upload")
+            assertThat(draft.attachments).containsExactly(photo)
+            assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+            assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        } finally {
+            release.complete(Unit)
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a legacy worker failing before start releases photo staging`() = runBlocking<Unit> {
+        gateway.connect()
+        val chat = chat("s1")
+        withTimeout(5_000) { chat.state.first { it.model == "live-model" && !it.loading } }
+        chat.submitAndWait("first")
+        gateway.event("message.complete", buildJsonObject {
+            put("status", "error"); put("error", "initialization failed"); put("text", "initialization failed")
+        })
+        gateway.deliver()
+        assertThat(chat.state.value.running).isFalse()
+        val photo = listOf(LocalAttachment("second.png", "image/png", byteArrayOf(2)))
+        assertThat(chat.send("second", photo, fromComposer = true)).isTrue()
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        chat.close()
+    }
+
+    @Test
     fun `files are submitted with their own prompt without stopping the reply`() = runBlocking<Unit> {
         val chat = runningChat()
         val draft = ChatDraft().apply {
