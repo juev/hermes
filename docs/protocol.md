@@ -163,6 +163,9 @@ Source: `../app/src/main/java/org/evsyukov/hermes/data/remote/` (`HermesHttp.kt`
 - A request from the server carries an `id` and a `method`; the client answers with the same `id` and a
   `result`, or with an `error` whose `code` is `-32000`, which means "the person said no" and not a
   protocol error.
+- A connection attempt has a shared 10-second budget for credentials, the ticket and
+  `gateway.ready`. A foreground or network check gives a connecting attempt another
+  5 seconds at most before requesting a replacement. Retry pauses grow up to 5 seconds.
 - Heartbeat: when `gateway.ready` says `heartbeat`, the client sends `gateway.ping` every 15 seconds
   with a 10 second timeout and treats 45 seconds without a frame as a lost connection. A gateway
   without the flag is not pinged.
@@ -192,10 +195,13 @@ Source: `../app/src/main/java/org/evsyukov/hermes/data/remote/` (`HermesHttp.kt`
   reconnecting does not authorize resubmission. The same rule applies if the retry's ACK is lost.
   These schemas are source evidence; Android's compatibility and FIFO tests use simulated
   Dashboard responses, not the reporter's deployed version.
-- In the client fallback, drafts waiting behind an active turn are a local FIFO, not a server
-  admission or a transcript row. Only dispatch its head after the active terminal frame or a
-  current confirmed idle snapshot; attach files at dispatch, never while filling the queue.
-  Do not use Stop's optimistic display state or a disconnected stream as proof of idle.
+- On a joined connection the client submits text in FIFO order, without waiting for the
+  previous turn to end. The next request waits for the prior submit to settle, not for its
+  answer to finish. A queued ACK means acceptance, not execution. Keep the user's row
+  separate from the active assistant stream and never infer a receipt from position.
+- Until rejoin, drafts remain local. A file at the head also waits for a terminal frame
+  or confirmed idle snapshot because uploads stage data on the session. Later messages
+  cannot pass it. Stop's optimistic display state is not proof of idle.
 - Events that follow a join are not all turn events: `session.info` and `platforms.changed` arrive
   for the session itself and say what the chat is doing, not what the answer says.
 - A reconnect has two things to catch up on, and they are different questions. The **events** a client

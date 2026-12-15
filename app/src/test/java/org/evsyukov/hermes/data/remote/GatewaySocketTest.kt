@@ -92,6 +92,23 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `foreground can recover while reading a stalled ticket body`() = runBlocking<Unit> {
+        val ticket = """{"ticket":"fixture"}"""
+        server.enqueue(MockResponse.Builder().body(ticket).bodyDelay(6, java.util.concurrent.TimeUnit.SECONDS).build())
+        server.enqueue(MockResponse.Builder().body(ticket).build())
+        server.enqueue(upgrade())
+        val socket = socket(firstPause = 30_000, tokens = { Tokens("fixture", expiresAt = 0) })
+        socket.start()
+        withTimeout(5_000) { until { server.requestCount == 1 } }
+        delay(250)
+        socket.checkAlive()
+        val recovered = kotlinx.coroutines.withTimeoutOrNull(4_000) { socket.ready.first(); true }
+        assertThat(recovered).isTrue()
+        assertThat(server.requestCount).isEqualTo(3)
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+    }
+
+    @Test
     fun `a stalled handshake is replaced without a network notification`() = runBlocking<Unit> {
         server.enqueue(MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {}).build())
         server.enqueue(upgrade())

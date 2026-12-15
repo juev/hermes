@@ -6,6 +6,16 @@ import org.junit.Test
 
 class CheckServerTest {
     @Test
+    fun `stalled access checks fail in time for another foreground attempt`() = runTest {
+        val failure = kotlinx.coroutines.withTimeoutOrNull(12_000) {
+            runCatching {
+                checkServer(false, { kotlinx.coroutines.awaitCancellation() }, { true }, {})
+            }.exceptionOrNull()
+        }
+        assertThat(failure).isInstanceOf(java.io.IOException::class.java)
+    }
+
+    @Test
     fun `with tokens on the phone the socket connects while the server is checked`() = runTest {
         var opened = 0
         var openedDuringCheck = 0

@@ -27,6 +27,20 @@ class AccessRecoveryTest {
     }
 
     @Test
+    fun `retry only while visible and not already checking`() = runTest {
+        val access = MutableStateFlow(Access.OFFLINE)
+        var checks = 0
+        var allowed = false
+        val recovery = OfflineRecovery(access) { checks++; access.value = Access.SIGN_IN }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { recovery.follow(MutableSharedFlow()) { allowed } }
+        testScheduler.advanceTimeBy(16_000)
+        assertThat(checks).isEqualTo(0)
+        allowed = true
+        testScheduler.advanceTimeBy(30_000)
+        assertThat(checks).isEqualTo(1)
+    }
+
+    @Test
     fun `a server found offline is checked again when the network comes back`() = runTest {
         val online = MutableSharedFlow<Unit>()
         val access = MutableStateFlow(Access.OFFLINE)
@@ -75,7 +89,7 @@ class AccessRecoveryTest {
         recovery.checkFailed(first)
         assertThat(checks).isEqualTo(1)
 
-        // That one fails too, with no network since: the server is down, nothing polls it.
+        // Another failure without a new network does not trigger an immediate retry.
         val second = recovery.checkStarting()
         access.value = Access.OFFLINE
         recovery.checkFailed(second)
