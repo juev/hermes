@@ -166,6 +166,25 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `a loss probe enqueues the ping before a pending disconnect can retire the socket`() = runBlocking<Unit> {
+        server.enqueue(upgrade())
+        val strings = AppStrings(ApplicationProvider.getApplicationContext<Application>().resources)
+        val http = HermesHttp(server.url("/"), OkHttpClient(), tokens = { null }, saveTokens = {}, strings = strings)
+        // Use this event loop: a dispatched probe cannot run until the assertion yields.
+        val channel = GatewaySocket(http, this, strings)
+        socket = channel
+        try {
+            settled(channel)
+            val sent = CopyOnWriteArrayList<String>()
+            channel.onRequestEnqueued = { sent.add(it) }
+            channel.probe()
+            assertThat(sent).containsExactly("gateway.ping")
+        } finally {
+            channel.stop()
+        }
+    }
+
+    @Test
     fun `loss after a disconnect leaves backoff intact until the route returns`() = runBlocking<Unit> {
         repeat(2) { server.enqueue(upgrade()) }
         val socket = socket(firstPause = 60_000)
