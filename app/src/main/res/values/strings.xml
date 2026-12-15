@@ -27,7 +27,7 @@
     <string name="notify_waiting_text">Open the chat to answer</string>
     <string name="chat_describe_image">What is in this image?</string>
     <string name="chat_look_files">Take a look at the files</string>
-    <string name="error_picture_wait_start">Photo not sent. Wait for the previous reply to start, then tap Send again.</string>
+    <string name="error_picture_wait_start">Photo not sent. Try again when earlier replies start. If it stays blocked, use a new chat.</string>
     <string name="error_picture_unclaimed">The server had not picked up a previous image. It was detached to keep it out of this message.</string>
     <string name="error_picture_unconfirmed">Image upload unconfirmed. Start a new chat to avoid sending the image with another message.</string>
     <string name="error_send_failed">Message not sent</string>

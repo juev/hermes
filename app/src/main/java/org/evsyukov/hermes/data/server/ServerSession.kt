@@ -40,6 +40,39 @@ import java.io.IOException
 /** What `/api/status` says about signing in, read before the user signs in. */
 data class AuthInfo(val required: Boolean, val nativePkce: Boolean, val providers: List<String>, val version: String?)
 
+/** Legacy workers can still take shared images after their submit replies, including queued text. */
+internal class LegacyAdmission {
+    val staging = kotlinx.coroutines.sync.Mutex()
+    private var waiting = 0
+    private var started = false
+    private var queued = false
+    private var lastBoundary = -1L
+
+    @Synchronized fun awaitingPickup() = waiting > 0
+    @Synchronized fun submitting() { waiting++ }
+    @Synchronized fun queued() { queued = waiting > 0 }
+
+    @Synchronized fun release() {
+        if (waiting > 0) waiting--
+        if (waiting == 0) queued = false
+    }
+
+    @Synchronized fun boundary(seq: Long?, start: Boolean, failed: Boolean = false) {
+        // Multiple screens observing the same live session must count a frame only once.
+        if (seq != null && seq <= lastBoundary) return
+        if (seq != null) lastBoundary = seq
+        if (start || (failed && !started)) release()
+        started = start
+    }
+
+    @Synchronized fun resumedIdle() {
+        // The server can be idle between a completion and draining a queued prompt.
+        if (staging.isLocked) return
+        if (!queued) waiting = 0
+        started = false
+    }
+}
+
 /** The APIs of one server, bound to its HTTP client and its tokens. */
 class ServerSession(
     val profile: ServerProfile,
@@ -54,8 +87,9 @@ class ServerSession(
     // Legacy image staging belongs to the live session, even if the screen is reopened.
     internal val unconfirmedPictures = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     internal val stagedPictures = java.util.concurrent.ConcurrentHashMap.newKeySet<Pair<String, String>>()
-    internal val legacyAwaitingStart = java.util.concurrent.ConcurrentHashMap.newKeySet<Pair<WorkOwner, String>>()
-    internal val legacyAdmissions = java.util.concurrent.ConcurrentHashMap<Pair<WorkOwner, String>, kotlinx.coroutines.sync.Mutex>()
+    private val legacyAdmissions = java.util.concurrent.ConcurrentHashMap<Pair<WorkOwner, String>, LegacyAdmission>()
+    internal fun legacyAdmission(owner: WorkOwner, live: String) =
+        legacyAdmissions.getOrPut(owner to live) { LegacyAdmission() }
     val observationServer: String get() = profile.url.toString()
 
     /** Suspension gates for actual native/cleanup boundary fixtures; absent in app use. */
