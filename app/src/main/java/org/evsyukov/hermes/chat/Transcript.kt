@@ -47,7 +47,7 @@ sealed interface Part {
 
 /** How far a message of the user got; only a confirmed one needs no note under the bubble. */
 @Serializable
-enum class Delivery { SENDING, SENT, QUEUED, REDIRECTED, STEERED, STARTED, UNKNOWN, FAILED }
+enum class Delivery { SENDING, SENT, QUEUED, REDIRECTED, STEERED, STARTED, UNKNOWN, FAILED, CANCELLED }
 
 /** The outcome of a chat command: running, done, refused by the server, or failed. */
 @Serializable

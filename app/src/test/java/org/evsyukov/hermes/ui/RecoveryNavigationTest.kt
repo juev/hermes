@@ -555,11 +555,17 @@ class RecoveryNavigationTest {
         val gate = CountDownLatch(1)
         releases += { gate.countDown() }
         wire.statusGate = gate
+        val clock = TestCoroutineScheduler()
+        beforeModel = { Dispatchers.setMain(UnconfinedTestDispatcher(clock)) }
         val profile = profile("a", "Alpha", wire.http)
         val app = start(listOf(profile), active = profile.id)
         val vm = checkNotNull(viewModel)
+        // The request is real, but the access deadline runs on the test Main dispatcher.
+        withTimeout(5_000) { await { wire.requests.any { it.url.encodedPath == "/api/status" } } }
+        assertThat(vm.access.value).isEqualTo(Access.UNKNOWN)
+        clock.advanceTimeBy(10_000)
+        clock.runCurrent()
         awaitAccess(vm, Access.OFFLINE)
-        assertThat(wire.requests.any { it.url.encodedPath == "/api/status" }).isTrue()
         val socket = current(app).socket
         socket.start()
         withTimeout(5_000) { await { socket.connections.value > 0 } }
