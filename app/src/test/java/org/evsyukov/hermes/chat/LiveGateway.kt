@@ -467,8 +467,8 @@ internal class LiveGateway : GatewayChannel {
     }
 
     /** An event of `live1` that came over connection [transport] and reaches the chat only now. */
-    suspend fun eventLate(transport: Long, type: String, payload: JsonObject) {
-        _events.emit(GatewayEvent(type, "live1", null, payload, transport = transport))
+    suspend fun eventLate(transport: Long, type: String, payload: JsonObject, sequence: Long? = null) {
+        _events.emit(GatewayEvent(type, "live1", sequence, payload, transport = transport))
     }
 
     /** The question was answered elsewhere, e.g. from the notification: it no longer waits. */
