@@ -74,6 +74,67 @@ class GatewaySocketTest {
     private fun upgrade() = MockResponse.Builder().webSocketUpgrade(gateway).build()
 
     @Test
+    fun `foreground replaces stalled setup and the new socket serves calls`() = runBlocking<Unit> {
+        server.enqueue(upgrade())
+        val reads = AtomicInteger()
+        val socket = socket(firstPause = 30_000, tokens = {
+            if (reads.incrementAndGet() == 1) kotlinx.coroutines.awaitCancellation()
+            null
+        })
+        socket.start()
+        withTimeout(5_000) { until { reads.get() == 1 } }
+        assertThat(socket.state.value).isEqualTo(SocketState.CONNECTING)
+        socket.checkAlive()
+        val recovered = kotlinx.coroutines.withTimeoutOrNull(5_000) { socket.ready.first(); true }
+        assertThat(recovered).isTrue()
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+        assertThat(gateway.sockets).hasSize(1)
+    }
+
+    @Test
+    fun `foreground can recover while reading a stalled ticket body`() = runBlocking<Unit> {
+        val ticket = """{"ticket":"fixture"}"""
+        server.enqueue(MockResponse.Builder().body(ticket).bodyDelay(6, java.util.concurrent.TimeUnit.SECONDS).build())
+        server.enqueue(MockResponse.Builder().body(ticket).build())
+        server.enqueue(upgrade())
+        val socket = socket(firstPause = 30_000, tokens = { Tokens("fixture", expiresAt = 0) })
+        socket.start()
+        withTimeout(5_000) { until { server.requestCount == 1 } }
+        delay(250)
+        socket.checkAlive()
+        val recovered = kotlinx.coroutines.withTimeoutOrNull(4_000) { socket.ready.first(); true }
+        assertThat(recovered).isTrue()
+        assertThat(server.requestCount).isEqualTo(3)
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+    }
+
+    @Test
+    fun `a stalled handshake is replaced without a network notification`() = runBlocking<Unit> {
+        server.enqueue(MockResponse.Builder().webSocketUpgrade(object : WebSocketListener() {}).build())
+        server.enqueue(upgrade())
+        val socket = socket(firstPause = 50)
+        socket.start()
+        withTimeout(16_000) { socket.ready.first() }
+        assertThat(server.requestCount).isEqualTo(2)
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+    }
+
+    @Test
+    fun `a foreground check during handshake leaves a timely ready alone`() = runBlocking<Unit> {
+        gateway.autoReady = false
+        server.enqueue(upgrade())
+        val socket = socket()
+        socket.start()
+        withTimeout(5_000) { until { gateway.sockets.isNotEmpty() } }
+        repeat(3) { socket.checkAlive() }
+        gateway.sockets.single().send(READY)
+        withTimeout(5_000) { socket.ready.first() }
+        delay(750)
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+        assertThat(server.requestCount).isEqualTo(1)
+    }
+
+    @Test
     fun `a healthy socket survives the app coming to the front, with its call in flight`() = runBlocking {
         repeat(2) { server.enqueue(upgrade()) }
         val socket = socket()

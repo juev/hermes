@@ -9,6 +9,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.evsyukov.hermes.AppContainer
 import org.evsyukov.hermes.Connection
 import org.evsyukov.hermes.R
@@ -50,6 +52,7 @@ import org.evsyukov.hermes.ui.chat.DraftKey
 import org.evsyukov.hermes.ui.chat.Shared
 import org.evsyukov.hermes.ui.viewer.ViewerFile
 import java.io.File
+import java.net.SocketTimeoutException
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -137,8 +140,8 @@ enum class Access { UNKNOWN, OK, SIGN_IN, OFFLINE }
 /**
  * Checks a server found offline again when the network comes back. A network that comes while a
  * check runs finds no offline server, so it is counted: the check that then fails runs once more.
- * Only networks bring checks, so a server that stays down is not polled, and a server that answered,
- * if only to ask for a sign-in, is not checked again.
+ * An outage need not change the network. Retry while offline in the foreground, never after
+ * a successful check or a request to sign in.
  */
 internal class OfflineRecovery(private val access: StateFlow<Access>, private val recheck: () -> Unit) {
     private val networks = AtomicLong()
@@ -151,7 +154,15 @@ internal class OfflineRecovery(private val access: StateFlow<Access>, private va
         if (networks.get() != startedAt) recheck()
     }
 
-    suspend fun follow(online: Flow<Unit>) {
+    suspend fun follow(online: Flow<Unit>, canRetry: () -> Boolean = { true }) = coroutineScope {
+        launch {
+            access.collectLatest { state ->
+                if (state == Access.OFFLINE) while (access.value == Access.OFFLINE) {
+                    delay(5_000)
+                    if (access.value == Access.OFFLINE && canRetry()) recheck()
+                }
+            }
+        }
         online.collect {
             networks.incrementAndGet()
             if (access.value == Access.OFFLINE) recheck()
@@ -169,13 +180,13 @@ internal suspend fun checkServer(
     authRequired: suspend () -> Boolean,
     signedIn: suspend () -> Boolean,
     openSocket: () -> Unit,
-): Access {
+): Access = withTimeoutOrNull(10_000) {
     if (hasTokens) openSocket()
     val required = authRequired()
-    if (required && (!hasTokens || !signedIn())) return Access.SIGN_IN
+    if (required && (!hasTokens || !signedIn())) return@withTimeoutOrNull Access.SIGN_IN
     openSocket()
-    return Access.OK
-}
+    Access.OK
+} ?: throw SocketTimeoutException()
 
 enum class LocalSignOutResult { COMPLETE, INCOMPLETE, SUPERSEDED, REJECTED, FAILED }
 
@@ -330,9 +341,9 @@ class MainViewModel(
                 .debounce(700)
                 .collect { (connection, event) -> event.owner?.let { refreshChats(it, connection) } }
         }
-        // A server found offline is checked again when the network comes back; the button stays for
-        // the cases the network does not explain.
-        viewModelScope.launch { recovery.follow(container.online) }
+        viewModelScope.launch {
+            recovery.follow(container.online) { container.turns.inForeground && accessJob?.isActive != true }
+        }
     }
 
     /** Initial work alone may retry a candidate superseded before admission. */
@@ -369,9 +380,12 @@ class MainViewModel(
         val owner = expected ?: origin.session.owner()
         if (!eligible(owner, origin)) return
         accessJob?.cancel()
+        // Keep the offline screen stable during an automatic retry on this connection.
+        if (accessOwner != owner || accessConnection !== origin || _access.value != Access.OFFLINE) {
+            _access.value = Access.UNKNOWN
+        }
         accessOwner = owner
         accessConnection = origin
-        _access.value = Access.UNKNOWN
         val since = recovery.checkStarting()
         accessJob = viewModelScope.launch {
             fun admit() {
@@ -403,7 +417,7 @@ class MainViewModel(
                 container.lifetime.publish(owner) {
                     if (container.connection.value === origin) {
                         if (e is SignInRequiredException) _access.value = Access.SIGN_IN else {
-                            _accessError.value = e.message ?: e.javaClass.simpleName
+                            _accessError.value = e.message ?: container.strings.get(R.string.error_connection_failed)
                             _access.value = Access.OFFLINE
                             recovery.checkFailed(since)
                         }
