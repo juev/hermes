@@ -185,6 +185,33 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `a late ping failure cannot wake the next attempt after its setup fails`() = runBlocking<Unit> {
+        repeat(2) { server.enqueue(upgrade()) }
+        val attempts = AtomicInteger()
+        val socket = socket(firstPause = 60_000, tokens = {
+            if (attempts.incrementAndGet() == 2) throw IOException("offline before opening a socket")
+            null
+        })
+        settled(socket)
+        val release = Channel<Unit>(1)
+        socket.beforeRequestAwait = { if (it == "gateway.ping") release.receive() }
+        gateway.dropOnPing += gateway.sockets.single()
+        socket.probe()
+        withTimeout(5_000) { socket.state.first { it == SocketState.DISCONNECTED } }
+
+        socket.checkAlive()
+        withTimeout(5_000) { until { attempts.get() == 2 && socket.state.value == SocketState.DISCONNECTED } }
+        release.trySend(Unit)
+        delay(500)
+        assertThat(attempts.get()).isEqualTo(2)
+
+        socket.checkAlive()
+        withTimeout(5_000) { socket.state.first { it == SocketState.READY } }
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+        assertThat(attempts.get()).isEqualTo(3)
+    }
+
+    @Test
     fun `loss after a disconnect leaves backoff intact until the route returns`() = runBlocking<Unit> {
         repeat(2) { server.enqueue(upgrade()) }
         val socket = socket(firstPause = 60_000)
