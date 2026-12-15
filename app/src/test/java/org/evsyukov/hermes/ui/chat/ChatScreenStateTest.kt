@@ -231,6 +231,25 @@ class ChatScreenStateTest {
         chat.close()
     }
 
+    @Test
+    fun `a lost server queue receipt does not end the reply or replay the prompt`() = runBlocking<Unit> {
+        val chat = runningChat()
+        gateway.beforePrompt = { throw java.io.IOException("lost receipt") }
+        chat.send("second", emptyList(), fromComposer = true)
+        withTimeout(5_000) { chat.state.first { it.following.singleOrNull()?.delivery == Delivery.UNKNOWN } }
+        gateway.delta("still live")
+        withTimeout(5_000) { chat.state.first { it.running && (it.items.last() as? ChatItem.Assistant)?.text == "still live" } }
+        gateway.complete()
+        withTimeout(5_000) { chat.state.first { (it.items.last() as? ChatItem.User)?.delivery == Delivery.UNKNOWN } }
+        val before = chat.completedLoadCycles.get()
+        gateway.drop()
+        gateway.connect()
+        withTimeout(5_000) { while (chat.completedLoadCycles.get() == before) delay(5) }
+        assertThat(gateway.count("prompt.submit")).isEqualTo(2)
+        assertThat(chat.followUps.entries.value).isEmpty()
+        chat.close()
+    }
+
     private fun rejectUnsupportedSubmissionId() {
         gateway.beforePrompt = { params ->
             if ("submission_id" in params) throw RpcException(
@@ -265,7 +284,7 @@ class ChatScreenStateTest {
     }
 
     @Test
-    fun `multiple follow-ups stay queued and run in order after each real completion`() = runBlocking<Unit> {
+    fun `multiple follow-ups reach the server in order during the first reply`() = runBlocking<Unit> {
         assertFollowUpOrder(legacy = false)
     }
 
@@ -285,14 +304,18 @@ class ChatScreenStateTest {
             compose.onNode(hasSetTextAction()).performTextInput(text)
             compose.onNodeWithContentDescription(app.getString(R.string.composer_queue)).performClick()
         }
-        assertThat(chat.followUps.entries.value.map { it.text }).containsExactly("second", "third").inOrder()
-        assertThat(attempts()).hasSize(attemptsPerPrompt)
+        val accepted = withTimeout(5_000) { chat.state.first { s ->
+            s.following.size == 2 && s.following.all { it.delivery == Delivery.SENT }
+        } }
+        assertThat(accepted.following.map { it.text }).containsExactly("second", "third").inOrder()
+        assertThat(chat.followUps.entries.value).isEmpty()
+        assertThat(attempts()).hasSize(3 * attemptsPerPrompt)
         gateway.complete()
         withTimeout(5_000) { chat.state.first { state -> state.items.filterIsInstance<ChatItem.User>().any { it.text == "second" && it.delivery == Delivery.SENT } } }
         gateway.start("second")
         gateway.delta("second answer")
         withTimeout(5_000) { chat.state.first { s -> s.items.lastOrNull().let { it is ChatItem.Assistant && it.text == "second answer" && it.streaming } } }
-        assertThat(attempts()).hasSize(2 * attemptsPerPrompt)
+        assertThat(attempts()).hasSize(3 * attemptsPerPrompt)
         gateway.complete()
         withTimeout(5_000) { chat.state.first { state -> state.items.filterIsInstance<ChatItem.User>().any { it.text == "third" && it.delivery == Delivery.SENT } } }
         val prompts = attempts().chunked(attemptsPerPrompt)
@@ -310,11 +333,11 @@ class ChatScreenStateTest {
     @Test
     fun `an offline completion drains only after a current idle rejoin`() = runBlocking<Unit> {
         val chat = runningChat()
+        gateway.drop()
         val draft = ChatDraft().apply { text = "after reconnect" }
         compose.setContent { HermesTheme { Screen(chat, draft) } }
         compose.onNodeWithContentDescription(app.getString(R.string.composer_queue)).performClick()
         assertThat(chat.followUps.entries.value.map { it.text }).containsExactly("after reconnect")
-        gateway.drop()
         gateway.finishWithoutEvent()
         assertThat(gateway.count("prompt.submit")).isEqualTo(1)
         gateway.establish()
@@ -329,7 +352,10 @@ class ChatScreenStateTest {
     @Test
     fun `Stop does not use optimistic idle to release the queue`() = runBlocking<Unit> {
         val chat = runningChat()
-        val draft = ChatDraft().apply { text = "already queued" }
+        val draft = ChatDraft().apply {
+            text = "already queued"
+            attachments = listOf(LocalAttachment("note.pdf", "application/pdf", ByteArray(1)))
+        }
         compose.setContent { HermesTheme { Screen(chat, draft) } }
         compose.onNodeWithContentDescription(app.getString(R.string.composer_queue)).performClick()
         compose.onNode(hasSetTextAction()).performTextInput("still drafting")

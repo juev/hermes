@@ -292,9 +292,9 @@ class DeliveryStatusTest {
                 chat.send("one", emptyList(), fromComposer = true)
                 checkNotNull(chat.submitCompletion).join()
                 assertThat(chat.lastUser()?.delivery).isEqualTo(Delivery.SENT)
+                peer.drop()
                 chat.send("two", emptyList(), fromComposer = true)
                 assertThat(chat.followUps.entries.value.map { it.text }).containsExactly("two")
-                peer.drop()
                 peer.hosted = !unlisted
                 if (exhaust) {
                     val before = chat.completedLoadCycles.get()

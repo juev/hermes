@@ -54,7 +54,14 @@ internal class ObservationBook {
         saved.forEach { old -> val index = groups.indexOfFirst { it.id == old.id }; if (old.id != active && index >= 0 && groups[index].revision <= old.revision) groups[index] = old }
     }
     @Synchronized fun snapshot(): List<LocalObservation> = groups.toList()
-    @Synchronized fun begin(profile: String, lineage: String, session: String, generation: Long, user: ChatItem.User, files: List<ObservationFile>): String {
+    @Synchronized fun begin(profile: String, lineage: String, session: String, generation: Long, user: ChatItem.User, files: List<ObservationFile>, standalone: Boolean = false): String {
+        // A queued ACK cannot bind the current answer to the next prompt.
+        if (standalone) {
+            val copy = LocalObservation(profile = profile, lineage = lineage, session = session, generation = generation,
+                keys = listOf(user.key), items = listOf(user), completed = true)
+            groups += copy
+            return copy.id
+        }
         var group = groups.firstOrNull { it.id == active }
         if (group == null || group.completed || group.generation != generation || group.session != session) {
             group = LocalObservation(profile = profile, lineage = lineage, session = session, generation = generation)

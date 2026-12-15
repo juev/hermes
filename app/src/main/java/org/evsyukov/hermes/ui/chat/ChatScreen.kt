@@ -194,17 +194,18 @@ fun ChatScreen(
     val atBottom by remember(controller) { derivedStateOf { !listState.canScrollBackward } }
     // The rows are reversed with their day separators, so a separator stays above the messages of its day.
     val storedHistory = state.storedHistory
-    val displayedItems = if (storedHistory == null) state.items else {
+    val workingItems = if (state.following.isEmpty()) state.items else state.items + state.following
+    val displayedItems = if (storedHistory == null) workingItems else {
         val storedKeys = storedHistory.mapTo(HashSet()) { it.key }
-        val working = state.items.associateBy { it.key }
+        val working = workingItems.associateBy { it.key }
         // A server echo can arrive before the completion receipt. Keep the local evidence intact.
-        val local = state.items.filterIsInstance<ChatItem.User>()
+        val local = workingItems.filterIsInstance<ChatItem.User>()
             .filter { it.rowId == null && it.submissionId != null }.associateBy { it.submissionId }
         storedHistory.map { item ->
             val echo = if (item is ChatItem.User && item.submissionId != null) local[item.submissionId] else null
             if (echo != null) storedKeys += echo.key
             echo?.takeUnless { it.delivery == Delivery.SENT } ?: working[item.key] ?: item
-        } + state.items.filterNot { it.key in storedKeys }
+        } + workingItems.filterNot { it.key in storedKeys }
     }
     val reversed = remember(displayedItems, state.questions, state.subagents) {
         transcriptRows(displayedItems, questions = state.questions, subagents = state.subagents).asReversed()

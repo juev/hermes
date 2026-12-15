@@ -89,6 +89,8 @@ data class ChatState(
     val storedId: String? = null,
     val title: String = "",
     val items: List<ChatItem> = emptyList(),
+    /** Submitted during a reply. Keep the streaming assistant last for the reducer. */
+    val following: List<ChatItem.User> = emptyList(),
     /** Fetched canonical lane, before any optimistic working-transcript merge. */
     val storedHistory: List<ChatItem>? = null,
     val observations: List<LocalObservation> = emptyList(),
@@ -179,6 +181,7 @@ class ChatController(
     /** Idle proof on the current transport. Local Stop and disconnect do not establish idle. */
     private var queueIdleOn = 0L
     private var stopping = false
+    private var dispatchingFollowUp = false
 
     /** The chat's own state, always current but for the words in [streamed]; guarded by [lock]. */
     private val _state = MutableStateFlow(
@@ -1680,6 +1683,7 @@ class ChatController(
                     // A complete turn can pass while offline, including its message.start.
                     awaitingStart = false
                     sends.discard(joinAnswer.activity)
+                    appendFollowUps()
                     queueIdleOn = joinAnswer.transport
                 }
             }
@@ -1736,16 +1740,24 @@ class ChatController(
     ) {
         var start: (() -> Unit)? = null
         withRoot(owner, publicAction = "send") { origin ->
+            var duringReply = false
             val next = synchronized(lock) {
                 if (closed) return@withRoot
                 if (drain) {
-                    if (stopping || stopPending || awaitingStart || _state.value.running || queueIdleOn == 0L ||
-                        queueIdleOn != validJoin() || socket.state.value != SocketState.READY ||
+                    val joined = validJoin()
+                    if (stopping || stopPending || dispatchingFollowUp || joined == 0L || liveOwner != origin.owner ||
+                        joined != origin.transport.get() || socket.state.value != SocketState.READY ||
                         submitCompletion?.isCompleted == false
                     ) return@withRoot
-                    followUps.take() ?: return@withRoot
+                    val head = followUps.entries.value.firstOrNull() ?: return@withRoot
+                    duringReply = _state.value.running
+                    // Files use a session-wide staging area. Only text can bypass the idle fence.
+                    if (duringReply && head.files.isNotEmpty()) return@withRoot
+                    if (!duringReply && (awaitingStart || queueIdleOn != joined)) return@withRoot
+                    dispatchingFollowUp = true
+                    followUps.take()
                 } else {
-                    if (fromComposer && (_state.value.running || stopping || stopPending || followUps.entries.value.isNotEmpty())) {
+                    if (fromComposer && (_state.value.running || stopping || stopPending || dispatchingFollowUp || followUps.entries.value.isNotEmpty())) {
                         if (text.isNotBlank() || attachments.isNotEmpty()) followUps.add(text, attachments)
                         wakeFollowUps(origin.owner)
                         return@withRoot
@@ -1761,22 +1773,29 @@ class ChatController(
             val key = "local$localNamespace:${keys.incrementAndGet()}"
             val shown = attachments.map { Attachment(it.name, it.name, it.image) }
             val submissionId = if (fromComposer) UUID.randomUUID().toString() else null
-            edit { it.copy(items = it.items + ChatItem.User(key, text, shown, delivery = Delivery.SENDING, time = nowSeconds(), submissionId = submissionId), running = true, error = null) }
-            val localUser = _state.value.items.last() as ChatItem.User
+            val localUser = ChatItem.User(key, text, shown, delivery = Delivery.SENDING, time = nowSeconds(), submissionId = submissionId)
+            edit {
+                if (duringReply) it.copy(following = it.following + localUser)
+                else it.copy(items = it.items + localUser, running = true, error = null)
+            }
             observationBook.active?.let { id -> observationWrites[id]?.let { if (!session.observations.valid(it.ticket, _state.value.storedId.orEmpty())) observationBook.sealActive() } }
             val observationId = observationBook.begin(origin.owner.profileId, session.observationServer, _state.value.storedId.orEmpty(), origin.owner.generation, localUser,
-                attachments.map { ObservationFile(it.name, it.mime, Base64.getEncoder().encodeToString(it.bytes), key) })
+                attachments.map { ObservationFile(it.name, it.mime, Base64.getEncoder().encodeToString(it.bytes), key) }, standalone = duringReply)
             observationWrites.getOrPut(observationId) { ObservationWrite(origin.owner, checkNotNull(origin.observationTicket)) }
             stageObservations()
-            edit { it.copy(observations = observationBook.snapshot(), currentObservationId = observationId) }
-            awaitingStart = true
+            edit { it.copy(observations = observationBook.snapshot(), currentObservationId = observationBook.active) }
+            if (!duringReply) awaitingStart = true
             // The root's synchronous publication is complete before a service/caller callback runs.
             // In particular, no short authority monitor is held while it waits for a real join.
             start = submit@{
-                if (closed || !publicationEligible(origin)) { sends.finish(sendId); return@submit }
+                if (closed || !publicationEligible(origin)) {
+                    if (drain) synchronized(lock) { dispatchingFollowUp = false }
+                    failDelivery(sendId, observationId, key, Delivery.FAILED, strings.get(R.string.error_send_failed), duringReply)
+                    return@submit
+                }
                 val hold = onTurnStart()
                 val started = System.currentTimeMillis()
-                publish(origin.owner) { if (publicationEligible(origin)) sentAt = started }
+                if (!duringReply) publish(origin.owner) { if (publicationEligible(origin)) sentAt = started }
                 val submit = launchOwned(origin, start = kotlinx.coroutines.CoroutineStart.LAZY) {
                     // The prompt may have reached the server even when its answer does not come back: an
                     // unknown outcome is reported, never retried on its own, and the message stays visible.
@@ -1821,11 +1840,12 @@ class ChatController(
                         Log.w(TAG, "Send failed", e)
                         val delivery = deliveryFor(e, submitted)
                         val error = if (delivery == Delivery.UNKNOWN) strings.get(R.string.error_send_unknown) else e.message ?: strings.get(R.string.error_send_failed)
-                        failDelivery(sendId, observationId, key, delivery, error)
+                        failDelivery(sendId, observationId, key, delivery, error, duringReply)
                     }
                 }
                 submitCompletion = submit
                 submit.invokeOnCompletion { cause ->
+                    if (drain) synchronized(lock) { dispatchingFollowUp = false }
                     if (cause != null) {
                         hold.release()
                         sends.finish(sendId)
@@ -1971,25 +1991,31 @@ class ChatController(
     private fun deliveryFor(e: Exception, submitted: Boolean): Delivery =
         if (!submitted || e is RpcException) Delivery.FAILED else if (e is IOException || e is TimeoutCancellationException) Delivery.UNKNOWN else Delivery.FAILED
 
+    private fun ChatState.delivered(key: String, delivery: Delivery) = copy(
+        items = items.map { if (it is ChatItem.User && it.key == key) it.copy(delivery = delivery) else it },
+        following = following.map { if (it.key == key) it.copy(delivery = delivery) else it },
+    )
+
+    private fun appendFollowUps() {
+        if (_state.value.following.isNotEmpty()) edit { it.copy(items = it.items + it.following, following = emptyList()) }
+    }
+
     private fun markDelivery(key: String, delivery: Delivery) {
-        edit { state -> state.copy(items = state.items.map { item -> if (item is ChatItem.User && item.key == key) item.copy(delivery = delivery) else item }) }
+        edit { it.delivered(key, delivery) }
         publish(operation().owner) { synchronized(lock) { observationBook.delivery(key, delivery); syncObservations() } }
     }
 
-    private fun failDelivery(sendId: Long, observationId: String, key: String, delivery: Delivery, error: String) {
+    private fun failDelivery(sendId: Long, observationId: String, key: String, delivery: Delivery, error: String, duringReply: Boolean) {
         sends.finish(sendId)
         val origin = operation()
         session.publish(origin.owner) { synchronized(lock) {
             if (!holds(origin.owner) || !observationProducerEligible(origin)) return@synchronized
-            if (!publicationEligible(origin)) {
+            if (duringReply || !publicationEligible(origin)) {
                 // A rejoin can beat the old waiter. Settle only its local row, never the new turn.
                 val writer = observationWrites[observationId] ?: return@synchronized
                 if (writer.owner != origin.owner || !session.observations.valid(writer.ticket, _state.value.storedId.orEmpty())) return@synchronized
                 observationBook.delivery(key, delivery)
-                editNow(false) { state -> state.copy(
-                    items = state.items.map { if (it is ChatItem.User && it.key == key) it.copy(delivery = delivery) else it },
-                    observations = observationBook.snapshot(),
-                ) }
+                editNow(false) { it.delivered(key, delivery).copy(observations = observationBook.snapshot()) }
                 stageObservations()
                 persistObservations()
                 return@synchronized
@@ -2738,8 +2764,9 @@ class ChatController(
             if (event.type == "message.complete" || event.type == "error") {
                 observationBook.terminal(ReceiptOrigin(origin.profileId, origin.generation, event.sessionId.orEmpty(), event.transport, liveRemoteProfile), event.payload, _state.value.items, _state.value.error, admissionId = event.admissionId)
                 syncObservations()
+                if (event.type == "message.complete") captureLiveProof(origin, event)
+                appendFollowUps()
                 if (event.type == "message.complete") {
-                    captureLiveProof(origin, event)
                     queueIdleOn = event.transport
                     wakeFollowUps(origin)
                 }
