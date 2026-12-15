@@ -719,6 +719,7 @@ internal class LiveServer(private val gateway: LiveGateway) {
             val method = (frame["method"] as? JsonPrimitive)?.content
             if (method == "prompt.submit") submittedPrompts.incrementAndGet()
             val result = when (method) {
+                "file.attach" -> """{"ref_text":"@file:attachments/note.txt"}"""
                 "session.create" -> {
                     runBlocking { kotlinx.coroutines.withTimeout(5_000) { gateway.awaitCreate() } }
                     """{"session_id":"live1","stored_session_id":"s1"}"""
