@@ -2156,7 +2156,7 @@ class ChatController(
                 hold?.release()
                 val delivery = deliveryFor(e, submitted)
                 val error = if (delivery == Delivery.UNKNOWN) strings.get(R.string.error_send_unknown) else e.message ?: strings.get(R.string.error_failed)
-                failDelivery(sendId, observationId, again.key, delivery, error)
+                failDelivery(sendId, observationId, again.key, delivery, error, duringReply = false)
             }
         }.invokeOnCompletion { cause ->
             if (cause != null) {

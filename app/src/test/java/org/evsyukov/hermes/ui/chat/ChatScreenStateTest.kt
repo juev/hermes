@@ -250,6 +250,31 @@ class ChatScreenStateTest {
         chat.close()
     }
 
+    @Test
+    fun `later messages do not stick behind a backlog when only session info reports idle`() = runBlocking<Unit> {
+        val chat = runningChat()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        try {
+            gateway.beforePrompt = { if (it.string("text") == "second") { entered.complete(Unit); release.await() } }
+            chat.send("second", emptyList(), fromComposer = true)
+            withTimeout(5_000) { entered.await() }
+            chat.send("third", emptyList(), fromComposer = true)
+            gateway.event("session.info", JsonObject(mapOf("running" to JsonPrimitive(0))))
+            withTimeout(5_000) { chat.state.first { !it.running } }
+            chat.send("fourth", emptyList(), fromComposer = true)
+            assertThat(chat.followUps.entries.value.map { it.text }).containsExactly("third", "fourth").inOrder()
+            release.complete(Unit)
+            kotlinx.coroutines.withTimeoutOrNull(4_000) { while (gateway.count("prompt.submit") < 4) delay(10) }
+            assertThat(gateway.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") })
+                .containsExactly("first", "second", "third", "fourth").inOrder()
+            assertThat(chat.followUps.entries.value).isEmpty()
+        } finally {
+            release.complete(Unit)
+            chat.close()
+        }
+    }
+
     private fun rejectUnsupportedSubmissionId() {
         gateway.beforePrompt = { params ->
             if ("submission_id" in params) throw RpcException(

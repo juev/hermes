@@ -74,6 +74,24 @@ class GatewaySocketTest {
     private fun upgrade() = MockResponse.Builder().webSocketUpgrade(gateway).build()
 
     @Test
+    fun `foreground replaces stalled setup and the new socket serves calls`() = runBlocking<Unit> {
+        server.enqueue(upgrade())
+        val reads = AtomicInteger()
+        val socket = socket(firstPause = 30_000, tokens = {
+            if (reads.incrementAndGet() == 1) kotlinx.coroutines.awaitCancellation()
+            null
+        })
+        socket.start()
+        withTimeout(5_000) { until { reads.get() == 1 } }
+        assertThat(socket.state.value).isEqualTo(SocketState.CONNECTING)
+        socket.checkAlive()
+        val recovered = kotlinx.coroutines.withTimeoutOrNull(5_000) { socket.ready.first(); true }
+        assertThat(recovered).isTrue()
+        assertThat(socket.call("test.afterHandoff", timeoutMillis = 5_000).jsonObject).isEmpty()
+        assertThat(gateway.sockets).hasSize(1)
+    }
+
+    @Test
     fun `a healthy socket survives the app coming to the front, with its call in flight`() = runBlocking {
         repeat(2) { server.enqueue(upgrade()) }
         val socket = socket()
