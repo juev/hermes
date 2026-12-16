@@ -973,6 +973,80 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `send boundary survives delayed delivery and late reasoning`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        gateway.delta("before")
+        gateway.deliver()
+        gateway.receipt = buildJsonObject { put("status", "redirected") }
+        var pending: List<ChatItem> = emptyList()
+        gateway.beforePrompt = {
+            gateway.delta("after")
+            gateway.deliver()
+            pending = displayedItems(chat.state.value).takeLast(3)
+        }
+        chat.submitAndWait("new direction")
+        assertThat((pending[1] as? ChatItem.User)?.delivery).isEqualTo(Delivery.SENDING)
+        gateway.event("reasoning.available", buildJsonObject { put("text", "late") })
+        gateway.deliver()
+        val rows = displayedItems(chat.state.value)
+        assertThat(rows.filterIsInstance<ChatItem.Assistant>().map { it.text }).containsExactly("before", "after").inOrder()
+        assertThat((rows[rows.lastIndex - 1] as ChatItem.User).delivery).isEqualTo(Delivery.REDIRECTED)
+        chat.close()
+    }
+
+    @Test
+    fun `a rewritten final and history without interim rows keep both corrections in place`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.event("message.interim", buildJsonObject { put("text", "progress") })
+        gateway.deliver()
+        chat.submitAndWait("one")
+        gateway.delta("draft")
+        gateway.deliver()
+        chat.submitAndWait("two")
+        gateway.event("message.complete", buildJsonObject { put("text", "replacement") })
+        gateway.deliver()
+        val state = chat.state.value
+        val prompt = state.items.filterIsInstance<ChatItem.User>().single()
+        val final = ChatItem.Assistant("a2", listOf(Part.Text("replacement")), false)
+        val stored = listOf(prompt.copy(key = "u1", rowId = 1L), final)
+        for (snapshot in listOf(state, state.copy(items = stored, storedHistory = stored))) {
+            val rows = displayedItems(snapshot)
+            assertThat(rows.flatMap { item -> when (item) {
+                is ChatItem.User -> listOf(item.text)
+                is ChatItem.Assistant -> item.parts.filterIsInstance<Part.Text>().map { it.text }
+                else -> emptyList()
+            } }).containsExactly("first", "progress", "one", "draft", "two", "replacement").inOrder()
+            assertThat(rows.map { it.key }).containsNoDuplicates()
+        }
+        chat.close()
+    }
+
+    @Test
+    fun `same steer text at a later boundary does not absorb a local correction`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.delta("before")
+        gateway.deliver()
+        chat.submitAndWait("again")
+        val state = chat.state.value
+        val prompt = state.items.filterIsInstance<ChatItem.User>().single()
+        val stored = listOf(
+            prompt.copy(key = "u1", rowId = 1L),
+            ChatItem.Assistant("a2", listOf(Part.Text("before")), false),
+            ChatItem.Assistant("a3", listOf(Part.Text("later")), false),
+            ChatItem.User("u4", "again", emptyList(), rowId = 4L, steer = true),
+            ChatItem.Assistant("a5", listOf(Part.Text("after")), false),
+        )
+        val rows = displayedItems(state.copy(items = stored, storedHistory = stored))
+        assertThat(rows.filterIsInstance<ChatItem.User>().map { it.delivery })
+            .containsExactly(Delivery.SENT, Delivery.REDIRECTED, Delivery.SENT).inOrder()
+        chat.close()
+    }
+
+    @Test
     fun `queued steer is a live correction not a queued prompt`() = runBlocking<Unit> {
         gateway.sessionAuthority = true
         gateway.busyMode = "steer"
