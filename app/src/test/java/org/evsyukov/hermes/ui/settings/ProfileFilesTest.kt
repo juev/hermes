@@ -46,16 +46,40 @@ class ProfileFilesTest {
     @Test
     fun `save one profile file without submitting or replacing another draft`() {
         val writes = CopyOnWriteArrayList<RecordedRequest>()
+        val longNote = "x".repeat(1200) + "tail"
+        val memory = "memory:memory:0:51fcc7f0efee"
+        val sibling = "memory:memory:1:19f8a7196cea"
+        val user = "memory:profile:2:52f2e90a9fc9"
         http.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.url.encodedPath
-                if (!path.startsWith("/api/plugins/hermes-profile-files/files/")) return MockResponse.Builder().body("{}").build()
-                val name = path.substringAfterLast('/')
-                if (request.method == "POST") {
+                fun reply(body: String) = MockResponse.Builder().body(body).build()
+                if (request.method != "GET" && (path.startsWith("/api/learning/") || path.startsWith("/api/profiles/") ||
+                        path.startsWith("/api/plugins/") || path.startsWith("/api/git/"))) {
                     writes += request
-                    return MockResponse.Builder().body("""{"revision":"new","sync":"pushed"}""").build()
+                    return reply("""{"ok":true}""")
                 }
-                return MockResponse.Builder().body("""{"text":"original $name","revision":"old"}""").build()
+                return when (path) {
+                    "/api/profiles/active" -> reply("""{"active":"default","current":"work"}""")
+                    "/api/profiles/work/soul" -> reply("""{"content":"original SOUL.md","exists":true}""")
+                    "/api/learning/graph" -> reply("""{"nodes":[
+                        {"kind":"skill","id":"skip"},
+                        {"kind":"memory","memorySource":"memory","id":"$memory"},
+                        {"kind":"memory","memorySource":"memory","id":"$sibling"},
+                        {"kind":"memory","memorySource":"profile","id":"$user"}],
+                        "memory":[{"body":"preview only"}]}""")
+                    "/api/learning/node" -> {
+                        val id = request.url.queryParameter("id")
+                        val text = when (id) {
+                            memory -> "original MEMORY.md"
+                            sibling -> longNote
+                            user -> "original USER.md"
+                            else -> return MockResponse.Builder().code(404).build()
+                        }
+                        reply("""{"ok":true,"kind":"memory","id":"$id","content":"$text"}""")
+                    }
+                    else -> MockResponse.Builder().code(404).build()
+                }
             }
         }
         fixture.acquireContainer()
@@ -73,17 +97,19 @@ class ProfileFilesTest {
                 compose.onAllNodes(hasText("original MEMORY.md")).fetchSemanticsNodes().isNotEmpty() &&
                 compose.onAllNodes(hasText("original SOUL.md")).fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithText("original USER.md").performTextReplacement("not yet")
-        compose.onNodeWithText("original MEMORY.md").performTextReplacement("first\nsecond\n")
+        compose.onNodeWithText(longNote).assertExists()
+        compose.onNodeWithText("original USER.md").performScrollTo().performTextReplacement("not yet")
+        compose.onNodeWithText("original MEMORY.md").performScrollTo().performTextReplacement("first\nsecond\n")
         compose.onNodeWithText("Save MEMORY.md").performScrollTo().performClick()
-        compose.waitUntil(5_000) { compose.onAllNodes(hasText("Saved and pushed")).fetchSemanticsNodes().isNotEmpty() }
+        compose.waitUntil(5_000) { compose.onAllNodes(hasText("Saved on the server")).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Save MEMORY.md").assertIsNotEnabled()
         compose.onNodeWithText("not yet").assertExists()
         compose.onNodeWithText("original SOUL.md").assertExists()
         val saved = writes.single()
-        assertThat(saved.url.encodedPath).isEqualTo("/api/plugins/hermes-profile-files/files/MEMORY.md")
+        assertThat(saved.method).isEqualTo("PUT")
+        assertThat(saved.url.encodedPath).isEqualTo("/api/learning/node")
         assertThat(Json.parseToJsonElement(saved.body!!.utf8())).isEqualTo(
-            Json.parseToJsonElement("""{"revision":"old","text":"first\nsecond\n"}"""),
+            Json.parseToJsonElement("""{"id":"$memory","profile":"work","content":"first\nsecond"}"""),
         )
     }
 }

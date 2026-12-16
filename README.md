@@ -49,10 +49,6 @@ drawer, a new chat from the pencil button or by pulling the chat up past its las
   says that the agent waits and leads to it. After a reconnect the chat shows again the questions the
   server still waits on, once each, closes those it no longer does, and never opens again one the server
   has ended.
-- **Settings → Agent → Instructions and memory** opens three independent editors for the connected
-  profile: `SOUL.md`, `MEMORY.md` and `USER.md`. This requires the separate
-  [hermes-profile-files server plugin](server/hermes-profile-files/). Saving a tracked document
-  can commit and push it to its configured upstream; installing the APK does not enable the plugin.
 - When the agent needs an integration, a card under its answer connects it: accounts through
   Nous (sign-in in the browser, several accounts of one service by name), MCP servers with the
   keys they ask for, and plugins and skills of the catalog with their source, scan and advanced

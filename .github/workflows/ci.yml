@@ -60,7 +60,7 @@ jobs:
           name: reports
           path: app/build/reports/
 
-  # Server plugins, offline.
+  # The hermes-push plugin of the server, offline.
   plugin:
     runs-on: ubuntu-latest
     steps:
@@ -68,6 +68,5 @@ jobs:
       - working-directory: server/hermes-push
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography http_ece fastapi==0.133.1 httpx==0.28.1
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography http_ece
           "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tests
-          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s ../hermes-profile-files/tests -v
