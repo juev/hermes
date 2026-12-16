@@ -135,8 +135,9 @@
     <string name="settings_haptics">Вибрация</string>
     <string name="settings_agent">Агент</string>
     <string name="profile_files">Инструкции и память</string>
-    <string name="profile_names">SOUL.md · MEMORY.md · USER.md</string>
+    <string name="profile_names">SOUL.md · AGENTS.md · MEMORY.md · USER.md</string>
     <string name="profile_soul">SOUL.md · Инструкции</string>
+    <string name="profile_agents">AGENTS.md · Правила проекта</string>
     <string name="profile_memory">MEMORY.md · Заметки агента</string>
     <string name="profile_user">USER.md · О вас</string>
     <string name="profile_hint">Сохраняйте каждый раздел отдельно. Отправляются только изменённые записи. Чтобы применить правки, начните новый чат.</string>
@@ -153,7 +154,7 @@
     <string name="profile_conflict">Профиль или запись изменились, либо текст совпадает с другой записью. Скопируйте правки перед обновлением.</string>
     <string name="profile_saved">Сохранено на сервере</string>
     <string name="profile_discard_title">Отменить несохранённые правки?</string>
-    <string name="profile_discard_hint">Несохранённые изменения во всех трёх файлах будут потеряны.</string>
+    <string name="profile_discard_hint">Несохранённые изменения во всех четырёх файлах будут потеряны.</string>
     <string name="profile_discard">Отменить правки</string>
     <string name="settings_background">Фон и уведомления</string>
     <string name="settings_background_hint">Пока агент отвечает, приложение держит соединение и после сворачивания, а по готовности присылает уведомление.</string>

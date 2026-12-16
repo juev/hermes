@@ -50,7 +50,7 @@ private class Entry(text: String) {
     val memoryText get() = normalized.trim { it.isWhitespace() || it == '\u0085' }
 }
 
-private class Document(val name: String, val label: Int, val source: String? = null) {
+private class Document(val name: String, val label: Int, val source: String? = null, val agents: Boolean = false) {
     var entries by mutableStateOf(emptyList<Entry>())
     var status by mutableIntStateOf(0)
     var saving by mutableStateOf(false)
@@ -80,7 +80,9 @@ private class Document(val name: String, val label: Int, val source: String? = n
             if (source == null) {
                 val entry = entries.single()
                 val text = entry.normalized
-                if (text != entry.original) api.saveSoul(profile, entry.original, text)
+                if (text != entry.original) {
+                    if (agents) api.saveAgents(profile, entry.original, text) else api.saveSoul(profile, entry.original, text)
+                }
                 entry.original = text
                 entry.draft = text
             } else {
@@ -127,6 +129,7 @@ internal fun ProfileFiles(session: ServerSession, owner: WorkOwner, onBack: () -
     val files = remember(session, owner, refresh) {
         listOf(
             Document("SOUL.md", R.string.profile_soul),
+            Document("AGENTS.md", R.string.profile_agents, agents = true),
             Document("MEMORY.md", R.string.profile_memory, "memory"),
             Document("USER.md", R.string.profile_user, "profile"),
         )
@@ -142,7 +145,7 @@ internal fun ProfileFiles(session: ServerSession, owner: WorkOwner, onBack: () -
                 for (file in files) launch {
                     file.load {
                         val source = file.source
-                        if (source == null) listOfNotNull(api.soul(profile))
+                        if (source == null) listOfNotNull(if (file.agents) api.agents(profile) else api.soul(profile))
                         else api.entries(profile, source, graph.await()[source].orEmpty())
                     }
                 }
