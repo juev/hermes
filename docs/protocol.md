@@ -386,8 +386,13 @@ parameters a client sends; the shapes were observed on v0.22.5 against the dashb
   ```
 
   Use this marker only to match a correction for display. Show `display_content` or `content`,
-  never the checkpoint in `api_content`. Without a submission ID, match the same prompt, visible
-  answer boundary and correction text. This does not prove delivery or authorise a retry.
+  never the checkpoint in `api_content`. For a saved position without a submission ID, match the
+  same prompt, visible answer boundary and correction text. This does not prove delivery or authorise a retry.
+  If an accepted correction has no usable position, show it by send time, not below a later reply.
+  Defer older receipts while their page is missing. At the insertion point, prefer a single adjacent
+  ID-less marked row with the same text within five seconds. Do not transfer a receipt to that row or
+  delete local evidence. Clock skew, delayed storage and simultaneous identical corrections can make
+  this display fallback ambiguous; never use it for pending submissions.
   Observed on Dashboard v1.0.3 on 2026-12-16 in two untyped `user` rows returned by
   `GET /api/sessions/{id}/messages`. See `ChatApi.message` and the redirect checkpoint test
   in `ChatScreenStateTest` at `62c3ac29` (#235).
