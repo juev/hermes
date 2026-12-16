@@ -1112,6 +1112,26 @@ class ChatScreenStateTest {
             point = correctionPoint(listOf(prompt, answer.copy(key = "stream", streaming = true))))
 
     @Test
+    fun `old corrections stay with their history page instead of following a newer live answer`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L, time = 10.0)
+        val before = ChatItem.Assistant("a2", listOf(Part.Text("before")), false, time = 12.0)
+        val legacy = correction(prompt, before, "one", Delivery.REDIRECTED).copy(point = null, created = 20_000L)
+        val detached = correction(prompt.copy(key = "old-local", rowId = null), before, "two").copy(created = 30_000L)
+        val newer = ChatItem.User("u7", "next", emptyList(), rowId = 7L, time = 100.0)
+        val live = ChatItem.Assistant("live", listOf(Part.Text("working")), true, time = 101.0)
+        val recent = ChatState(items = listOf(newer, live), storedHistory = listOf(newer), hasEarlier = true,
+            observations = listOf(legacy, detached))
+        val earlier = listOf(prompt, before,
+            ChatItem.User("u3", "one", emptyList(), rowId = 3L, time = 20.5, steer = true),
+            ChatItem.Assistant("a4", listOf(Part.Text("middle")), false, time = 24.0),
+            ChatItem.User("u5", "two", emptyList(), rowId = 5L, time = 30.5, steer = true),
+            ChatItem.Assistant("a6", listOf(Part.Text("after")), false, time = 35.0))
+        val loaded = recent.copy(storedHistory = earlier + newer, hasEarlier = false)
+        assertThat(listOf(recent, loaded).map { state -> displayedItems(state).map { it.key } })
+            .containsExactly(listOf("u7", "live"), listOf("u1", "a2", "u3", "a4", "u5", "a6", "u7", "live")).inOrder()
+    }
+
+    @Test
     fun `saved reasoning after a correction stays below it`() {
         val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
         val before = ChatItem.Assistant("a2", listOf(Part.Reasoning("old"), Part.Text("before")), false)
