@@ -143,6 +143,22 @@ class ProfileFilesTest {
     }
 
     @Test
+    fun `pasted byte order marks cannot erase a memory entry`() {
+        openEditor()
+        awaitText("original USER.md")
+        var current = "original USER.md"
+        for (replacement in listOf("\uFEFF", "\u0085\uFEFFtext")) {
+            compose.onNodeWithText(current).performScrollTo().performTextReplacement(replacement)
+            compose.onNodeWithText("Save USER.md").performScrollTo().performClick()
+            val warning = "Remove the invisible byte order mark at the start of the entry."
+            compose.waitUntil(5_000) { writes.isNotEmpty() || compose.onAllNodes(hasText(warning)).fetchSemanticsNodes().isNotEmpty() }
+            assertThat(writes).isEmpty()
+            compose.onNodeWithText(warning).assertExists()
+            current = replacement
+        }
+    }
+
+    @Test
     fun `a missing instructions file is not an empty editable document`() {
         missingSoul = true
         openEditor()
