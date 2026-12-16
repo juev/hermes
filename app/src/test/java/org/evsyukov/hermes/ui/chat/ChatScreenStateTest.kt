@@ -1159,6 +1159,22 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `extra saved reasoning does not consume a later visible block`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
+        val live = ChatItem.Assistant("stream", listOf(Part.Text("before"), Part.Reasoning("B"), Part.Text("middle")), true)
+        val one = ChatItem.Assistant("a2", listOf(Part.Reasoning("A"), Part.Text("before")), false)
+        val two = ChatItem.Assistant("a3", listOf(Part.Reasoning("B"), Part.Text("middleafter")), false)
+        for (answers in listOf(listOf(one, two), listOf(one.copy(parts = one.parts + two.parts)))) {
+            val rows = displayedItems(ChatState(items = listOf(prompt) + answers,
+                observations = listOf(correction(prompt, live, "change"))))
+            val before = rows.takeWhile { it.key != "local:change" }.filterIsInstance<ChatItem.Assistant>()
+            assertThat(before.flatMap { it.parts }).containsExactly(Part.Reasoning("A"), Part.Text("before"),
+                Part.Reasoning("B"), Part.Text("middle")).inOrder()
+            assertThat((rows.last() as ChatItem.Assistant).parts).containsExactly(Part.Text("after"))
+        }
+    }
+
+    @Test
     fun `queued steer is a live correction not a queued prompt`() = runBlocking<Unit> {
         gateway.sessionAuthority = true
         gateway.busyMode = "steer"
