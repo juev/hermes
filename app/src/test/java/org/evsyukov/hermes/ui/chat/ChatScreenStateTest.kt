@@ -45,6 +45,8 @@ import org.evsyukov.hermes.chat.LiveServer
 import org.evsyukov.hermes.chat.closeWithOwnedJobs
 import org.evsyukov.hermes.chat.LocalAttachment
 import org.evsyukov.hermes.chat.Part
+import org.evsyukov.hermes.chat.transcriptOf
+import org.evsyukov.hermes.data.remote.ChatApi
 import org.evsyukov.hermes.data.remote.RpcException
 import org.evsyukov.hermes.data.remote.string
 import org.evsyukov.hermes.data.settings.Settings
@@ -1066,6 +1068,35 @@ class ChatScreenStateTest {
         val rows = displayedItems(state.copy(items = stored, storedHistory = stored))
         assertThat(rows.map { if (it is ChatItem.User) it.text else (it as ChatItem.Assistant).text })
             .containsExactly("first", "before", "middle", "change", "end").inOrder()
+        chat.close()
+    }
+
+    @Test
+    fun `redirect checkpoint from history is not a second user message`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.delta("before")
+        gateway.deliver()
+        chat.submitAndWait("change")
+        gateway.delta("after")
+        gateway.complete()
+        gateway.deliver()
+        val state = chat.state.value
+        val prompt = state.items.filterIsInstance<ChatItem.User>().single()
+        val redirect = ChatApi.message(buildJsonObject {
+            put("id", 3); put("role", "user"); put("content", "change")
+            put("api_content", "[Context from the interrupted assistant response]\n" +
+                "[This response was interrupted by a user correction.]\n\nVisible response before the interruption:\n\nbefore\n\nchange")
+        })
+        val stored = listOf(prompt.copy(key = "u1", rowId = 1L),
+            ChatItem.Assistant("a2", listOf(Part.Text("before")), false),
+            transcriptOf(listOf(redirect)).single(),
+            ChatItem.Assistant("a4", listOf(Part.Text("after")), false))
+        val rows = displayedItems(state.copy(items = stored, storedHistory = stored))
+        assertThat(rows.map { if (it is ChatItem.User) it.text else (it as ChatItem.Assistant).text })
+            .containsExactly("first", "before", "change", "after").inOrder()
+        assertThat((rows[2] as ChatItem.User).delivery).isEqualTo(Delivery.REDIRECTED)
         chat.close()
     }
 
