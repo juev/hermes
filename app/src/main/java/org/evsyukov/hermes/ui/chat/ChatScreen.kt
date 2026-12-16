@@ -173,17 +173,24 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
         val candidate = rows.getOrNull(echo) as? ChatItem.User
         val answers = stored.filterIsInstance<ChatItem.Assistant>()
         if (prompt >= 0 && candidate != null && candidate.steer && candidate.submissionId == null &&
-            candidate.text == user.text.trim() && point.matches(answers)) {
-            rows[echo] = candidate.copy(delivery = user.delivery)
+            user.delivery != Delivery.SENDING && candidate.text == user.text.trim() && point.matches(answers)) {
+            // One visual occurrence, not an identity proof: keep the local receipt and leave history intact.
+            rows[echo] = user
             continue
         }
         // A saved turn can span multiple assistant bubbles. Consume only the exact prefix already shown.
         var cut: CorrectionPoint = point
         var answer = live ?: answers.firstOrNull()
         if (live == null) for (next in answers.drop(1)) {
-            val previous = answer?.parts?.filterIsInstance<Part.Text>().orEmpty()
-            if (previous.isEmpty() || cut.prefix.size <= previous.size || cut.prefix.take(previous.size) != previous) break
-            cut = cut.copy(prefix = cut.prefix.drop(previous.size))
+            val previous = answer?.parts.orEmpty().filterIsInstance<Part.Text>().joinToString("") { it.text }
+            if (previous.isEmpty() || !cut.prefix.joinToString("") { it.text }.startsWith(previous)) break
+            var consumed = previous.length
+            val remaining = cut.prefix.mapNotNull { part ->
+                val rest = part.text.drop(consumed)
+                consumed = (consumed - part.text.length).coerceAtLeast(0)
+                if (rest.isEmpty()) null else part.copy(text = rest)
+            }
+            cut = cut.copy(prefix = remaining)
             answer = next
         }
         val target = answer ?: rows.firstOrNull {
@@ -210,7 +217,7 @@ private val inlineDeliveries = setOf(Delivery.SENDING, Delivery.REDIRECTED, Deli
 
 private fun CorrectionPoint.matches(answers: List<ChatItem.Assistant>): Boolean {
     val parts = answers.flatMap { it.parts }
-    return parts.filterIsInstance<Part.Text>().map { it.text } == prefix.map { it.text } &&
+    return parts.filterIsInstance<Part.Text>().joinToString("") { it.text } == prefix.joinToString("") { it.text } &&
         parts.filterIsInstance<Part.Tool>().map { it.run.id }.toSet() == tools
 }
 
