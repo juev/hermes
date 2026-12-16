@@ -206,7 +206,7 @@ class HermesHttp(
     }
 
     /** A client that never repeats a request on a connection failure: a lost answer stays unknown. */
-    private val onceClient by lazy { client.newBuilder().retryOnConnectionFailure(false).build() }
+    private val onceClient by lazy { client.newBuilder().retryOnConnectionFailure(false).followRedirects(false).build() }
 
     suspend fun getJson(path: String, query: Map<String, Any?> = emptyMap()): JsonElement = json {
         url(withQuery(path, query))
@@ -251,8 +251,8 @@ class HermesHttp(
      * A destructive control request: a lost answer is an unknown outcome, never a transport retry.
      * The 401 token refresh still applies — a refused request was not executed.
      */
-    suspend fun postJsonOnce(path: String, body: JsonElement = JsonObject(emptyMap())): JsonElement =
-        executeFor(null, transportRetry = false) { url(withQuery(path, emptyMap())).post(body.toBody()) }.consume { response ->
+    suspend fun postJsonOnce(path: String, body: JsonElement = JsonObject(emptyMap()), owner: WorkOwner? = null): JsonElement =
+        executeFor(owner, transportRetry = false) { url(withQuery(path, emptyMap())).post(body.toBody()) }.consume { response ->
             if (!response.isSuccessful) throw errorOf(response)
             val text = response.body.string()
             if (text.isBlank()) JsonObject(emptyMap()) else HermesJson.parseToJsonElement(text)

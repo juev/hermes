@@ -1,0 +1,3 @@
+name: hermes-profile-files
+version: 0.1.0
+description: "Edit the active user’s SOUL.md, MEMORY.md and USER.md from Android and sync tracked edits with Git."
