@@ -178,7 +178,7 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
             continue
         }
         // A saved turn can span multiple assistant bubbles. Consume only the exact prefix already shown.
-        var cut = point
+        var cut: CorrectionPoint = point
         var answer = live ?: answers.firstOrNull()
         if (live == null) for (next in answers.drop(1)) {
             val previous = answer?.parts?.filterIsInstance<Part.Text>().orEmpty()

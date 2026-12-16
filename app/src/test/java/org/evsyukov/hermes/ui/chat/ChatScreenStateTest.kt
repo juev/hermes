@@ -1047,6 +1047,29 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `a live text prefix spans multiple saved answer rows`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.delta("before")
+        gateway.delta("middle")
+        gateway.deliver()
+        chat.submitAndWait("change")
+        gateway.delta("end")
+        gateway.complete()
+        gateway.deliver()
+        val state = chat.state.value
+        val prompt = state.items.filterIsInstance<ChatItem.User>().single()
+        val stored = listOf(prompt.copy(key = "u1", rowId = 1L)) + listOf("before", "middle", "end").mapIndexed { i, text ->
+            ChatItem.Assistant("a${i + 2}", listOf(Part.Text(text)), false)
+        }
+        val rows = displayedItems(state.copy(items = stored, storedHistory = stored))
+        assertThat(rows.map { if (it is ChatItem.User) it.text else (it as ChatItem.Assistant).text })
+            .containsExactly("first", "before", "middle", "change", "end").inOrder()
+        chat.close()
+    }
+
+    @Test
     fun `queued steer is a live correction not a queued prompt`() = runBlocking<Unit> {
         gateway.sessionAuthority = true
         gateway.busyMode = "steer"
