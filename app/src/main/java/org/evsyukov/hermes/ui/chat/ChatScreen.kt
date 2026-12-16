@@ -173,16 +173,17 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
         val candidate = rows.getOrNull(echo) as? ChatItem.User
         val answers = stored.filterIsInstance<ChatItem.Assistant>()
         if (prompt >= 0 && candidate != null && candidate.steer && candidate.submissionId == null &&
-            user.delivery != Delivery.SENDING && candidate.text == user.text.trim() && point.matches(answers)) {
-            // One visual occurrence, not an identity proof: keep the local receipt and leave history intact.
-            rows[echo] = user
+            candidate.text == user.text.trim() && point.matches(answers)) {
+            // Keep the stored anchor for subsequent corrections, and the actual local delivery state.
+            rows[echo] = user.copy(key = candidate.key, rowId = candidate.rowId)
             continue
         }
         // A saved turn can span multiple assistant bubbles. Consume only the exact prefix already shown.
         var cut: CorrectionPoint = point
         var answer = live ?: answers.firstOrNull()
         if (live == null) for (next in answers.drop(1)) {
-            val previous = answer?.parts.orEmpty().filterIsInstance<Part.Text>().joinToString("") { it.text }
+            val parts = answer?.parts.orEmpty()
+            val previous = parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
             if (previous.isEmpty() || !cut.prefix.joinToString("") { it.text }.startsWith(previous)) break
             var consumed = previous.length
             val remaining = cut.prefix.mapNotNull { part ->
@@ -190,7 +191,7 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
                 consumed = (consumed - part.text.length).coerceAtLeast(0)
                 if (rest.isEmpty()) null else part.copy(text = rest)
             }
-            cut = cut.copy(prefix = remaining)
+            cut = cut.copy(prefix = remaining, reasoning = cut.reasoning.drop(parts.count { it is Part.Reasoning }))
             answer = next
         }
         val target = answer ?: rows.firstOrNull {
@@ -217,7 +218,9 @@ private val inlineDeliveries = setOf(Delivery.SENDING, Delivery.REDIRECTED, Deli
 
 private fun CorrectionPoint.matches(answers: List<ChatItem.Assistant>): Boolean {
     val parts = answers.flatMap { it.parts }
-    return parts.filterIsInstance<Part.Text>().joinToString("") { it.text } == prefix.joinToString("") { it.text } &&
+    // Hermes trims the checkpoint, not the streamed deltas.
+    val checkpoint = parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
+    return checkpoint.trim() == prefix.joinToString("") { it.text }.trim() &&
         parts.filterIsInstance<Part.Tool>().map { it.run.id }.toSet() == tools
 }
 
