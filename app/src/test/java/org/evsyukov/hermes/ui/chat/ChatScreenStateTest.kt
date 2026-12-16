@@ -39,11 +39,17 @@ import org.evsyukov.hermes.AppStrings
 import org.evsyukov.hermes.R
 import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.ChatItem
+import org.evsyukov.hermes.chat.ChatState
+import org.evsyukov.hermes.chat.LocalObservation
+import org.evsyukov.hermes.chat.correctionPoint
 import org.evsyukov.hermes.chat.Delivery
 import org.evsyukov.hermes.chat.LiveGateway
 import org.evsyukov.hermes.chat.LiveServer
 import org.evsyukov.hermes.chat.closeWithOwnedJobs
 import org.evsyukov.hermes.chat.LocalAttachment
+import org.evsyukov.hermes.chat.Part
+import org.evsyukov.hermes.chat.transcriptOf
+import org.evsyukov.hermes.data.remote.ChatApi
 import org.evsyukov.hermes.data.remote.RpcException
 import org.evsyukov.hermes.data.remote.string
 import org.evsyukov.hermes.data.settings.Settings
@@ -770,8 +776,11 @@ class ChatScreenStateTest {
     @Test
     fun `a lost legacy upload response cannot leak a picture into the next send`() = runBlocking<Unit> {
         val chat = runningChat(fromComposer = true)
+        // SENT can be visible while the first submit still holds the legacy staging lock.
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
         gateway.uploadFailure = java.io.IOException("upload reply lost")
         chat.submitAndWait("photo", listOf(LocalAttachment("photo.png", "image/png", byteArrayOf(1))))
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
         gateway.uploadFailure = null
         chat.submitAndWait("unrelated")
         assertThat(gateway.count("prompt.submit")).isEqualTo(1)
@@ -889,6 +898,280 @@ class ChatScreenStateTest {
         chat.submitAndWait("change")
         assertThat(gateway.calls.single { it.first == "session.redirect" }.second["execution_generation"]).isEqualTo(JsonPrimitive(9L))
         chat.close()
+    }
+
+    @Test
+    fun `two steers stay between the updates they separate`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "steer"
+        val chat = runningChat(fromComposer = true)
+        suspend fun steer(text: String) {
+            gateway.deliver()
+            gateway.correction = buildJsonObject {
+                put("status", "queued"); put("execution_generation", 7L); put("text", text)
+            }
+            chat.submitAndWait(text)
+        }
+        fun visible() = displayedItems(chat.state.value).flatMap { item ->
+            when (item) {
+                is ChatItem.User -> listOf(item.text)
+                is ChatItem.Assistant -> item.parts.filterIsInstance<Part.Text>().map { it.text }
+                else -> emptyList()
+            }
+        }.dropWhile { it != "first" }
+        gateway.event("message.interim", buildJsonObject { put("text", "progress") })
+        steer("one")
+        gateway.delta("middle")
+        steer("two")
+        gateway.delta("end")
+        gateway.deliver()
+        val expected = listOf("first", "progress", "one", "middle", "two", "end")
+        assertThat(visible()).containsExactlyElementsIn(expected).inOrder()
+        gateway.complete()
+        gateway.deliver()
+        assertThat(visible()).containsExactlyElementsIn(expected).inOrder()
+        assertThat(gateway.count("session.steer")).isEqualTo(2)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+        chat.close()
+    }
+
+    @Test
+    fun `redirects stay in the stored turn after refresh and reopen`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        gateway.connect()
+        val session = server.session(app, scope, db)
+        suspend fun open(): ChatController {
+            val chat = ChatController(session, gateway, scope, strings, "s1")
+            withTimeout(10_000) { while (chat.completedLoadCycles.get() == 0L) delay(5) }
+            return chat
+        }
+        val chat = open()
+        chat.submitAndWait("first")
+        val id = checkNotNull(gateway.calls.single { it.first == "prompt.submit" }.second.string("submission_id"))
+        gateway.start("first")
+        gateway.delta("before")
+        gateway.deliver()
+        chat.submitAndWait("change")
+        gateway.delta("after")
+        gateway.complete()
+        gateway.deliver()
+        server.messages = """{"session_id":"s1","profile":"synthetic","messages":[
+            {"id":1,"role":"user","content":"first","display_metadata":{"submission_id":"$id"}},
+            {"id":2,"role":"assistant","content":"before"},
+            {"id":3,"role":"user","display_kind":"steer","display_content":"change","content":"wrapped"},
+            {"id":4,"role":"assistant","content":"after"},
+            {"id":5,"role":"user","content":"change"},
+            {"id":6,"role":"assistant","content":"later"}]}"""
+        fun checkOrder(current: ChatController) {
+            val items = displayedItems(current.state.value)
+            assertThat(items.map { if (it is ChatItem.User) it.text else (it as ChatItem.Assistant).text })
+                .containsExactly("first", "before", "change", "after", "change", "later").inOrder()
+            assertThat((items[2] as ChatItem.User).delivery).isEqualTo(Delivery.REDIRECTED)
+            assertThat((items[4] as ChatItem.User).delivery).isEqualTo(Delivery.SENT)
+        }
+        chat.refreshHistory()
+        withTimeout(10_000) { chat.state.first { it.historyRefresh > 0 } }
+        checkOrder(chat)
+        chat.close()
+        val reopened = open()
+        checkOrder(reopened)
+        assertThat(gateway.count("session.redirect")).isEqualTo(1)
+        reopened.close()
+    }
+
+    @Test
+    fun `send boundary survives delayed delivery and late reasoning`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        gateway.delta("before")
+        gateway.deliver()
+        gateway.receipt = buildJsonObject { put("status", "redirected") }
+        var pending: List<ChatItem> = emptyList()
+        gateway.beforePrompt = {
+            gateway.delta("after")
+            gateway.deliver()
+            pending = displayedItems(chat.state.value).takeLast(3)
+        }
+        chat.submitAndWait("new direction")
+        assertThat((pending[1] as? ChatItem.User)?.delivery).isEqualTo(Delivery.SENDING)
+        gateway.event("reasoning.available", buildJsonObject { put("text", "late") })
+        gateway.deliver()
+        val rows = displayedItems(chat.state.value)
+        assertThat(rows.filterIsInstance<ChatItem.Assistant>().map { it.text }).containsExactly("before", "after").inOrder()
+        assertThat((rows[rows.lastIndex - 1] as ChatItem.User).delivery).isEqualTo(Delivery.REDIRECTED)
+        chat.close()
+    }
+
+    @Test
+    fun `a rewritten final and history without interim rows keep both corrections in place`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.event("message.interim", buildJsonObject { put("text", "progress") })
+        gateway.deliver()
+        chat.submitAndWait("one")
+        gateway.delta("draft")
+        gateway.deliver()
+        chat.submitAndWait("two")
+        gateway.event("message.complete", buildJsonObject { put("text", "replacement") })
+        gateway.deliver()
+        val state = chat.state.value
+        val prompt = state.items.filterIsInstance<ChatItem.User>().single()
+        val final = ChatItem.Assistant("a2", listOf(Part.Text("replacement")), false)
+        val stored = listOf(prompt.copy(key = "u1", rowId = 1L), final)
+        for (snapshot in listOf(state, state.copy(items = stored, storedHistory = stored))) {
+            val rows = displayedItems(snapshot)
+            assertThat(rows.flatMap { item -> when (item) {
+                is ChatItem.User -> listOf(item.text)
+                is ChatItem.Assistant -> item.parts.filterIsInstance<Part.Text>().map { it.text }
+                else -> emptyList()
+            } }).containsExactly("first", "progress", "one", "draft", "two", "replacement").inOrder()
+            assertThat(rows.map { it.key }).containsNoDuplicates()
+        }
+        chat.close()
+    }
+
+    @Test
+    fun `same steer text at a later boundary does not absorb a local correction`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.delta("before")
+        gateway.deliver()
+        chat.submitAndWait("again")
+        val state = chat.state.value
+        val prompt = state.items.filterIsInstance<ChatItem.User>().single()
+        val stored = listOf(
+            prompt.copy(key = "u1", rowId = 1L),
+            ChatItem.Assistant("a2", listOf(Part.Text("before")), false),
+            ChatItem.Assistant("a3", listOf(Part.Text("later")), false),
+            ChatItem.User("u4", "again", emptyList(), rowId = 4L, steer = true),
+            ChatItem.Assistant("a5", listOf(Part.Text("after")), false),
+        )
+        val rows = displayedItems(state.copy(items = stored, storedHistory = stored))
+        assertThat(rows.filterIsInstance<ChatItem.User>().map { it.delivery })
+            .containsExactly(Delivery.SENT, Delivery.REDIRECTED, Delivery.SENT).inOrder()
+        chat.close()
+    }
+
+    @Test
+    fun `a live text prefix spans multiple saved answer rows`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.delta("before")
+        gateway.delta("middle")
+        gateway.deliver()
+        chat.submitAndWait("change")
+        gateway.delta("end")
+        gateway.complete()
+        gateway.deliver()
+        val state = chat.state.value
+        val prompt = state.items.filterIsInstance<ChatItem.User>().single()
+        val stored = listOf(prompt.copy(key = "u1", rowId = 1L)) + listOf("before", "middle", "end").mapIndexed { i, text ->
+            ChatItem.Assistant("a${i + 2}", listOf(Part.Text(text)), false)
+        }
+        val rows = displayedItems(state.copy(items = stored, storedHistory = stored))
+        assertThat(rows.map { if (it is ChatItem.User) it.text else (it as ChatItem.Assistant).text })
+            .containsExactly("first", "before", "middle", "change", "end").inOrder()
+        chat.close()
+    }
+
+    @Test
+    fun `redirect checkpoint from history is not a second user message`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        val chat = runningChat(fromComposer = true)
+        gateway.delta("before")
+        gateway.deliver()
+        chat.submitAndWait("change")
+        gateway.delta("after")
+        gateway.complete()
+        gateway.deliver()
+        val state = chat.state.value
+        val prompt = state.items.filterIsInstance<ChatItem.User>().single()
+        val redirect = ChatApi.message(buildJsonObject {
+            put("id", 3); put("role", "user"); put("content", "change")
+            put("api_content", "[Context from the interrupted assistant response]\n" +
+                "[This response was interrupted by a user correction.]\n\nVisible response before the interruption:\n\nbefore\n\nchange")
+        })
+        val stored = listOf(prompt.copy(key = "u1", rowId = 1L),
+            ChatItem.Assistant("a2", listOf(Part.Text("before")), false),
+            transcriptOf(listOf(redirect)).single(),
+            ChatItem.Assistant("a4", listOf(Part.Text("after")), false))
+        val rows = displayedItems(state.copy(items = stored, storedHistory = stored))
+        assertThat(rows.map { if (it is ChatItem.User) it.text else (it as ChatItem.Assistant).text })
+            .containsExactly("first", "before", "change", "after").inOrder()
+        assertThat((rows[2] as ChatItem.User).delivery).isEqualTo(Delivery.REDIRECTED)
+        chat.close()
+    }
+
+    private fun correction(prompt: ChatItem.User, answer: ChatItem.Assistant, text: String, delivery: Delivery = Delivery.STEERED) =
+        LocalObservation(profile = "test", lineage = "test", session = "s1", generation = 1L, standalone = true,
+            items = listOf(ChatItem.User("local:$text", text, emptyList(), delivery = delivery, submissionId = text)),
+            point = correctionPoint(listOf(prompt, answer.copy(key = "stream", streaming = true))))
+
+    @Test
+    fun `saved reasoning after a correction stays below it`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
+        val before = ChatItem.Assistant("a2", listOf(Part.Reasoning("old"), Part.Text("before")), false)
+        val after = ChatItem.Assistant("a3", listOf(Part.Reasoning("new"), Part.Text("after")), false)
+        val rows = displayedItems(ChatState(items = listOf(prompt, before, after),
+            observations = listOf(correction(prompt, before, "one"))))
+        assertThat(rows.map { it.key }).containsExactly("u1", "a2", "local:one", "a3").inOrder()
+        assertThat((rows.last() as ChatItem.Assistant).parts).isEqualTo(after.parts)
+    }
+
+    @Test
+    fun `an echo before acknowledgement keeps one pending correction`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
+        val before = ChatItem.Assistant("a2", listOf(Part.Text("before")), false)
+        val echo = ChatItem.User("u3", "one", emptyList(), rowId = 3L, steer = true)
+        val rows = displayedItems(ChatState(items = listOf(prompt, before, echo),
+            observations = listOf(correction(prompt, before, "one", Delivery.SENDING))))
+        assertThat(rows).hasSize(3)
+        assertThat((rows.last() as ChatItem.User).delivery).isEqualTo(Delivery.SENDING)
+    }
+
+    @Test
+    fun `a resumed correction can anchor to the preceding stored steer`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
+        val before = ChatItem.Assistant("a2", listOf(Part.Text("before")), false)
+        val one = ChatItem.User("u3", "one", emptyList(), rowId = 3L, steer = true)
+        val middle = ChatItem.Assistant("a4", listOf(Part.Text("middle")), false)
+        val two = ChatItem.User("u5", "two", emptyList(), rowId = 5L, steer = true)
+        val rows = displayedItems(ChatState(items = listOf(prompt, before, one, middle, two),
+            observations = listOf(correction(prompt, before, "one"), correction(one, middle, "two"))))
+        assertThat(rows.filterIsInstance<ChatItem.User>().map { it.delivery })
+            .containsExactly(Delivery.SENT, Delivery.STEERED, Delivery.STEERED).inOrder()
+    }
+
+    @Test
+    fun `redirect checkpoint ignores outer whitespace trimmed by the server`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
+        val before = ChatItem.Assistant("a2", listOf(Part.Text("before")), false)
+        val live = before.copy(parts = listOf(Part.Text("before\n")))
+        val echo = ChatItem.User("u3", "one", emptyList(), rowId = 3L, steer = true)
+        val rows = displayedItems(ChatState(items = listOf(prompt, before, echo),
+            observations = listOf(correction(prompt, live, "one", Delivery.REDIRECTED))))
+        assertThat(rows).hasSize(3)
+        assertThat((rows.last() as ChatItem.User).delivery).isEqualTo(Delivery.REDIRECTED)
+    }
+
+    @Test
+    fun `extra saved reasoning does not consume a later visible block`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
+        val live = ChatItem.Assistant("stream", listOf(Part.Text("before"), Part.Reasoning("B"), Part.Text("middle")), true)
+        val one = ChatItem.Assistant("a2", listOf(Part.Reasoning("A"), Part.Text("before")), false)
+        val two = ChatItem.Assistant("a3", listOf(Part.Reasoning("B"), Part.Text("middleafter")), false)
+        for (answers in listOf(listOf(one, two), listOf(one.copy(parts = one.parts + two.parts)))) {
+            val rows = displayedItems(ChatState(items = listOf(prompt) + answers,
+                observations = listOf(correction(prompt, live, "change"))))
+            val before = rows.takeWhile { it.key != "local:change" }.filterIsInstance<ChatItem.Assistant>()
+            assertThat(before.flatMap { it.parts }).containsExactly(Part.Reasoning("A"), Part.Text("before"),
+                Part.Reasoning("B"), Part.Text("middle")).inOrder()
+            assertThat((rows.last() as ChatItem.Assistant).parts).containsExactly(Part.Text("after"))
+        }
     }
 
     @Test
