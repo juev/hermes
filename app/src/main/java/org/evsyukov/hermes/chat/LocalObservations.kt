@@ -20,7 +20,7 @@ data class CompletionProof(val origin: ReceiptOrigin, val userRow: Long, val fin
 @Serializable
 data class CorrectionPoint(
     val answer: String?, val prompt: String?, val prefix: List<Part.Text>,
-    val tools: Set<String>, val reasoning: List<Int>,
+    val tools: Set<String>, val reasoning: List<Int>, val trailingReasoning: Int = 0,
     val userRow: Long? = null, val finalRow: Long? = null,
 )
 
@@ -30,7 +30,8 @@ internal fun correctionPoint(items: List<ChatItem>): CorrectionPoint {
     val parts = answer?.parts.orEmpty()
     return CorrectionPoint(answer?.key, prompt?.submissionId ?: prompt?.key,
         parts.filterIsInstance<Part.Text>(), parts.filterIsInstance<Part.Tool>().mapTo(mutableSetOf()) { it.run.id },
-        parts.filterIsInstance<Part.Reasoning>().map { it.text.length }, prompt?.rowId)
+        parts.filterIsInstance<Part.Reasoning>().map { it.text.length },
+        parts.takeLastWhile { it !is Part.Text }.count { it is Part.Reasoning }, prompt?.rowId)
 }
 
 @Serializable

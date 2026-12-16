@@ -182,8 +182,7 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
         var cut: CorrectionPoint = point
         var answer = live ?: answers.firstOrNull()
         if (live == null) for (next in answers.drop(1)) {
-            val parts = answer?.parts.orEmpty()
-            val previous = parts.filterIsInstance<Part.Text>().joinToString("") { it.text }
+            val previous = answer?.parts.orEmpty().filterIsInstance<Part.Text>().joinToString("") { it.text }
             if (previous.isEmpty() || !cut.prefix.joinToString("") { it.text }.startsWith(previous)) break
             var consumed = previous.length
             val remaining = cut.prefix.mapNotNull { part ->
@@ -191,7 +190,7 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
                 consumed = (consumed - part.text.length).coerceAtLeast(0)
                 if (rest.isEmpty()) null else part.copy(text = rest)
             }
-            cut = cut.copy(prefix = remaining, reasoning = cut.reasoning.drop(parts.count { it is Part.Reasoning }))
+            cut = cut.copy(prefix = remaining)
             answer = next
         }
         val target = answer ?: rows.firstOrNull {
@@ -233,11 +232,14 @@ private fun MutableList<ChatItem>.addAnswer(answer: ChatItem.Assistant, points: 
         val before = mutableListOf<Part>()
         val after = mutableListOf<Part>()
         val prefix = ArrayDeque(point.prefix)
-        var reasoning = 0
+        // History can add reasoning before saved text. Only trailing blocks can span the cut.
+        val stored = answer.key != point.answer
+        var reasoning = if (stored) point.reasoning.size - point.trailingReasoning else 0
         for (part in parts) when (part) {
             is Part.Tool -> if (part.run.id in point.tools) before += part else after += part
             is Part.Reasoning -> {
-                val length = point.reasoning.getOrNull(reasoning++) ?: 0
+                val length = if (stored && prefix.isNotEmpty()) part.text.length
+                    else point.reasoning.getOrNull(reasoning++) ?: 0
                 if (length > 0) before += Part.Reasoning(part.text.take(length))
                 if (length < part.text.length) after += Part.Reasoning(part.text.drop(length))
             }
