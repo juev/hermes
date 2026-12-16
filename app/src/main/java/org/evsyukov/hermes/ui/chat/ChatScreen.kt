@@ -104,6 +104,7 @@ import kotlinx.coroutines.launch
 import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.ChatItem
 import org.evsyukov.hermes.chat.ChatState
+import org.evsyukov.hermes.chat.CorrectionPoint
 import org.evsyukov.hermes.chat.Delivery
 import org.evsyukov.hermes.chat.LocalAttachment
 import org.evsyukov.hermes.chat.Part
@@ -138,22 +139,89 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
             echo?.takeUnless { it.delivery == Delivery.SENT } ?: working[item.key] ?: item
         } + state.items.filterNot { it.key in storedKeys }
     }
-    // Mid-turn submissions are receipts, not part of the assistant stream being reduced.
-    val outgoing = state.observations.filter { it.standalone && !it.reconciled }.flatMap { it.items }
-    val displayedItems = if (outgoing.isEmpty() && state.pending.isEmpty()) transcript else {
-        val seen = transcript.filterIsInstance<ChatItem.User>().mapNotNullTo(HashSet()) { it.submissionId }
-        val extra = (outgoing + state.pending).filterIsInstance<ChatItem.User>().filter { row ->
-            row.submissionId?.let { seen.add(it) } == true
+    // Keep corrections out of the working stream: tool completions and the final text still
+    // update one answer. Only the screen splits it, at Send rather than at a delayed receipt.
+    val outgoing = state.observations.filter { it.standalone && !it.reconciled }
+    if (outgoing.isEmpty() && state.pending.isEmpty()) return transcript
+    val seen = transcript.filterIsInstance<ChatItem.User>().mapNotNullTo(HashSet()) { it.submissionId }
+    val pending = state.pending.associateBy { it.submissionId }
+    fun latest(user: ChatItem.User): ChatItem.User {
+        if (user.delivery != Delivery.QUEUED) return user
+        return pending[user.submissionId]?.let { user.copy(delivery = it.delivery) } ?: user
+    }
+    val rows = transcript.mapTo(mutableListOf()) { if (it is ChatItem.User) latest(it) else it }
+    val cuts = mutableMapOf<String, MutableList<Pair<CorrectionPoint, ChatItem.User>>>()
+    for (observation in outgoing) {
+        val user = observation.items.singleOrNull() as? ChatItem.User ?: continue
+        if (user.submissionId?.let(seen::add) != true) continue
+        val point = observation.point
+        if (point == null || user.delivery != Delivery.REDIRECTED && user.delivery != Delivery.STEERED) {
+            rows += latest(user)
+            continue
         }
-        // Keep local keys and attachments, but prefer the server's status to an older queue receipt.
-        val pending = state.pending.associateBy { it.submissionId }
-        (transcript + extra).map { item ->
-            if (item is ChatItem.User && item.delivery == Delivery.QUEUED) {
-                pending[item.submissionId]?.let { item.copy(delivery = it.delivery) } ?: item
-            } else item
+        val prompt = rows.indexOfFirst { row ->
+            row is ChatItem.User && (point.prompt != null && (row.submissionId == point.prompt || row.key == point.prompt) ||
+                point.userRow != null && row.rowId == point.userRow)
+        }
+        // A steer has no submission ID. Only pair a marked echo within this prompt, once.
+        if (prompt >= 0) {
+            val echo = (prompt + 1 until rows.size).firstOrNull { index ->
+                val row = rows[index] as? ChatItem.User
+                row != null && row.delivery != Delivery.REDIRECTED && row.delivery != Delivery.STEERED
+            }
+            val stored = echo?.let { rows[it] } as? ChatItem.User
+            if (echo != null && stored != null && stored.steer && stored.submissionId == null && stored.text == user.text.trim()) {
+                rows[echo] = stored.copy(delivery = user.delivery)
+                continue
+            }
+        }
+        val answer = rows.firstOrNull { it.key == point.answer } ?: rows.firstOrNull {
+            point.finalRow != null && it is ChatItem.Assistant && (it.key == "a${point.finalRow}" || point.finalRow in it.alternateRowIds)
+        } ?: rows.getOrNull(prompt + 1)?.takeIf { prompt >= 0 && it is ChatItem.Assistant }
+        if (answer != null) cuts.getOrPut(answer.key) { mutableListOf() } += point to user
+        else if (prompt >= 0) rows.add(prompt + 1, user) else rows += user
+    }
+    rows += state.pending.filter { it.submissionId?.let(seen::add) == true }
+    if (cuts.isEmpty()) return rows
+    return buildList {
+        for (row in rows) {
+            val points = cuts[row.key]
+            if (row !is ChatItem.Assistant || points == null) add(row)
+            else addAnswer(row, points)
         }
     }
-    return displayedItems
+}
+
+private fun MutableList<ChatItem>.addAnswer(answer: ChatItem.Assistant, points: List<Pair<CorrectionPoint, ChatItem.User>>) {
+    // Cut backwards so that earlier offsets still address the original parts.
+    val at = size
+    var parts = answer.parts
+    var key = answer.key
+    for ((point, user) in points.asReversed()) {
+        // Stored history can omit interim/tool parts. Never skip past its final answer.
+        val limit = if (answer.key == point.answer) parts.size else parts.indexOfLast { it is Part.Text && !it.interim }
+        val index = point.part.coerceIn(0, if (limit < 0) parts.size else limit)
+        val part = parts.getOrNull(index)
+        val text = when (part) {
+            is Part.Text -> part.text
+            is Part.Reasoning -> part.text
+            else -> null
+        }
+        var before = parts.take(index)
+        var after = parts.drop(index)
+        // A rewritten final is not necessarily an extension of a partial delta.
+        if (text != null && point.offset in 1..text.length && text.take(point.offset).hashCode() == point.prefixHash) {
+            fun slice(value: String) = if (part is Part.Text) part.copy(text = value) else Part.Reasoning(value)
+            before = before + slice(text.take(point.offset))
+            after = (if (text.length > point.offset) listOf(slice(text.drop(point.offset))) else emptyList()) + after.drop(1)
+        }
+        if (key == answer.key) add(at, answer.copy(parts = after, time = user.time ?: answer.time))
+        else if (after.isNotEmpty()) add(at, ChatItem.Assistant(key, after, false, time = user.time))
+        add(at, user)
+        parts = before
+        key = "before:${user.key}"
+    }
+    if (parts.isNotEmpty()) add(at, ChatItem.Assistant(key, parts, false, time = answer.time))
 }
 
 @Composable
@@ -226,7 +294,9 @@ fun ChatScreen(
     }
     val atBottom by remember(controller) { derivedStateOf { !listState.canScrollBackward } }
     // The rows are reversed with their day separators, so a separator stays above the messages of its day.
-    val displayedItems = displayedItems(state)
+    val displayedItems = remember(state.items, state.storedHistory, state.observations, state.pending) {
+        displayedItems(state)
+    }
     val reversed = remember(displayedItems, state.questions, state.subagents) {
         transcriptRows(displayedItems, questions = state.questions, subagents = state.subagents).asReversed()
     }
@@ -290,8 +360,8 @@ fun ChatScreen(
         openUrl = ::openUrl,
     )
     // A card stands under the answer whose tool opened it; one whose answer is not in the chat stands at the end.
-    val cardsOf = remember(state.items, state.connections) {
-        val owners = state.items.filterIsInstance<ChatItem.Assistant>().flatMap { item ->
+    val cardsOf = remember(displayedItems, state.connections) {
+        val owners = displayedItems.filterIsInstance<ChatItem.Assistant>().flatMap { item ->
             item.parts.filterIsInstance<Part.Tool>().map { it.run.id to item.key }
         }.toMap()
         state.connections.groupBy { owners[it.toolCallId] }
