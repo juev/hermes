@@ -377,6 +377,20 @@ parameters a client sends; the shapes were observed on v0.22.5 against the dashb
   empty line before the words — a redirect correction is stored as a plain row, and a `steer` row's
   `display_content` is extracted from under its marker but keeps that preamble. The chat strips the
   preamble and shows the words (`withoutGatewayOrigin` in `chat/Transcript.kt`), and sends those again.
+- For a `user` row without `display_kind`, Android also recognises a redirect when `api_content`
+  starts with these two lines, separated by a newline:
+
+  ```text
+  [Context from the interrupted assistant response]
+  [This response was interrupted by a user correction.]
+  ```
+
+  Use this marker only to match a correction for display. Show `display_content` or `content`,
+  never the checkpoint in `api_content`. Without a submission ID, match the same prompt, visible
+  answer boundary and correction text. This does not prove delivery or authorise a retry.
+  Observed on Dashboard v1.0.3 on 2026-12-16 in two untyped `user` rows returned by
+  `GET /api/sessions/{id}/messages`. See `ChatApi.message` and the redirect checkpoint test
+  in `ChatScreenStateTest` at `62c3ac29` (#235).
 - The events of a running turn, as the Android client reads them: `message.start` opens the answer,
   `message.delta {text}` and `message.interim {text, already_streamed}` grow it, `reasoning.delta
   {text}` and `reasoning.available {text}` carry the model's reasoning, `tool.start {tool_id, name,
