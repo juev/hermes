@@ -103,6 +103,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.ChatItem
+import org.evsyukov.hermes.chat.ChatState
 import org.evsyukov.hermes.chat.Delivery
 import org.evsyukov.hermes.chat.LocalAttachment
 import org.evsyukov.hermes.chat.Part
@@ -122,6 +123,38 @@ private val SUGGESTIONS = listOf(
     R.string.chat_suggestion_news,
     R.string.chat_suggestion_plan,
 )
+
+internal fun displayedItems(state: ChatState): List<ChatItem> {
+    val storedHistory = state.storedHistory
+    val transcript = if (storedHistory == null) state.items else {
+        val storedKeys = storedHistory.mapTo(HashSet()) { it.key }
+        val working = state.items.associateBy { it.key }
+        // A server echo can arrive before the completion receipt. Keep the local evidence intact.
+        val local = state.items.filterIsInstance<ChatItem.User>()
+            .filter { it.rowId == null && it.submissionId != null }.associateBy { it.submissionId }
+        storedHistory.map { item ->
+            val echo = if (item is ChatItem.User && item.submissionId != null) local[item.submissionId] else null
+            if (echo != null) storedKeys += echo.key
+            echo?.takeUnless { it.delivery == Delivery.SENT } ?: working[item.key] ?: item
+        } + state.items.filterNot { it.key in storedKeys }
+    }
+    // Mid-turn submissions are receipts, not part of the assistant stream being reduced.
+    val outgoing = state.observations.filter { it.standalone && !it.reconciled }.flatMap { it.items }
+    val displayedItems = if (outgoing.isEmpty() && state.pending.isEmpty()) transcript else {
+        val seen = transcript.filterIsInstance<ChatItem.User>().mapNotNullTo(HashSet()) { it.submissionId }
+        val extra = (outgoing + state.pending).filterIsInstance<ChatItem.User>().filter { row ->
+            row.submissionId?.let { seen.add(it) } == true
+        }
+        // Keep local keys and attachments, but prefer the server's status to an older queue receipt.
+        val pending = state.pending.associateBy { it.submissionId }
+        (transcript + extra).map { item ->
+            if (item is ChatItem.User && item.delivery == Delivery.QUEUED) {
+                pending[item.submissionId]?.let { item.copy(delivery = it.delivery) } ?: item
+            } else item
+        }
+    }
+    return displayedItems
+}
 
 @Composable
 fun ChatScreen(
@@ -193,34 +226,7 @@ fun ChatScreen(
     }
     val atBottom by remember(controller) { derivedStateOf { !listState.canScrollBackward } }
     // The rows are reversed with their day separators, so a separator stays above the messages of its day.
-    val storedHistory = state.storedHistory
-    val transcript = if (storedHistory == null) state.items else {
-        val storedKeys = storedHistory.mapTo(HashSet()) { it.key }
-        val working = state.items.associateBy { it.key }
-        // A server echo can arrive before the completion receipt. Keep the local evidence intact.
-        val local = state.items.filterIsInstance<ChatItem.User>()
-            .filter { it.rowId == null && it.submissionId != null }.associateBy { it.submissionId }
-        storedHistory.map { item ->
-            val echo = if (item is ChatItem.User && item.submissionId != null) local[item.submissionId] else null
-            if (echo != null) storedKeys += echo.key
-            echo?.takeUnless { it.delivery == Delivery.SENT } ?: working[item.key] ?: item
-        } + state.items.filterNot { it.key in storedKeys }
-    }
-    // Mid-turn submissions are receipts, not part of the assistant stream being reduced.
-    val outgoing = state.observations.filter { it.standalone && !it.reconciled }.flatMap { it.items }
-    val displayedItems = if (outgoing.isEmpty() && state.pending.isEmpty()) transcript else {
-        val seen = transcript.filterIsInstance<ChatItem.User>().mapNotNullTo(HashSet()) { it.submissionId }
-        val extra = (outgoing + state.pending).filterIsInstance<ChatItem.User>().filter { row ->
-            row.submissionId?.let { seen.add(it) } == true
-        }
-        // Keep local keys and attachments, but prefer the server's status to an older queue receipt.
-        val pending = state.pending.associateBy { it.submissionId }
-        (transcript + extra).map { item ->
-            if (item is ChatItem.User && item.delivery == Delivery.QUEUED) {
-                pending[item.submissionId]?.let { item.copy(delivery = it.delivery) } ?: item
-            } else item
-        }
-    }
+    val displayedItems = displayedItems(state)
     val reversed = remember(displayedItems, state.questions, state.subagents) {
         transcriptRows(displayedItems, questions = state.questions, subagents = state.subagents).asReversed()
     }

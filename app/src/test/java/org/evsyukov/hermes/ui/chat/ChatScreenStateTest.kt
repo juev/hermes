@@ -44,6 +44,7 @@ import org.evsyukov.hermes.chat.LiveGateway
 import org.evsyukov.hermes.chat.LiveServer
 import org.evsyukov.hermes.chat.closeWithOwnedJobs
 import org.evsyukov.hermes.chat.LocalAttachment
+import org.evsyukov.hermes.chat.Part
 import org.evsyukov.hermes.data.remote.RpcException
 import org.evsyukov.hermes.data.remote.string
 import org.evsyukov.hermes.data.settings.Settings
@@ -888,6 +889,41 @@ class ChatScreenStateTest {
         withTimeout(10_000) { while (chat.completedLoadCycles.get() == before) delay(5) }
         chat.submitAndWait("change")
         assertThat(gateway.calls.single { it.first == "session.redirect" }.second["execution_generation"]).isEqualTo(JsonPrimitive(9L))
+        chat.close()
+    }
+
+    @Test
+    fun `two steers stay between the updates they separate`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "steer"
+        val chat = runningChat(fromComposer = true)
+        suspend fun steer(text: String) {
+            gateway.deliver()
+            gateway.correction = buildJsonObject {
+                put("status", "queued"); put("execution_generation", 7L); put("text", text)
+            }
+            chat.submitAndWait(text)
+        }
+        fun visible() = displayedItems(chat.state.value).flatMap { item ->
+            when (item) {
+                is ChatItem.User -> listOf(item.text)
+                is ChatItem.Assistant -> item.parts.filterIsInstance<Part.Text>().map { it.text }
+                else -> emptyList()
+            }
+        }.dropWhile { it != "first" }
+        gateway.event("message.interim", buildJsonObject { put("text", "progress") })
+        steer("one")
+        gateway.delta("middle")
+        steer("two")
+        gateway.delta("end")
+        gateway.deliver()
+        val expected = listOf("first", "progress", "one", "middle", "two", "end")
+        assertThat(visible()).containsExactlyElementsIn(expected).inOrder()
+        gateway.complete()
+        gateway.deliver()
+        assertThat(visible()).containsExactlyElementsIn(expected).inOrder()
+        assertThat(gateway.count("session.steer")).isEqualTo(2)
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
         chat.close()
     }
 
