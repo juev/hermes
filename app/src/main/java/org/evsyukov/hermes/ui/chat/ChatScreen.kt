@@ -142,6 +142,7 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
     // Keep corrections out of the working stream: tool completions and the final text still
     // update one answer. Only the screen splits it, at Send rather than at a delayed receipt.
     val outgoing = state.observations.filter { it.standalone && !it.reconciled }
+        .sortedWith(compareBy({ it.created }, { it.keys.firstOrNull()?.substringAfterLast(':')?.toLongOrNull() }))
     if (outgoing.isEmpty() && state.pending.isEmpty()) return transcript
     val seen = transcript.filterIsInstance<ChatItem.User>().mapNotNullTo(HashSet()) { it.submissionId }
     val pending = state.pending.associateBy { it.submissionId }
@@ -155,7 +156,7 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
         val user = observation.items.singleOrNull() as? ChatItem.User ?: continue
         if (user.submissionId?.let(seen::add) != true) continue
         val point = observation.point
-        if (point == null || user.delivery != Delivery.REDIRECTED && user.delivery != Delivery.STEERED) {
+        if (point == null || user.delivery !in inlineDeliveries) {
             rows += latest(user)
             continue
         }
@@ -163,23 +164,36 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
             row is ChatItem.User && (point.prompt != null && (row.submissionId == point.prompt || row.key == point.prompt) ||
                 point.userRow != null && row.rowId == point.userRow)
         }
-        // A steer has no submission ID. Only pair a marked echo within this prompt, once.
-        if (prompt >= 0) {
-            val echo = (prompt + 1 until rows.size).firstOrNull { index ->
-                val row = rows[index] as? ChatItem.User
-                row != null && row.delivery != Delivery.REDIRECTED && row.delivery != Delivery.STEERED
-            }
-            val stored = echo?.let { rows[it] } as? ChatItem.User
-            if (echo != null && stored != null && stored.steer && stored.submissionId == null && stored.text == user.text.trim()) {
-                rows[echo] = stored.copy(delivery = user.delivery)
-                continue
-            }
+        val live = rows.firstOrNull { it.key == point.answer } as? ChatItem.Assistant
+        val stored = if (prompt < 0) emptyList() else rows.asSequence().drop(prompt + 1)
+            .takeWhile { it is ChatItem.Assistant || it is ChatItem.User && it.delivery in inlineDeliveries }
+            .toList()
+        // Unlike submissions, a steer has no ID. Require the same prompt and boundary, not just matching words.
+        val echo = prompt + 1 + stored.size
+        val candidate = rows.getOrNull(echo) as? ChatItem.User
+        val answers = stored.filterIsInstance<ChatItem.Assistant>()
+        if (prompt >= 0 && candidate != null && candidate.steer && candidate.submissionId == null &&
+            candidate.text == user.text.trim() && point.matches(answers)) {
+            rows[echo] = candidate.copy(delivery = user.delivery)
+            continue
         }
-        val answer = rows.firstOrNull { it.key == point.answer } ?: rows.firstOrNull {
+        // A saved turn can span multiple assistant bubbles. Consume only the exact prefix already shown.
+        var cut = point
+        var answer = live ?: answers.firstOrNull()
+        if (live == null) for (next in answers.drop(1)) {
+            val previous = answer?.parts?.filterIsInstance<Part.Text>().orEmpty()
+            if (previous.isEmpty() || cut.prefix.size <= previous.size || cut.prefix.take(previous.size) != previous) break
+            cut = cut.copy(prefix = cut.prefix.drop(previous.size))
+            answer = next
+        }
+        val target = answer ?: rows.firstOrNull {
             point.finalRow != null && it is ChatItem.Assistant && (it.key == "a${point.finalRow}" || point.finalRow in it.alternateRowIds)
-        } ?: rows.getOrNull(prompt + 1)?.takeIf { prompt >= 0 && it is ChatItem.Assistant }
-        if (answer != null) cuts.getOrPut(answer.key) { mutableListOf() } += point to user
-        else if (prompt >= 0) rows.add(prompt + 1, user) else rows += user
+        }
+        when {
+            target != null -> cuts.getOrPut(target.key) { mutableListOf() } += cut to user
+            prompt >= 0 -> rows.add(echo, user)
+            else -> rows += user
+        }
     }
     rows += state.pending.filter { it.submissionId?.let(seen::add) == true }
     if (cuts.isEmpty()) return rows
@@ -192,29 +206,43 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
     }
 }
 
+private val inlineDeliveries = setOf(Delivery.SENDING, Delivery.REDIRECTED, Delivery.STEERED)
+
+private fun CorrectionPoint.matches(answers: List<ChatItem.Assistant>): Boolean {
+    val parts = answers.flatMap { it.parts }
+    return parts.filterIsInstance<Part.Text>().map { it.text } == prefix.map { it.text } &&
+        parts.filterIsInstance<Part.Tool>().map { it.run.id }.toSet() == tools
+}
+
 private fun MutableList<ChatItem>.addAnswer(answer: ChatItem.Assistant, points: List<Pair<CorrectionPoint, ChatItem.User>>) {
-    // Cut backwards so that earlier offsets still address the original parts.
+    // Peel off continuations backwards. Only the tail owns streaming, errors and retry.
     val at = size
     var parts = answer.parts
     var key = answer.key
     for ((point, user) in points.asReversed()) {
-        // Stored history can omit interim/tool parts. Never skip past its final answer.
-        val limit = if (answer.key == point.answer) parts.size else parts.indexOfLast { it is Part.Text && !it.interim }
-        val index = point.part.coerceIn(0, if (limit < 0) parts.size else limit)
-        val part = parts.getOrNull(index)
-        val text = when (part) {
-            is Part.Text -> part.text
-            is Part.Reasoning -> part.text
-            else -> null
+        val before = mutableListOf<Part>()
+        val after = mutableListOf<Part>()
+        val prefix = ArrayDeque(point.prefix)
+        var reasoning = 0
+        for (part in parts) when (part) {
+            is Part.Tool -> if (part.run.id in point.tools) before += part else after += part
+            is Part.Reasoning -> {
+                val length = point.reasoning.getOrNull(reasoning++) ?: 0
+                if (length > 0) before += Part.Reasoning(part.text.take(length))
+                if (length < part.text.length) after += Part.Reasoning(part.text.drop(length))
+            }
+            is Part.Text -> {
+                // Final rendering may replace the draft, and stored history can omit interim text.
+                val index = prefix.indexOfFirst { part.text.startsWith(it.text) }
+                if (index < 0) after += part else {
+                    repeat(index) { before += prefix.removeFirst() }
+                    val shown = prefix.removeFirst()
+                    before += shown
+                    if (part.text.length > shown.text.length) after += part.copy(text = part.text.drop(shown.text.length))
+                }
+            }
         }
-        var before = parts.take(index)
-        var after = parts.drop(index)
-        // A rewritten final is not necessarily an extension of a partial delta.
-        if (text != null && point.offset in 1..text.length && text.take(point.offset).hashCode() == point.prefixHash) {
-            fun slice(value: String) = if (part is Part.Text) part.copy(text = value) else Part.Reasoning(value)
-            before = before + slice(text.take(point.offset))
-            after = (if (text.length > point.offset) listOf(slice(text.drop(point.offset))) else emptyList()) + after.drop(1)
-        }
+        before += prefix
         if (key == answer.key) add(at, answer.copy(parts = after, time = user.time ?: answer.time))
         else if (after.isNotEmpty()) add(at, ChatItem.Assistant(key, after, false, time = user.time))
         add(at, user)

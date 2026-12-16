@@ -16,10 +16,11 @@ data class SubmitBinding(val key: String, val origin: ReceiptOrigin, val sent: S
 @Serializable
 data class CompletionProof(val origin: ReceiptOrigin, val userRow: Long, val finalRow: Long?, val rows: List<Long>, val text: String?, val valid: Boolean, val admissionId: String? = null)
 
-/** A display boundary, never evidence that the server admitted a prompt. */
+/** Save visible text across final rewrites, but don't copy tool output or reasoning into receipts. */
 @Serializable
 data class CorrectionPoint(
-    val answer: String?, val prompt: String?, val part: Int, val offset: Int, val prefixHash: Int,
+    val answer: String?, val prompt: String?, val prefix: List<Part.Text>,
+    val tools: Set<String>, val reasoning: List<Int>,
     val userRow: Long? = null, val finalRow: Long? = null,
 )
 
@@ -27,13 +28,9 @@ internal fun correctionPoint(items: List<ChatItem>): CorrectionPoint {
     val prompt = items.lastOrNull { it is ChatItem.User } as? ChatItem.User
     val answer = (items.lastOrNull() as? ChatItem.Assistant)?.takeIf { it.streaming }
     val parts = answer?.parts.orEmpty()
-    val tail = when (val last = parts.lastOrNull()) {
-        is Part.Text -> last.text.takeUnless { last.interim }
-        is Part.Reasoning -> last.text
-        else -> null
-    }
     return CorrectionPoint(answer?.key, prompt?.submissionId ?: prompt?.key,
-        if (tail == null) parts.size else parts.lastIndex, tail?.length ?: 0, tail.hashCode(), prompt?.rowId)
+        parts.filterIsInstance<Part.Text>(), parts.filterIsInstance<Part.Tool>().mapTo(mutableSetOf()) { it.run.id },
+        parts.filterIsInstance<Part.Reasoning>().map { it.text.length }, prompt?.rowId)
 }
 
 @Serializable
