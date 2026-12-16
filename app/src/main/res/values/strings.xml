@@ -140,6 +140,7 @@
     <string name="profile_hint">Save each section separately. Only changed entries are sent. Start a new chat to use the changes.</string>
     <string name="profile_entry">%1$s · Entry %2$d</string>
     <string name="profile_empty">No entries available to edit.</string>
+    <string name="profile_bom">Remove the invisible byte order mark at the start of the entry.</string>
     <string name="profile_invalid">Keep each entry nonempty and unique. Do not put § on a line by itself.</string>
     <string name="profile_partial">Only some edits were confirmed. Copy the remaining drafts before refreshing.</string>
     <string name="profile_save">Save %1$s</string>

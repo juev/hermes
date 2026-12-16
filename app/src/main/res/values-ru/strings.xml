@@ -142,6 +142,7 @@
     <string name="profile_hint">Сохраняйте каждый раздел отдельно. Отправляются только изменённые записи. Чтобы применить правки, начните новый чат.</string>
     <string name="profile_entry">%1$s · Запись %2$d</string>
     <string name="profile_empty">Нет доступных записей для редактирования.</string>
+    <string name="profile_bom">Уберите невидимую метку порядка байтов (BOM) в начале записи.</string>
     <string name="profile_invalid">Записи не должны быть пустыми или повторяться. Не ставьте § на отдельной строке.</string>
     <string name="profile_partial">Сохранение подтверждено только для части правок. Скопируйте оставшиеся черновики перед обновлением.</string>
     <string name="profile_save">Сохранить %1$s</string>

@@ -46,6 +46,8 @@ private class Entry(text: String) {
     var draft by mutableStateOf(text)
     val dirty get() = draft != original
     val normalized get() = draft.replace("\r\n", "\n").replace('\r', '\n')
+    // Python str.strip also treats NEXT LINE as whitespace.
+    val memoryText get() = normalized.trim { it.isWhitespace() || it == '\u0085' }
 }
 
 private class Document(val name: String, val label: Int, val source: String? = null) {
@@ -82,9 +84,14 @@ private class Document(val name: String, val label: Int, val source: String? = n
                 entry.original = text
                 entry.draft = text
             } else {
-                val edits = changed.associate { it.original to it.normalized.trim() }
+                val edits = changed.associate { it.original to it.memoryText }
+                // The server reads UTF-8 with BOM stripping, which can erase the first entry.
+                if (edits.values.any { it.startsWith('\uFEFF') }) {
+                    status = R.string.profile_bom
+                    return
+                }
                 if (edits.values.any { it.isEmpty() || it.lineSequence().any { line -> line == "§" } } ||
-                    entries.map { it.normalized.trim() }.distinct().size != entries.size) {
+                    entries.map { it.memoryText }.distinct().size != entries.size) {
                     status = R.string.profile_invalid
                     return
                 }
