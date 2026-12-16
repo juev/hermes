@@ -513,7 +513,10 @@ class ChatApi(
                 )
             }.orEmpty()
             val role = obj.string("role") ?: "assistant"
-            val kind = obj.string("display_kind")
+            // Redirects carry the checkpoint in model-only text, not in display_kind.
+            val kind = obj.string("display_kind") ?: if (role == "user" &&
+                obj.string("api_content")?.startsWith("[Context from the interrupted assistant response]\n" +
+                    "[This response was interrupted by a user correction.]") == true) STEER else null
             // A user row of another kind is what the server told the model on its own: a finished
             // background process, results of subagents, a notice. The user did not write it.
             val toModel = role == "user" && kind != null && kind != STEER
