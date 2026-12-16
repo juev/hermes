@@ -928,6 +928,51 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `redirects stay in the stored turn after refresh and reopen`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.busyMode = "interrupt"
+        gateway.connect()
+        val session = server.session(app, scope, db)
+        suspend fun open(): ChatController {
+            val chat = ChatController(session, gateway, scope, strings, "s1")
+            withTimeout(10_000) { while (chat.completedLoadCycles.get() == 0L) delay(5) }
+            return chat
+        }
+        val chat = open()
+        chat.submitAndWait("first")
+        val id = checkNotNull(gateway.calls.single { it.first == "prompt.submit" }.second.string("submission_id"))
+        gateway.start("first")
+        gateway.delta("before")
+        gateway.deliver()
+        chat.submitAndWait("change")
+        gateway.delta("after")
+        gateway.complete()
+        gateway.deliver()
+        server.messages = """{"session_id":"s1","profile":"synthetic","messages":[
+            {"id":1,"role":"user","content":"first","display_metadata":{"submission_id":"$id"}},
+            {"id":2,"role":"assistant","content":"before"},
+            {"id":3,"role":"user","display_kind":"steer","display_content":"change","content":"wrapped"},
+            {"id":4,"role":"assistant","content":"after"},
+            {"id":5,"role":"user","content":"change"},
+            {"id":6,"role":"assistant","content":"later"}]}"""
+        fun checkOrder(current: ChatController) {
+            val items = displayedItems(current.state.value)
+            assertThat(items.map { if (it is ChatItem.User) it.text else (it as ChatItem.Assistant).text })
+                .containsExactly("first", "before", "change", "after", "change", "later").inOrder()
+            assertThat((items[2] as ChatItem.User).delivery).isEqualTo(Delivery.REDIRECTED)
+            assertThat((items[4] as ChatItem.User).delivery).isEqualTo(Delivery.SENT)
+        }
+        chat.refreshHistory()
+        withTimeout(10_000) { chat.state.first { it.historyRefresh > 0 } }
+        checkOrder(chat)
+        chat.close()
+        val reopened = open()
+        checkOrder(reopened)
+        assertThat(gateway.count("session.redirect")).isEqualTo(1)
+        reopened.close()
+    }
+
+    @Test
     fun `queued steer is a live correction not a queued prompt`() = runBlocking<Unit> {
         gateway.sessionAuthority = true
         gateway.busyMode = "steer"
