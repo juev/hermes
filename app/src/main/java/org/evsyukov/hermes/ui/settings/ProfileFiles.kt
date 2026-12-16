@@ -26,8 +26,8 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import org.evsyukov.hermes.R
 import org.evsyukov.hermes.data.remote.HermesException
@@ -38,10 +38,14 @@ import org.evsyukov.hermes.ui.admin.AdminScaffold
 import org.evsyukov.hermes.ui.admin.ConfirmDialog
 import org.evsyukov.hermes.ui.theme.ChatTheme
 
+private fun loadFailure(e: Exception) =
+    if ((e as? HermesException)?.status == 404) R.string.profile_unsupported else R.string.profile_load_failed
+
 private class Entry(text: String) {
     var original by mutableStateOf(text)
     var draft by mutableStateOf(text)
     val dirty get() = draft != original
+    val normalized get() = draft.replace("\r\n", "\n").replace('\r', '\n')
 }
 
 private class Document(val name: String, val label: Int, val source: String? = null) {
@@ -59,7 +63,7 @@ private class Document(val name: String, val label: Int, val source: String? = n
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            status = if ((e as? HermesException)?.status == 404) R.string.profile_unsupported else R.string.profile_load_failed
+            status = loadFailure(e)
         }
     }
 
@@ -73,13 +77,14 @@ private class Document(val name: String, val label: Int, val source: String? = n
             if (api.current() != profile) throw HermesException(409, "Profile changed")
             if (source == null) {
                 val entry = entries.single()
-                val text = entry.draft
-                api.saveSoul(profile, entry.original, text)
+                val text = entry.normalized
+                if (text != entry.original) api.saveSoul(profile, entry.original, text)
                 entry.original = text
+                entry.draft = text
             } else {
-                val edits = changed.associate { it.original to it.draft.trim() }
-                if (edits.values.any { it.isEmpty() || "\n§\n" in it.replace("\r\n", "\n") } ||
-                    entries.map { it.draft.trim() }.distinct().size != entries.size) {
+                val edits = changed.associate { it.original to it.normalized.trim() }
+                if (edits.values.any { it.isEmpty() || it.lineSequence().any { line -> line == "§" } } ||
+                    entries.map { it.normalized.trim() }.distinct().size != entries.size) {
                     status = R.string.profile_invalid
                     return
                 }
@@ -130,7 +135,7 @@ internal fun ProfileFiles(session: ServerSession, owner: WorkOwner, onBack: () -
                 for (file in files) launch {
                     file.load {
                         val source = file.source
-                        if (source == null) listOf(api.soul(profile))
+                        if (source == null) listOfNotNull(api.soul(profile))
                         else api.entries(profile, source, graph.await()[source].orEmpty())
                     }
                 }
@@ -138,7 +143,7 @@ internal fun ProfileFiles(session: ServerSession, owner: WorkOwner, onBack: () -
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            files.forEach { it.status = R.string.profile_unsupported }
+            files.forEach { it.status = loadFailure(e) }
         } finally {
             loading = false
         }

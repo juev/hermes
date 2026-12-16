@@ -20,7 +20,14 @@ internal class ProfileDocuments(private val http: HermesHttp, private val owner:
         require(it != "custom" && it.matches(Regex("[a-z0-9][a-z0-9_-]{0,63}")))
     }
 
-    suspend fun soul(profile: String) = http.getJson(owner, "api/profiles/$profile/soul").jsonObject.field("content")
+    suspend fun soul(profile: String): String? {
+        val response = http.getJson(owner, "api/profiles/$profile/soul").jsonObject
+        return when (response["exists"]) {
+            JsonPrimitive(true) -> response.field("content")
+            JsonPrimitive(false) -> null
+            else -> error("Missing SOUL file status")
+        }
+    }
 
     suspend fun graph(profile: String) = http.getJson(owner, "api/learning/graph", mapOf("profile" to profile))
         .jsonObject.getValue("nodes").jsonArray.map { it.jsonObject }.filter { it.field("kind") == "memory" }
