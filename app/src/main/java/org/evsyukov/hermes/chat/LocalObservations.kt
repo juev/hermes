@@ -15,6 +15,25 @@ data class ObservedFrame(val origin: ReceiptOrigin, val type: String, val payloa
 data class SubmitBinding(val key: String, val origin: ReceiptOrigin, val sent: String, val userRow: Long?, val admissible: Boolean, val admissionId: String? = null)
 @Serializable
 data class CompletionProof(val origin: ReceiptOrigin, val userRow: Long, val finalRow: Long?, val rows: List<Long>, val text: String?, val valid: Boolean, val admissionId: String? = null)
+
+/** Save visible text across final rewrites, but don't copy tool output or reasoning into receipts. */
+@Serializable
+data class CorrectionPoint(
+    val answer: String?, val prompt: String?, val prefix: List<Part.Text>,
+    val tools: Set<String>, val reasoning: List<Int>, val trailingReasoning: Int = 0,
+    val userRow: Long? = null, val finalRow: Long? = null,
+)
+
+internal fun correctionPoint(items: List<ChatItem>): CorrectionPoint {
+    val prompt = items.lastOrNull { it is ChatItem.User } as? ChatItem.User
+    val answer = (items.lastOrNull() as? ChatItem.Assistant)?.takeIf { it.streaming }
+    val parts = answer?.parts.orEmpty()
+    return CorrectionPoint(answer?.key, prompt?.submissionId ?: prompt?.key,
+        parts.filterIsInstance<Part.Text>(), parts.filterIsInstance<Part.Tool>().mapTo(mutableSetOf()) { it.run.id },
+        parts.filterIsInstance<Part.Reasoning>().map { it.text.length },
+        parts.takeLastWhile { it !is Part.Text }.count { it is Part.Reasoning }, prompt?.rowId)
+}
+
 @Serializable
 data class LocalObservation(
     val id: String = UUID.randomUUID().toString(),
@@ -34,6 +53,7 @@ data class LocalObservation(
     val proofs: List<CompletionProof> = emptyList(),
     val completed: Boolean = false,
     val standalone: Boolean = false,
+    val point: CorrectionPoint? = null,
     val error: String? = null,
     val reconciled: Boolean = false,
     val collapsed: Boolean? = null,
@@ -55,11 +75,11 @@ internal class ObservationBook {
         saved.forEach { old -> val index = groups.indexOfFirst { it.id == old.id }; if (old.id != active && index >= 0 && groups[index].revision <= old.revision) groups[index] = old }
     }
     @Synchronized fun snapshot(): List<LocalObservation> = groups.toList()
-    @Synchronized fun begin(profile: String, lineage: String, session: String, generation: Long, user: ChatItem.User, files: List<ObservationFile>, standalone: Boolean = false): String {
+    @Synchronized fun begin(profile: String, lineage: String, session: String, generation: Long, user: ChatItem.User, files: List<ObservationFile>, point: CorrectionPoint? = null): String {
         // A mid-turn submission must not claim the already streaming answer.
-        if (standalone) {
+        if (point != null) {
             val copy = LocalObservation(profile = profile, lineage = lineage, session = session, generation = generation,
-                keys = listOf(user.key), items = listOf(user), files = files, completed = true, standalone = true)
+                keys = listOf(user.key), items = listOf(user), files = files, completed = true, standalone = true, point = point)
             groups += copy
             return copy.id
         }
@@ -120,7 +140,11 @@ internal class ObservationBook {
             // This is an observation of the actual local transcript, not attribution of a foreign
             // completion to a send. Only exact ACK/receipt provenance can later retire this copy.
             val items = if (start >= 0 && (group.id == active || !group.completed)) working.drop(start) else group.items
-            replace(group.copy(items = items, completed = true, error = if (group.id == active || !group.completed) error else group.error, proofs = (group.proofs + pending).distinct()))
+            val point = group.point
+            val settled = if (point?.answer != null && point.answer == working.lastOrNull()?.key && receipt?.valid == true) {
+                point.copy(userRow = receipt.userRow, finalRow = receipt.finalRow)
+            } else point
+            replace(group.copy(items = items, point = settled, completed = true, error = if (group.id == active || !group.completed) error else group.error, proofs = (group.proofs + pending).distinct()))
         }
     }
     @Synchronized fun refreshItems(working: List<ChatItem>) {

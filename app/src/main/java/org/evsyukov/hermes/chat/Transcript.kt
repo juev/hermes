@@ -81,13 +81,14 @@ sealed interface ChatItem {
         val delivery: Delivery = Delivery.SENT,
         override val time: Double? = null,
         val submissionId: String? = null,
+        val steer: Boolean = false,
     ) : ChatItem {
         /**
          * The message as it goes again under [key]: regenerate sends what the server got, with the
          * skills it invoked; an edit sends the [replacement] alone.
          */
         fun rewritten(replacement: String?, key: String): User =
-            if (replacement == null) copy(key = key, submissionId = null)
+            if (replacement == null) copy(key = key, submissionId = null, steer = false)
             else copy(key = key, text = replacement, sent = replacement, invocation = null, quote = null, submissionId = null)
     }
 
@@ -319,7 +320,7 @@ fun transcriptOf(messages: List<StoredMessage>): List<ChatItem> {
                 val (text, attachments) = splitUserText(written)
                 items += ChatItem.User(
                     "u${m.rowId}", text, attachments + m.images.map { Attachment(it, "image", true) }, m.rowId,
-                    quote = quote, invocation = invocation?.first, sent = body, time = time, submissionId = m.submissionId,
+                    quote = quote, invocation = invocation?.first, sent = body, time = time, submissionId = m.submissionId, steer = m.displayKind == "steer",
                 )
             }
             "assistant" -> {

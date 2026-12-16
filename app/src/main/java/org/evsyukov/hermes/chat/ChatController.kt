@@ -1787,7 +1787,8 @@ class ChatController(
             if (!standalone) edit { it.copy(items = it.items + localUser, running = true, error = null) }
             observationBook.active?.let { id -> observationWrites[id]?.let { if (!session.observations.valid(it.ticket, _state.value.storedId.orEmpty())) observationBook.sealActive() } }
             val observationId = observationBook.begin(origin.owner.profileId, session.observationServer, _state.value.storedId.orEmpty(), origin.owner.generation, localUser,
-                attachments.map { ObservationFile(it.name, it.mime, Base64.getEncoder().encodeToString(it.bytes), key) }, standalone)
+                attachments.map { ObservationFile(it.name, it.mime, Base64.getEncoder().encodeToString(it.bytes), key) },
+                if (standalone) correctionPoint(current.items) else null)
             observationWrites.getOrPut(observationId) { ObservationWrite(origin.owner, checkNotNull(origin.observationTicket)) }
             stageObservations()
             edit { it.copy(observations = observationBook.snapshot(), currentObservationId = if (standalone) it.currentObservationId else observationId, error = null) }
