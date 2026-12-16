@@ -773,8 +773,11 @@ class ChatScreenStateTest {
     @Test
     fun `a lost legacy upload response cannot leak a picture into the next send`() = runBlocking<Unit> {
         val chat = runningChat(fromComposer = true)
+        // SENT can be visible while the first submit still holds the legacy staging lock.
+        withTimeout(5_000) { checkNotNull(chat.submitCompletion).join() }
         gateway.uploadFailure = java.io.IOException("upload reply lost")
         chat.submitAndWait("photo", listOf(LocalAttachment("photo.png", "image/png", byteArrayOf(1))))
+        assertThat(gateway.count("image.attach_bytes")).isEqualTo(1)
         gateway.uploadFailure = null
         chat.submitAndWait("unrelated")
         assertThat(gateway.count("prompt.submit")).isEqualTo(1)
