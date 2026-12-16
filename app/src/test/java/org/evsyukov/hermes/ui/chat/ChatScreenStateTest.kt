@@ -1147,6 +1147,18 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `redirect checkpoint ignores outer whitespace trimmed by the server`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
+        val before = ChatItem.Assistant("a2", listOf(Part.Text("before")), false)
+        val live = before.copy(parts = listOf(Part.Text("before\n")))
+        val echo = ChatItem.User("u3", "one", emptyList(), rowId = 3L, steer = true)
+        val rows = displayedItems(ChatState(items = listOf(prompt, before, echo),
+            observations = listOf(correction(prompt, live, "one", Delivery.REDIRECTED))))
+        assertThat(rows).hasSize(3)
+        assertThat((rows.last() as ChatItem.User).delivery).isEqualTo(Delivery.REDIRECTED)
+    }
+
+    @Test
     fun `queued steer is a live correction not a queued prompt`() = runBlocking<Unit> {
         gateway.sessionAuthority = true
         gateway.busyMode = "steer"
