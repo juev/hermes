@@ -79,6 +79,18 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onLicenses: () -
 
     fun change(update: (Settings) -> Settings) = scope.launch { container.settings.update(update) }
 
+    val servers by container.servers.state.collectAsStateWithLifecycle()
+    val connection by container.connection.collectAsStateWithLifecycle()
+    val owners by container.lifetime.owners.collectAsStateWithLifecycle()
+    val session = connection?.session?.takeIf { it.profile == servers.active }
+    val owner = session?.let { owners[it.profile.id] }
+    val account = session?.let { servers.tokens[it.profile.id] }
+    var editing by remember(session, owner, account?.provider, account?.userId) { mutableStateOf(false) }
+    if (editing && session != null && owner != null) {
+        ProfileFiles(session, owner) { editing = false }
+        return
+    }
+
     AdminScaffold(stringResource(R.string.common_settings), onBack) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
             SectionTitle(stringResource(R.string.settings_appearance))
@@ -97,6 +109,11 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onLicenses: () -
             Toggle(stringResource(R.string.settings_pull), stringResource(R.string.settings_pull_hint), settings.pullForNewChat) { v -> change { it.copy(pullForNewChat = v) } }
             Toggle(stringResource(R.string.settings_reasoning), stringResource(R.string.settings_reasoning_hint), settings.showReasoning) { v -> change { it.copy(showReasoning = v) } }
             Toggle(stringResource(R.string.settings_haptics), null, settings.haptics) { v -> change { it.copy(haptics = v) } }
+
+            if (owner != null) {
+                SectionTitle(stringResource(R.string.settings_agent))
+                ClickRow(stringResource(R.string.profile_files), stringResource(R.string.profile_names), onClick = { editing = true })
+            }
 
             SectionTitle(stringResource(R.string.settings_background))
             Text(
@@ -154,7 +171,6 @@ fun SettingsScreen(container: AppContainer, onBack: () -> Unit, onLicenses: () -
             }
 
             SectionTitle(stringResource(R.string.settings_session))
-            val servers by container.servers.state.collectAsStateWithLifecycle()
             val tokens = servers.active?.let { servers.tokens[it.id] }
             Text(
                 when {

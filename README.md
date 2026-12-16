@@ -49,6 +49,13 @@ drawer, a new chat from the pencil button or by pulling the chat up past its las
   says that the agent waits and leads to it. After a reconnect the chat shows again the questions the
   server still waits on, once each, closes those it no longer does, and never opens again one the server
   has ended.
+- **Settings → Agent → Instructions and memory** edits the current dashboard profile using
+  the built-in Profiles and Learning APIs. Save `SOUL.md` as a document, or edit existing
+  `MEMORY.md` and `USER.md` entries. Each Save sends only changes in that section. Memory
+  edits are separate requests: if one fails, earlier saves stand and remaining drafts stay
+  open. Copy drafts before refreshing or switching profiles. The app rechecks SOUL before
+  writing, but the server has no conditional write, so avoid editing it simultaneously.
+  No additional plugin, chat prompt or automatic Git operation is involved.
 - When the agent needs an integration, a card under its answer connects it: accounts through
   Nous (sign-in in the browser, several accounts of one service by name), MCP servers with the
   keys they ask for, and plugins and skills of the catalog with their source, scan and advanced
