@@ -39,6 +39,9 @@ import org.evsyukov.hermes.AppStrings
 import org.evsyukov.hermes.R
 import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.ChatItem
+import org.evsyukov.hermes.chat.ChatState
+import org.evsyukov.hermes.chat.LocalObservation
+import org.evsyukov.hermes.chat.correctionPoint
 import org.evsyukov.hermes.chat.Delivery
 import org.evsyukov.hermes.chat.LiveGateway
 import org.evsyukov.hermes.chat.LiveServer
@@ -1101,6 +1104,46 @@ class ChatScreenStateTest {
             .containsExactly("first", "before", "change", "after").inOrder()
         assertThat((rows[2] as ChatItem.User).delivery).isEqualTo(Delivery.REDIRECTED)
         chat.close()
+    }
+
+    private fun correction(prompt: ChatItem.User, answer: ChatItem.Assistant, text: String, delivery: Delivery = Delivery.STEERED) =
+        LocalObservation(profile = "test", lineage = "test", session = "s1", generation = 1L, standalone = true,
+            items = listOf(ChatItem.User("local:$text", text, emptyList(), delivery = delivery, submissionId = text)),
+            point = correctionPoint(listOf(prompt, answer.copy(key = "stream", streaming = true))))
+
+    @Test
+    fun `saved reasoning after a correction stays below it`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
+        val before = ChatItem.Assistant("a2", listOf(Part.Reasoning("old"), Part.Text("before")), false)
+        val after = ChatItem.Assistant("a3", listOf(Part.Reasoning("new"), Part.Text("after")), false)
+        val rows = displayedItems(ChatState(items = listOf(prompt, before, after),
+            observations = listOf(correction(prompt, before, "one"))))
+        assertThat(rows.map { it.key }).containsExactly("u1", "a2", "local:one", "a3").inOrder()
+        assertThat((rows.last() as ChatItem.Assistant).parts).isEqualTo(after.parts)
+    }
+
+    @Test
+    fun `an echo before acknowledgement keeps one pending correction`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
+        val before = ChatItem.Assistant("a2", listOf(Part.Text("before")), false)
+        val echo = ChatItem.User("u3", "one", emptyList(), rowId = 3L, steer = true)
+        val rows = displayedItems(ChatState(items = listOf(prompt, before, echo),
+            observations = listOf(correction(prompt, before, "one", Delivery.SENDING))))
+        assertThat(rows).hasSize(3)
+        assertThat((rows.last() as ChatItem.User).delivery).isEqualTo(Delivery.SENDING)
+    }
+
+    @Test
+    fun `a resumed correction can anchor to the preceding stored steer`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
+        val before = ChatItem.Assistant("a2", listOf(Part.Text("before")), false)
+        val one = ChatItem.User("u3", "one", emptyList(), rowId = 3L, steer = true)
+        val middle = ChatItem.Assistant("a4", listOf(Part.Text("middle")), false)
+        val two = ChatItem.User("u5", "two", emptyList(), rowId = 5L, steer = true)
+        val rows = displayedItems(ChatState(items = listOf(prompt, before, one, middle, two),
+            observations = listOf(correction(prompt, before, "one"), correction(one, middle, "two"))))
+        assertThat(rows.filterIsInstance<ChatItem.User>().map { it.delivery })
+            .containsExactly(Delivery.SENT, Delivery.STEERED, Delivery.STEERED).inOrder()
     }
 
     @Test
