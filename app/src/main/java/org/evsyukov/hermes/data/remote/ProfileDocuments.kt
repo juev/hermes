@@ -40,6 +40,37 @@ internal class ProfileDocuments(private val http: HermesHttp, private val owner:
         node.field("content").also { require(it.isNotBlank() && id.endsWith(":" + fingerprint(it))) }
     }
 
+    /** The profile's AGENTS.md through the filesystem text API: no profile endpoint exists for it. */
+    suspend fun agents(profile: String): String? = readAgents(agentsPath(profile), profile)
+
+    suspend fun saveAgents(profile: String, original: String, content: String) {
+        val path = agentsPath(profile)
+        if (readAgents(path, profile) != original) throw HermesException(409, "Instructions changed")
+        check(http.postJsonOnce(owner, "api/fs/write-text", mapOf("profile" to profile), buildJsonObject {
+            put("path", path)
+            put("content", content)
+        }).jsonObject["ok"] == JsonPrimitive(true))
+    }
+
+    private suspend fun agentsPath(profile: String): String {
+        val row = http.getJson(owner, "api/profiles").jsonObject.getValue("profiles").jsonArray
+            .map { it.jsonObject }.firstOrNull { it.field("name") == profile }
+            ?: throw HermesException(404, "Profile not found")
+        return row.field("path").trimEnd('/') + "/AGENTS.md"
+    }
+
+    private suspend fun readAgents(path: String, profile: String): String? {
+        val response = try {
+            http.getJson(owner, "api/fs/read-text", mapOf("path" to path, "profile" to profile)).jsonObject
+        } catch (e: HermesException) {
+            if (e.status == 404) return null
+            throw e
+        }
+        // A truncated preview or a binary answer is not the whole document, so it is not editable.
+        require(response["truncated"] == JsonPrimitive(false) && response["binary"] == JsonPrimitive(false))
+        return response.field("text")
+    }
+
     suspend fun saveSoul(profile: String, original: String, content: String) {
         // The native SOUL endpoint has no conditional PUT. Check immediately before the write.
         if (soul(profile) != original) throw HermesException(409, "Instructions changed")

@@ -133,8 +133,9 @@
     <string name="settings_haptics">Vibration</string>
     <string name="settings_agent">Agent</string>
     <string name="profile_files">Instructions and memory</string>
-    <string name="profile_names">SOUL.md · MEMORY.md · USER.md</string>
+    <string name="profile_names">SOUL.md · AGENTS.md · MEMORY.md · USER.md</string>
     <string name="profile_soul">SOUL.md · Instructions</string>
+    <string name="profile_agents">AGENTS.md · Project rules</string>
     <string name="profile_memory">MEMORY.md · Agent notes</string>
     <string name="profile_user">USER.md · About you</string>
     <string name="profile_hint">Save each section separately. Only changed entries are sent. Start a new chat to use the changes.</string>
@@ -151,7 +152,7 @@
     <string name="profile_conflict">The profile or entry changed, or the text duplicates another entry. Copy your edits before refreshing.</string>
     <string name="profile_saved">Saved on the server</string>
     <string name="profile_discard_title">Discard unsaved changes?</string>
-    <string name="profile_discard_hint">Unsaved edits to all three files will be lost.</string>
+    <string name="profile_discard_hint">Unsaved edits to all four files will be lost.</string>
     <string name="profile_discard">Discard</string>
     <string name="settings_background">Background and notifications</string>
     <string name="settings_background_hint">While the agent replies, the app keeps the connection after you leave it, and sends a notification when the answer is ready.</string>

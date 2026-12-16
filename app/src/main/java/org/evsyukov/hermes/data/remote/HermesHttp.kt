@@ -254,6 +254,10 @@ class HermesHttp(
     suspend fun postJsonOnce(path: String, body: JsonElement = JsonObject(emptyMap())): JsonElement =
         jsonFor(null, { url(withQuery(path, emptyMap())).post(body.toBody()) }, transportRetry = false)
 
+    /** A one-shot POST of the chain that captured [owner], with query parameters like the fs text API needs. */
+    suspend fun postJsonOnce(owner: WorkOwner, path: String, query: Map<String, Any?>, body: JsonElement): JsonElement =
+        jsonFor(owner, { url(withQuery(path, query)).post(body.toBody()) }, transportRetry = false)
+
     suspend fun putJsonOnce(owner: WorkOwner, path: String, body: JsonElement): JsonElement =
         jsonFor(owner, { url(withQuery(path, emptyMap())).put(body.toBody()) }, transportRetry = false)
 
