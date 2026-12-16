@@ -251,15 +251,14 @@ class HermesHttp(
      * A destructive control request: a lost answer is an unknown outcome, never a transport retry.
      * The 401 token refresh still applies — a refused request was not executed.
      */
-    suspend fun postJsonOnce(path: String, body: JsonElement = JsonObject(emptyMap()), owner: WorkOwner? = null): JsonElement =
-        executeFor(owner, transportRetry = false) { url(withQuery(path, emptyMap())).post(body.toBody()) }.consume { response ->
-            if (!response.isSuccessful) throw errorOf(response)
-            val text = response.body.string()
-            if (text.isBlank()) JsonObject(emptyMap()) else HermesJson.parseToJsonElement(text)
-        }
+    suspend fun postJsonOnce(path: String, body: JsonElement = JsonObject(emptyMap())): JsonElement =
+        jsonFor(null, { url(withQuery(path, emptyMap())).post(body.toBody()) }, transportRetry = false)
 
-    private suspend fun jsonFor(owner: WorkOwner?, build: Request.Builder.() -> Unit): JsonElement =
-        executeFor(owner, true, build).consume { response ->
+    suspend fun putJsonOnce(owner: WorkOwner, path: String, body: JsonElement): JsonElement =
+        jsonFor(owner, { url(withQuery(path, emptyMap())).put(body.toBody()) }, transportRetry = false)
+
+    private suspend fun jsonFor(owner: WorkOwner?, build: Request.Builder.() -> Unit, transportRetry: Boolean = true): JsonElement =
+        executeFor(owner, transportRetry, build).consume { response ->
             if (!response.isSuccessful) throw errorOf(response)
             val text = response.body.string()
             if (text.isBlank()) JsonObject(emptyMap()) else HermesJson.parseToJsonElement(text)
