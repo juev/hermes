@@ -152,12 +152,18 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
     }
     val rows = transcript.mapTo(mutableListOf()) { if (it is ChatItem.User) latest(it) else it }
     val cuts = mutableMapOf<String, MutableList<Pair<CorrectionPoint, ChatItem.User>>>()
+    val detached = mutableListOf<Pair<ChatItem.User, Double>>()
     for (observation in outgoing) {
         val user = observation.items.singleOrNull() as? ChatItem.User ?: continue
         if (user.submissionId?.let(seen::add) != true) continue
         val point = observation.point
-        if (point == null || user.delivery !in inlineDeliveries) {
+        if (user.delivery !in inlineDeliveries) {
             rows += latest(user)
+            continue
+        }
+        val sent = user.time ?: observation.created / 1000.0
+        if (point == null) {
+            if (user.delivery == Delivery.SENDING) rows += user else detached += user to sent
             continue
         }
         val prompt = rows.indexOfFirst { row ->
@@ -199,7 +205,31 @@ internal fun displayedItems(state: ChatState): List<ChatItem> {
         when {
             target != null -> cuts.getOrPut(target.key) { mutableListOf() } += cut to user
             prompt >= 0 -> rows.add(echo, user)
-            else -> rows += user
+            user.delivery == Delivery.SENDING -> rows += user
+            else -> detached += user to sent
+        }
+    }
+    // Resolve saved boundaries first. A legacy receipt must not claim an anchored correction.
+    if (detached.isNotEmpty()) {
+        // Cached pages populate items before storedHistory. Optimistic inserts aren't page neighbors.
+        val history = storedHistory ?: state.items
+        val pageStart = if (state.hasEarlier) history.firstNotNullOfOrNull { it.time } else null
+        val available = rows.filterIsInstance<ChatItem.User>().filter { it.steer && it.submissionId == null }
+            .mapTo(mutableSetOf()) { it.key }
+        for ((user, sent) in detached) {
+            if (pageStart != null && sent < pageStart) continue
+            val slot = history.indexOfFirst { (it.time ?: Double.NEGATIVE_INFINITY) > sent }
+                .let { if (it < 0) history.size else it }
+            // Keep the server row unchanged: an ID-less echo can't identify the sending client.
+            val echo = listOfNotNull(history.getOrNull(slot), history.getOrNull(slot - 1)).singleOrNull {
+                it is ChatItem.User && it.key in available && it.rowId != null && it.text == user.text.trim() &&
+                    it.time?.let { time -> kotlin.math.abs(time - sent) <= 5.0 } == true
+            }
+            if (echo != null) available.remove(echo.key)
+            else {
+                val next = rows.indexOfFirst { (it.time ?: Double.NEGATIVE_INFINITY) > sent }
+                if (next < 0) rows += user else rows.add(next, user)
+            }
         }
     }
     rows += state.pending.filter { it.submissionId?.let(seen::add) == true }
@@ -334,7 +364,7 @@ fun ChatScreen(
     }
     val atBottom by remember(controller) { derivedStateOf { !listState.canScrollBackward } }
     // The rows are reversed with their day separators, so a separator stays above the messages of its day.
-    val displayedItems = remember(state.items, state.storedHistory, state.observations, state.pending) {
+    val displayedItems = remember(state.items, state.storedHistory, state.observations, state.pending, state.hasEarlier) {
         displayedItems(state)
     }
     val reversed = remember(displayedItems, state.questions, state.subagents) {

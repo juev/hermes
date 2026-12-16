@@ -1112,6 +1112,69 @@ class ChatScreenStateTest {
             point = correctionPoint(listOf(prompt, answer.copy(key = "stream", streaming = true))))
 
     @Test
+    fun `old corrections stay with their history page instead of following a newer live answer`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L, time = 10.0)
+        val before = ChatItem.Assistant("a2", listOf(Part.Text("before")), false, time = 12.0)
+        val legacy = correction(prompt, before, "one", Delivery.REDIRECTED).copy(point = null, created = 20_000L)
+        val detached = correction(prompt.copy(key = "old-local", rowId = null), before, "two").copy(created = 30_000L)
+        val newer = ChatItem.User("u7", "next", emptyList(), rowId = 7L, time = 100.0)
+        val live = ChatItem.Assistant("live", listOf(Part.Text("working")), true, time = 101.0)
+        val recent = ChatState(items = listOf(newer, live), storedHistory = listOf(newer), hasEarlier = true,
+            observations = listOf(legacy, detached))
+        val earlier = listOf(prompt, before,
+            ChatItem.User("u3", "one", emptyList(), rowId = 3L, time = 20.5, steer = true),
+            ChatItem.Assistant("a4", listOf(Part.Text("middle")), false, time = 24.0),
+            ChatItem.User("u5", "two", emptyList(), rowId = 5L, time = 30.5, steer = true),
+            ChatItem.Assistant("a6", listOf(Part.Text("after")), false, time = 35.0))
+        val loaded = recent.copy(storedHistory = earlier + newer, hasEarlier = false)
+        assertThat(listOf(recent, loaded).map { state -> displayedItems(state).map { it.key } })
+            .containsExactly(listOf("u7", "live"), listOf("u1", "a2", "u3", "a4", "u5", "a6", "u7", "live")).inOrder()
+    }
+
+    @Test
+    fun `unanchored display keeps distinct submissions and does not borrow another client receipt`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L, time = 10.0)
+        val live = ChatItem.Assistant("live", listOf(Part.Text("working")), true, time = 100.0)
+        val legacy = correction(prompt, live, "again", Delivery.REDIRECTED).copy(point = null, created = 20_000L)
+        val other = ChatItem.User("u2", "again", emptyList(), rowId = 2L, steer = true, time = 20.5)
+        val queued = ChatItem.User("pending:other", "again", emptyList(), delivery = Delivery.QUEUED, submissionId = "other")
+        for (row in listOf(other.copy(steer = false), other.copy(submissionId = "other"), other.copy(time = 80.0))) {
+            val state = ChatState(items = listOf(prompt, row, live), storedHistory = listOf(prompt, row),
+                observations = listOf(legacy), pending = listOf(queued))
+            val shown = displayedItems(state)
+            assertThat(shown.take(4).map { it.key }).containsExactly("u1", "local:again", "u2", "live").inOrder()
+            assertThat(shown[2]).isEqualTo(row)
+            assertThat(shown.count { it is ChatItem.User && it.submissionId == "other" }).isEqualTo(1)
+        }
+    }
+
+    @Test
+    fun `cached and fetched partial pages defer the same earlier correction`() {
+        val prompt = ChatItem.User("u7", "next", emptyList(), rowId = 7L, time = 100.0)
+        val live = ChatItem.Assistant("live", emptyList(), true, time = 101.0)
+        val legacy = correction(prompt, live, "old").copy(point = null, created = 20_000L)
+        val cached = ChatState(items = listOf(prompt), hasEarlier = true, observations = listOf(legacy))
+        assertThat(displayedItems(cached)).containsExactly(prompt)
+        assertThat(displayedItems(cached.copy(storedHistory = cached.items))).containsExactly(prompt)
+    }
+
+    @Test
+    fun `an optimistic send cannot mask the stored neighbor of an old correction`() {
+        val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L, time = 10.0)
+        val echo = ChatItem.User("u2", "old", emptyList(), rowId = 2L, time = 20.5, steer = true)
+        val live = ChatItem.Assistant("live", emptyList(), true)
+        val legacy = correction(prompt, live, "old").copy(point = null, created = 20_000L)
+        val sending = correction(prompt, live, "new", Delivery.SENDING).copy(
+            point = correctionPoint(listOf(prompt)), created = 50_000L,
+            items = listOf(ChatItem.User("local:new", "new", emptyList(), time = 50.0,
+                delivery = Delivery.SENDING, submissionId = "new")))
+        val shown = displayedItems(ChatState(items = listOf(prompt), storedHistory = listOf(prompt, echo),
+            observations = listOf(legacy, sending)))
+        assertThat(shown.map { it.key }).containsExactly("u1", "u2", "local:new")
+        assertThat(shown).contains(echo)
+    }
+
+    @Test
     fun `saved reasoning after a correction stays below it`() {
         val prompt = ChatItem.User("u1", "first", emptyList(), rowId = 1L)
         val before = ChatItem.Assistant("a2", listOf(Part.Reasoning("old"), Part.Text("before")), false)
