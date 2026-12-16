@@ -46,12 +46,17 @@ class ProfileFilesTest {
     @get:Rule(order = 2) val compose = createAndroidComposeRule<ComponentActivity>()
 
     private val writes = CopyOnWriteArrayList<RecordedRequest>()
+    private val agentReads = CopyOnWriteArrayList<String>()
     private val longNote = "x".repeat(1200) + "tail"
+    private val agentsPath = "/home/h/work/AGENTS.md"
     private val memory = "memory:memory:0:51fcc7f0efee"
     private val sibling = "memory:memory:1:19f8a7196cea"
     private val user = "memory:profile:2:52f2e90a9fc9"
     @Volatile private var stale = false
     @Volatile private var missingSoul = false
+    @Volatile private var staleAgents = false
+    @Volatile private var missingAgents = false
+    @Volatile private var truncatedAgents = false
 
     private fun openEditor(activeStatus: Int = 200, failWrite: Int = 0) {
         http.dispatcher = object : Dispatcher() {
@@ -59,7 +64,7 @@ class ProfileFilesTest {
                 val path = request.url.encodedPath
                 fun reply(body: String) = MockResponse.Builder().body(body).build()
                 if (request.method != "GET" && (path.startsWith("/api/learning/") || path.startsWith("/api/profiles/") ||
-                        path.startsWith("/api/plugins/") || path.startsWith("/api/git/"))) {
+                        path.startsWith("/api/plugins/") || path.startsWith("/api/git/") || path.startsWith("/api/fs/"))) {
                     writes += request
                     if (writes.size == failWrite) return MockResponse.Builder().code(400).build()
                     return reply("""{"ok":true}""")
@@ -67,6 +72,14 @@ class ProfileFilesTest {
                 return when (path) {
                     "/api/profiles/active" -> if (activeStatus != 200) MockResponse.Builder().code(activeStatus).build()
                         else reply("""{"active":"default","current":"work"}""")
+                    "/api/profiles" -> reply("""{"profiles":[{"name":"default","path":"/home/h"},{"name":"work","path":"/home/h/work","is_default":false}]}""")
+                    "/api/fs/read-text" -> {
+                        val path = request.url.queryParameter("path").orEmpty()
+                        agentReads += "${request.url.queryParameter("profile")} ${path}"
+                        val text = if (staleAgents) "changed AGENTS.md" else "original AGENTS.md"
+                        if (path != agentsPath || missingAgents) MockResponse.Builder().code(404).build()
+                        else reply("""{"text":"$text","truncated":$truncatedAgents,"binary":false,"byteSize":18}""")
+                    }
                     "/api/profiles/work/soul" -> if (missingSoul) reply("""{"content":"","exists":false}""")
                         else reply("""{"content":"original SOUL.md","exists":true}""")
                     "/api/learning/graph" -> if (stale) reply("""{"nodes":[]}""") else reply("""{"nodes":[
@@ -225,6 +238,66 @@ class ProfileFilesTest {
         missingSoul = true
         compose.onNodeWithText("Save SOUL.md").performScrollTo().performClick()
         awaitText("The profile or entry changed, or the text duplicates another entry. Copy your edits before refreshing.")
+        assertThat(writes).isEmpty()
+    }
+
+    @Test
+    fun `AGENTS file is saved for the dashboard profile through the profile file API`() {
+        openEditor()
+        awaitText("original AGENTS.md")
+        compose.onNodeWithText("original AGENTS.md").performScrollTo().performTextReplacement("updated AGENTS.md")
+        compose.onNodeWithText("Save AGENTS.md").performScrollTo().performClick()
+        awaitText("Saved on the server")
+        val saved = writes.single()
+        assertThat(saved.method).isEqualTo("POST")
+        assertThat(saved.url.encodedPath).isEqualTo("/api/fs/write-text")
+        assertThat(saved.url.queryParameter("profile")).isEqualTo("work")
+        assertThat(Json.parseToJsonElement(saved.body!!.utf8())).isEqualTo(
+            Json.parseToJsonElement("""{"path":"$agentsPath","content":"updated AGENTS.md"}"""),
+        )
+        // Read at load and again immediately before the write, both for the profile's own path.
+        assertThat(agentReads).containsExactly("work $agentsPath", "work $agentsPath").inOrder()
+    }
+
+    @Test
+    fun `a deleted AGENTS file is not recreated on save`() {
+        openEditor()
+        awaitText("original AGENTS.md")
+        compose.onNodeWithText("original AGENTS.md").performScrollTo().performTextReplacement("new")
+        missingAgents = true
+        compose.onNodeWithText("Save AGENTS.md").performScrollTo().performClick()
+        awaitText("The profile or entry changed, or the text duplicates another entry. Copy your edits before refreshing.")
+        compose.onNodeWithText("new").assertExists()
+        assertThat(writes).isEmpty()
+    }
+
+    @Test
+    fun `a stale AGENTS file is not overwritten`() {
+        openEditor()
+        awaitText("original AGENTS.md")
+        compose.onNodeWithText("original AGENTS.md").performScrollTo().performTextReplacement("mine")
+        staleAgents = true
+        compose.onNodeWithText("Save AGENTS.md").performScrollTo().performClick()
+        awaitText("The profile or entry changed, or the text duplicates another entry. Copy your edits before refreshing.")
+        compose.onNodeWithText("mine").assertExists()
+        assertThat(writes).isEmpty()
+    }
+
+    @Test
+    fun `a missing AGENTS file is not an empty editable document`() {
+        missingAgents = true
+        openEditor()
+        awaitText("original SOUL.md")
+        awaitText("No entries available to edit.")
+        compose.onNodeWithText("Save AGENTS.md").performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
+    fun `a truncated AGENTS file cannot be edited`() {
+        truncatedAgents = true
+        openEditor()
+        awaitText("Could not load this file. Check access and refresh.")
+        compose.onNodeWithText("Save AGENTS.md").performScrollTo().assertIsNotEnabled()
         assertThat(writes).isEmpty()
     }
 
