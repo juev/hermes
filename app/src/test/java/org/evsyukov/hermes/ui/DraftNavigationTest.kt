@@ -281,7 +281,10 @@ class DraftNavigationTest {
     ) {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
         // Bind the existing plain-cipher fixture instead of starting a second container/Android Keystore.
-        val application = HermesApplication().also { ReflectionHelpers.setField(it, "container", container) }
+        val application = HermesApplication().also {
+            ReflectionHelpers.callInstanceMethod<Unit>(it, "attachBaseContext", ReflectionHelpers.ClassParameter.from(android.content.Context::class.java, context.baseContext))
+            ReflectionHelpers.setField(it, "container", container)
+        }
         Robolectric.buildActivity(MainActivity::class.java, launch).use { activity ->
             shadowOf(activity.get()).setApplication(application)
             activity.create(saved).start()
