@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -16,6 +17,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -23,6 +25,8 @@ import mockwebserver3.Dispatcher
 import mockwebserver3.MockResponse
 import mockwebserver3.MockWebServer
 import mockwebserver3.RecordedRequest
+import mockwebserver3.SocketEffect
+import okhttp3.Dns
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -31,6 +35,7 @@ import org.evsyukov.hermes.AppStrings
 import org.evsyukov.hermes.data.auth.CallbackPageText
 import org.evsyukov.hermes.data.auth.TokenCipher
 import org.evsyukov.hermes.data.auth.Tokens
+import org.evsyukov.hermes.data.remote.HermesException
 import org.evsyukov.hermes.data.remote.HermesJson
 import org.evsyukov.hermes.data.remote.SignInRequiredException
 import org.junit.After
@@ -39,6 +44,11 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import java.io.IOException
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.UnknownHostException
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
@@ -67,6 +77,8 @@ class OwnedNativeAuthTest {
     private var blockFirstToken = false
     @Volatile
     private var tokenAnswer: (Int) -> String = { "new-access" }
+    @Volatile
+    private var firstTokenResponse: MockResponse? = null
 
     private val storeThread = Executors.newSingleThreadExecutor { Thread(it, "auth-store") }
     private val storeDispatcher: ExecutorCoroutineDispatcher = storeThread.asCoroutineDispatcher()
@@ -99,7 +111,8 @@ class OwnedNativeAuthTest {
                             firstTokenEntered.countDown()
                             try { waitGate(firstTokenRelease, "token") } catch (_: Exception) { return MockResponse.Builder().code(503).body("gate refused").build() }
                         }
-                        json("""{"access_token":"${tokenAnswer(call)}","refresh_token":"refresh-$call","expires_at":4102444800,"provider":"native"}""")
+                        firstTokenResponse?.takeIf { call == 1 }
+                            ?: json("""{"access_token":"${tokenAnswer(call)}","refresh_token":"refresh-$call","expires_at":4102444800,"provider":"native"}""")
                     }
                     "/api/sessions/s1" -> json("""{"id":"s1","title":"S1","source":"android","started_at":40.0,"last_active":50.0,"message_count":2}""")
                     else -> MockResponse.Builder().code(404).body("{}").build()
@@ -162,6 +175,190 @@ class OwnedNativeAuthTest {
         val refused = runCatching { oldApi.get("s1") }.exceptionOrNull()
         assertThat(refused).isInstanceOf(SignInRequiredException::class.java)
         assertThat(requestsTo("/api/sessions/s1")).isEqualTo(readsBefore)
+    }
+
+    @Test
+    fun `native token exchange recovers a failed lookup without another authorization`() = runBlocking<Unit> {
+        val profile = dnsProfile("native-auth-dns")
+        val store = newStore()
+        seed(store, profile, "old-access")
+        val lookups = AtomicInteger()
+        val reports = CopyOnWriteArrayList<String>()
+        val session = ServerSession(profile, dnsClient(Dns {
+            if (lookups.incrementAndGet() == 1) throw UnknownHostException("synthetic lookup detail")
+            listOf(InetAddress.getByName("127.0.0.1"))
+        }, reports::add), store, strings)
+        val authorizations = mutableListOf<String>()
+
+        val attempt = runCatching { withTimeout(10_000) { signIn(session, authorizations::add) } }
+
+        check(attempt.getOrNull() is NativeResult.Applied) {
+            "Native token exchange did not recover from the first DNS lookup failure: ${attempt.exceptionOrNull()?.javaClass?.simpleName}"
+        }
+        assertThat(lookups.get()).isEqualTo(2)
+        assertThat(tokenCalls.get()).isEqualTo(1)
+        assertThat(authorizations).hasSize(1)
+        val exchange = request("/auth/native/token")
+        assertThat(exchange.method).isEqualTo("POST")
+        val body = HermesJson.parseToJsonElement(exchange.body!!.utf8()).jsonObject
+        assertThat(body["code"]!!.jsonPrimitive.content).isEqualTo("native-code")
+        val verifier = body["code_verifier"]!!.jsonPrimitive.content
+        val challenge = Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray(Charsets.US_ASCII)))
+        assertThat(challenge).isEqualTo(authorizations.single().toHttpUrl().queryParameter("code_challenge"))
+        assertThat(store.load().tokens[profile.id]?.accessToken).isEqualTo("new-access")
+        assertThat(reports).containsExactly("DNS lookup failed operation=token_exchange hostname_role=request_host")
+    }
+
+    @Test
+    fun `persistent token DNS failure stops after six seconds of backoff and exposes no details`() = runBlocking<Unit> {
+        val profile = dnsProfile("native-auth-dns-exhausted")
+        val store = newStore()
+        seed(store, profile, "old-access")
+        runTest {
+            val lookupTimes = CopyOnWriteArrayList<Long>()
+            val reports = CopyOnWriteArrayList<String>()
+            val session = ServerSession(profile, dnsClient(Dns { host ->
+                lookupTimes += testScheduler.currentTime
+                throw UnknownHostException("synthetic resolver details for $host")
+            }, reports::add), store, strings)
+            val start = testScheduler.currentTime
+
+            val error = runCatching { signIn(session) }.exceptionOrNull()
+
+            assertThat(error).isInstanceOf(UnknownHostException::class.java)
+            assertThat(error).hasMessageThat().isEqualTo("DNS lookup failed")
+            assertThat(error!!.cause).isNull()
+            assertThat(error.suppressed).isEmpty()
+            assertThat(lookupTimes.map { it - start }).containsExactly(0L, 500L, 1_500L, 3_500L, 6_000L).inOrder()
+            assertThat(reports).containsExactlyElementsIn(List(5) { "DNS lookup failed operation=token_exchange hostname_role=request_host" })
+            assertThat(tokenCalls.get()).isEqualTo(0)
+            assertThat(store.load().tokens[profile.id]?.accessToken).isEqualTo("old-access")
+        }
+    }
+
+    @Test
+    fun `retiring the owner after a failed token lookup refuses the next enqueue`() = runBlocking<Unit> {
+        val profile = dnsProfile("native-auth-dns-retire")
+        val store = newStore()
+        seed(store, profile, "old-access")
+        val lookup = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val lookups = AtomicInteger()
+        val session = ServerSession(profile, dnsClient(Dns {
+            if (lookups.incrementAndGet() == 1) throw UnknownHostException()
+            listOf(InetAddress.getByName("127.0.0.1"))
+        }) {
+            lookup.complete(Unit)
+            waitGate(release, "DNS failure")
+        }, store, strings)
+        val attempt = async { runCatching { signIn(session) } }
+        try {
+            withTimeout(10_000) { lookup.await() }
+            session.signOut(profile.id)
+        } finally {
+            release.countDown()
+        }
+
+        assertThat(withTimeout(10_000) { attempt.await() }.exceptionOrNull()).isInstanceOf(SignInRequiredException::class.java)
+        assertThat(lookups.get()).isEqualTo(1)
+        assertThat(tokenCalls.get()).isEqualTo(0)
+        assertThat(store.load().tokens[profile.id]).isNull()
+    }
+
+    @Test
+    fun `cancelling after a failed token lookup does not enqueue again`() = runBlocking<Unit> {
+        val profile = dnsProfile("native-auth-dns-cancel")
+        val store = newStore()
+        seed(store, profile, "old-access")
+        val lookup = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val lookups = AtomicInteger()
+        val session = ServerSession(profile, dnsClient(Dns {
+            if (lookups.incrementAndGet() == 1) throw UnknownHostException()
+            listOf(InetAddress.getByName("127.0.0.1"))
+        }) {
+            lookup.complete(Unit)
+            waitGate(release, "DNS cancellation")
+        }, store, strings)
+        val attempt = launch { signIn(session) }
+        try {
+            withTimeout(10_000) { lookup.await() }
+            attempt.cancel()
+        } finally {
+            release.countDown()
+        }
+        withTimeout(10_000) { attempt.join() }
+
+        assertThat(attempt.isCancelled).isTrue()
+        assertThat(lookups.get()).isEqualTo(1)
+        assertThat(tokenCalls.get()).isEqualTo(0)
+        assertThat(store.load().tokens[profile.id]?.accessToken).isEqualTo("old-access")
+    }
+
+    @Test
+    fun `native token exchange does not follow a redirect`() = assertTokenHttpFailure(302) {
+        addHeader("Location", server.url("/redirect-target"))
+    }
+
+    @Test
+    fun `native token exchange does not replay a 4xx response`() = assertTokenHttpFailure(408) {
+        addHeader("Retry-After", "0")
+    }
+
+    @Test
+    fun `native token exchange does not honor an automatic server retry`() = assertTokenHttpFailure(503) {
+        addHeader("Retry-After", "0")
+    }
+
+    @Test
+    fun `native token exchange does not replay when the server drops its reply after receiving the code`() = runBlocking<Unit> {
+        firstTokenResponse = MockResponse.Builder().onResponseStart(SocketEffect.CloseSocket()).build()
+        val profile = profile("native-auth-lost-reply", server)
+        val store = newStore()
+        seed(store, profile, "old-access")
+
+        val error = runCatching { withTimeout(10_000) { signIn(ServerSession(profile, client, store, strings)) } }.exceptionOrNull()
+
+        assertThat(error).isInstanceOf(IOException::class.java)
+        assertThat(tokenCalls.get()).isEqualTo(1)
+        val body = HermesJson.parseToJsonElement(request("/auth/native/token").body!!.utf8()).jsonObject
+        assertThat(body["code"]!!.jsonPrimitive.content).isEqualTo("native-code")
+        assertThat(store.load().tokens[profile.id]?.accessToken).isEqualTo("old-access")
+    }
+
+    @Test
+    fun `an unknown host error after transmission is not a resolver failure`() = runBlocking<Unit> {
+        val profile = profile("native-auth-ambiguous-host", server)
+        val store = newStore()
+        seed(store, profile, "old-access")
+        val reports = CopyOnWriteArrayList<String>()
+        val failing = dnsClient(Dns.SYSTEM, reports::add).newBuilder().addNetworkInterceptor { chain ->
+            chain.proceed(chain.request()).close()
+            throw UnknownHostException("synthetic post-transmission error")
+        }.build()
+
+        val error = runCatching { withTimeout(10_000) { signIn(ServerSession(profile, failing, store, strings)) } }.exceptionOrNull()
+
+        assertThat(error).isInstanceOf(UnknownHostException::class.java)
+        assertThat(error).hasMessageThat().isEqualTo("DNS lookup failed")
+        assertThat(reports).containsExactly("DNS lookup failed operation=token_exchange hostname_role=unknown")
+        assertThat(tokenCalls.get()).isEqualTo(1)
+        assertThat(store.load().tokens[profile.id]?.accessToken).isEqualTo("old-access")
+    }
+
+    private fun assertTokenHttpFailure(status: Int, config: MockResponse.Builder.() -> Unit) = runBlocking<Unit> {
+        firstTokenResponse = MockResponse.Builder().code(status).apply(config).build()
+        val profile = profile("native-auth-http-$status", server)
+        val store = newStore()
+        seed(store, profile, "old-access")
+
+        val error = runCatching { withTimeout(10_000) { signIn(ServerSession(profile, client, store, strings)) } }.exceptionOrNull()
+
+        assertThat(error).isInstanceOf(HermesException::class.java)
+        assertThat((error as HermesException).status).isEqualTo(status)
+        assertThat(calls.map { it.url.encodedPath }).containsExactly("/auth/native/token")
+        assertThat(store.load().tokens[profile.id]?.accessToken).isEqualTo("old-access")
     }
 
     @Test
@@ -330,12 +527,13 @@ class OwnedNativeAuthTest {
         storeThread.execute { try { waitGate(latch, "state") } catch (_: Exception) { /* reported through gateFailures and outcome */ } }
     }
 
-    private suspend fun signIn(session: ServerSession): NativeResult = session.signIn(
+    private suspend fun signIn(session: ServerSession, onOpen: (String) -> Unit = {}): NativeResult = session.signIn(
         provider = null,
         returnUrl = RETURN_URL,
         page = CallbackPageText("Signed in", "Sign-in failed", "Back"),
     ) { url ->
         checkAuthorize(url)
+        onOpen(url)
         val parts = url.toHttpUrl()
         val state = parts.queryParameter("state").orEmpty()
         val callback = parts.queryParameter("redirect_uri").orEmpty() + "?code=native-code&state=" + state
@@ -374,6 +572,13 @@ class OwnedNativeAuthTest {
         name = id,
         baseUrl = server.url("/").toString(),
     )
+
+    private fun dnsProfile(id: String) = profile(id, server).copy(
+        baseUrl = server.url("/").newBuilder().host("synthetic-dashboard.invalid").build().toString(),
+    )
+
+    private fun dnsClient(dns: Dns, report: (String) -> Unit = {}) =
+        baseClient(dns, report).newBuilder().proxy(Proxy.NO_PROXY).build()
 
     private fun json(body: String) = MockResponse.Builder().addHeader("Content-Type", "application/json").body(body).build()
 

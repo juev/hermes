@@ -1,11 +1,17 @@
 package org.evsyukov.hermes.data.server
 
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import okhttp3.Call
 import okhttp3.Dns
+import okhttp3.EventListener
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.Response
+import org.evsyukov.hermes.data.remote.await
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
@@ -15,6 +21,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class HttpClientsTest {
     private val lookupHost = "private-dashboard.invalid"
@@ -83,6 +90,25 @@ class HttpClientsTest {
         assertEquals(timeout, assertThrows(SocketTimeoutException::class.java) { failing.newCall(request("api/status").build()).execute() })
         assertEquals(emptyList<String>(), lookups)
         assertEquals(emptyList<String>(), reports)
+    }
+
+    @Test
+    fun `cancellation inside admission does not enqueue the call`() = runBlocking<Unit> {
+        val calls = AtomicInteger()
+        val tracked = client.newBuilder().eventListener(object : EventListener() {
+            override fun callStart(call: Call) { calls.incrementAndGet() }
+        }).build()
+        val attempt = launch {
+            tracked.newCall(request("auth/native/token").post(secret.toRequestBody()).build()).await { enqueue ->
+                cancel()
+                enqueue()
+                true
+            }.close()
+        }
+        attempt.join()
+
+        assertEquals(true, attempt.isCancelled)
+        assertEquals(0, calls.get())
     }
 
     private fun request(path: String) = Request.Builder()
