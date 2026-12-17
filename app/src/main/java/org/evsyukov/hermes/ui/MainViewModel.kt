@@ -462,7 +462,8 @@ class MainViewModel(
                     }
                 } == true
                 if (!allowed) return@launch
-                refreshChats(owner, origin, automatic = true)
+                // Only redundant access checks can share a load. A change invalidates its snapshot.
+                if (!sidebarCurrent(owner, origin) || loadJob?.isActive != true) refreshChats(owner, origin, automatic = true)
                 container.scope.launch { if (eligible(owner, origin) && !origin.session.revoked(owner)) runCatching { container.push.reconcile() } }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
@@ -608,7 +609,6 @@ class MainViewModel(
         val owner = expected ?: connection.session.owner()
         container.lifetime.publish(owner) {
             if (!bindSidebar(owner, connection)) return@publish
-            if (automatic && loadJob?.isActive == true) return@publish
             loadJob?.cancel()
             val mode = _sidebar.value.mode
             loadJob = viewModelScope.launch {

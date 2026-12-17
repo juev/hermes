@@ -668,6 +668,7 @@ internal class LiveServer(private val gateway: LiveGateway) {
     val deleteArrived = java.util.concurrent.CountDownLatch(1)
 
     /** How many list requests the sidebar made over HTTP. */
+    @Volatile var firstListGate: java.util.concurrent.CountDownLatch? = null
     private val lists = AtomicInteger()
 
     val listCount: Int get() = lists.get()
@@ -755,7 +756,9 @@ internal class LiveServer(private val gateway: LiveGateway) {
                     json("""{"results":[{"session_id":"s16","title":"Capacity","snippet":"found","source":"android"}]}""")
                 }
                 "/api/sessions" -> {
-                    lists.incrementAndGet()
+                    if (lists.incrementAndGet() == 1) firstListGate?.let {
+                        check(it.await(10, java.util.concurrent.TimeUnit.SECONDS)) { "First list gate was not released" }
+                    }
                     json(sessions ?: """{"sessions":[],"total":0}""")
                 }
                 "/api/sessions/s1" -> {
