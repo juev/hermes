@@ -94,6 +94,7 @@ class ConnectionChatTest {
 
     /** How many times the stored head of the chat was read, to wait for a reload to reach it. */
     private val summaryGets = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var storedTitle = "Mail"
 
     @Before
     fun setUp() {
@@ -106,8 +107,9 @@ class ConnectionChatTest {
                     // The real detail route has no is_active; only the list and the live-session list know.
                     "/api/sessions/s1" -> {
                         summaryGets.incrementAndGet()
-                        json("""{"id":"s1","title":"Mail","model":"stored-model","last_active":123.0,"input_tokens":100,"output_tokens":10}""")
+                        json("""{"id":"s1","title":"$storedTitle","model":"stored-model","last_active":123.0,"input_tokens":100,"output_tokens":10}""")
                     }
+                    "/api/sessions/s1/mutation-snapshot" -> json("{}") // Admit the PATCH instead of falling back to the socket.
                     "/api/sessions/s2" -> json("""{"id":"s2","title":"Other","model":"other-stored","input_tokens":7,"output_tokens":3,"is_active":true}""")
                     "/api/sessions/s2/messages" -> json("""{"messages":[{"id":10,"role":"user","content":"hello","timestamp":10.0},{"id":11,"role":"assistant","content":"hi","timestamp":11.0}]}""")
 
@@ -540,6 +542,62 @@ class ConnectionChatTest {
             chat.dismissError()
             assertThat(chat.state.value.error).isNull()
         } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a failed HTTP rename is shown after the same owner reconnects`() = lateHttpRename(fail = true)
+
+    @Test
+    fun `a late HTTP rename success cannot replace the title read after reconnect`() = lateHttpRename(fail = false)
+
+    private fun lateHttpRename(fail: Boolean) = runBlocking<Unit> {
+        gateway.connect()
+        val original = gateway.transport.value
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val patches = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().method == "PATCH" && chain.request().url.encodedPath == "/api/sessions/s1") {
+                patches.incrementAndGet()
+                entered.complete(Unit)
+                check(release.await(10, TimeUnit.SECONDS)) { "rename never released" }
+                if (fail) throw UnknownHostException("rename DNS failure on A")
+            }
+            chain.proceed(chain.request())
+        }.build()
+        val chat = chatFor("s1", client = client)
+        try {
+            withTimeout(5_000) {
+                chat.state.first { it.connections.isNotEmpty() && !it.loading }
+                checkNotNull(chat.loadCompletion).await()
+            }
+            val continuations = chat.continuationProducers
+            chat.rename("late title from A")
+            val rename = continuations.last()
+            withTimeout(5_000) { entered.await() }
+            storedTitle = "Title read on B"
+            gateway.drop()
+            gateway.connect("epoch2")
+            val replacement = gateway.transport.value
+            assertThat(replacement).isNotEqualTo(original)
+            withTimeout(5_000) {
+                while (chat.joinedTransport != replacement) delay(5)
+                checkNotNull(chat.loadCompletion).await()
+            }
+            assertThat(gateway.state.value).isEqualTo(SocketState.READY)
+            assertThat(chat.state.value.title).isEqualTo("Title read on B")
+            assertThat(rename.isCompleted).isFalse()
+            release.countDown()
+            withTimeout(5_000) { rename.join() }
+
+            assertThat(chat.state.value.error).isEqualTo(if (fail) "rename DNS failure on A" else null)
+            assertThat(chat.state.value.title).isEqualTo("Title read on B")
+            assertThat(patches.get()).isEqualTo(1)
+            assertThat(gateway.methods()).doesNotContain("session.title")
+        } finally {
+            release.countDown()
             chat.close()
         }
     }

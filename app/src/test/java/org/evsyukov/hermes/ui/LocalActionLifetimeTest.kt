@@ -2129,6 +2129,8 @@ class LocalActionLifetimeTest {
         seed(alpha, beta)
         startViewModel(alpha)
         assertThat(vm.sidebar.value.chats.map { it.title }).containsExactly("private chat")
+        vm.setQuery("private query")
+        assertThat(vm.search.value.request).isNotNull()
         val origin = checkNotNull(container.connection.value)
         val previousOwner = origin.session.owner()
         val retired = kotlinx.coroutines.CompletableDeferred<Unit>()
@@ -2141,6 +2143,7 @@ class LocalActionLifetimeTest {
             assertThat(origin.session.owner()).isNotEqualTo(previousOwner)
             assertThat(vm.sidebar.value.chats).isEmpty()
             assertThat(vm.sidebar.value.loading).isFalse()
+            assertThat(vm.search.value).isEqualTo(SearchState())
         } finally {
             release.complete(Unit)
             withTimeout(5_000) { signingOut.await() }

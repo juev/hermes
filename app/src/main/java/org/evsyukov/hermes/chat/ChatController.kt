@@ -2476,13 +2476,23 @@ class ChatController(
     fun rename(title: String) = withRoot { origin ->
         val id = _state.value.storedId ?: return@withRoot
         recordContinuation(launchOwned(origin) {
+            var httpFailed = false
             try {
                 // A rename touches no pin.
-                ChatMutations(apiForWork(), socket, liveOf = { stored -> liveId.takeIf { stored == id } }, pinLocally = { _, _ -> }, owner = origin.owner, wanted = { holds(origin.owner) && !closed }, transport = origin.transport.get()).rename(id, title)
+                ChatMutations(apiForWork(), socket, liveOf = { stored -> liveId.takeIf { stored == id } }, pinLocally = { _, _ -> }, owner = origin.owner, wanted = { holds(origin.owner) && !closed }, transport = origin.transport.get())
+                    .rename(id, title) { httpFailed = true }
                 edit { it.copy(title = title) }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                edit { it.copy(error = e.message) }
+                if (httpFailed) {
+                    currentCoroutineContext().ensureActive()
+                    // A REST failure belongs to the user's action, not the socket it started beside.
+                    session.publish(origin.owner) { synchronized(lock) {
+                        if (!closed && holds(origin.owner) && _state.value.storedId == id) {
+                            editNow(flush = false) { it.copy(error = e.message) }
+                        }
+                    } }
+                } else edit { it.copy(error = e.message) }
             }
         })
     }

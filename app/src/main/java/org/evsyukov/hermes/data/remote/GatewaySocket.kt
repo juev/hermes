@@ -110,6 +110,7 @@ class GatewaySocket(
     private var connecting: Job? = null
     private var heartbeat: Job? = null
     private var probing: Job? = null
+    private var probeGeneration = 0L
 
     @Volatile
     private var wanted = false
@@ -172,7 +173,6 @@ class GatewaySocket(
                     attempt++
                     connector?.cancel()
                     heartbeat?.cancel()
-                    probing?.cancel()
                     socket?.cancel()
                     socket = null
                     markDisconnected()
@@ -201,7 +201,6 @@ class GatewaySocket(
             attempt++
             connector?.cancel()
             heartbeat?.cancel()
-            probing?.cancel()
             socket?.close(1000, "bye")
             socket = null
             // The callers waiting for the attempt under way fail now, also when no close ever reaches its
@@ -242,13 +241,15 @@ class GatewaySocket(
     }
 
     override fun probe() = locked {
-        if (!wanted || _state.value != SocketState.READY || !pings || _probingLiveness.value || probing?.isActive == true ||
+        if (!wanted || _state.value != SocketState.READY || !pings || _probingLiveness.value ||
             !http.holds(connectorOwner)) return@locked
         val probed = readyOn ?: return@locked
         val number = attempt
+        val generation = ++probeGeneration
         _probingLiveness.value = true
+        if (probeGeneration != generation) return@locked
         // Enqueue the ping under the same lock as the readiness check; only the reply can wait.
-        probing = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        val job = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val sentAt = System.currentTimeMillis()
             var failed = false
             try {
@@ -261,18 +262,29 @@ class GatewaySocket(
                 failed = true
             } finally {
                 locked finishProbe@{
-                    if (attempt != number || readyOn !== probed) return@finishProbe
+                    if (probeGeneration != generation || attempt != number || readyOn !== probed) return@finishProbe
                     if (failed && _probingLiveness.value && http.holds(connectorOwner)) {
                         Log.i(TAG, "Gateway socket dead after ${System.currentTimeMillis() - sentAt} ms of checking, reconnecting")
                         // The loop tries again at once instead of after its pause.
                         wakeup.trySend(Unit)
                         probed.cancel()
                     } else {
+                        probing = null
                         _probingLiveness.value = false
                     }
                 }
             }
         }
+        if (probeGeneration == generation) probing = job else job.cancel()
+    }
+
+    /** Forget the confirmed probe before publishing that a new one can start. */
+    private fun clearProbe() {
+        probeGeneration++
+        val previous = probing
+        probing = null
+        _probingLiveness.value = false
+        previous?.cancel()
     }
 
     private suspend fun connectLoop(owner: WorkOwner?) {
@@ -333,7 +345,6 @@ class GatewaySocket(
         lose()
         // A delayed probe or a queued wakeup belongs to the previous attempt, even if setup fails before open.
         socket = null
-        probing?.cancel()
         wakeup.tryReceive()
         _state.value = SocketState.CONNECTING
         attempt to readyGate
@@ -527,7 +538,7 @@ class GatewaySocket(
             if ((reply || method != null) && http.holds(connectorOwner)) {
                 lastFrameAt = System.currentTimeMillis()
                 // An ordinary RPC reply also proves that the probed transport is alive.
-                if (readyOn === via) _probingLiveness.value = false
+                if (readyOn === via && _probingLiveness.value) clearProbe()
             }
             true
         }
@@ -627,7 +638,7 @@ class GatewaySocket(
     private fun markDisconnected() {
         lose()
         _state.value = SocketState.DISCONNECTED
-        _probingLiveness.value = false
+        clearProbe()
     }
 
     private fun startHeartbeat(number: Long, via: WebSocket) = locked {

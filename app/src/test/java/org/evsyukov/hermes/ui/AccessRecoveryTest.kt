@@ -2,15 +2,56 @@ package org.evsyukov.hermes.ui
 
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Test
+import java.net.UnknownHostException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AccessRecoveryTest {
+    @Test
+    fun `persistent sidebar DNS warns at three seconds and retries with capped backoff`() = runTest {
+        var online = false
+        val calls = mutableListOf<Long>()
+        val warnings = mutableListOf<Long>()
+        val result = async {
+            retrySidebarDns({ true }, { warnings += testScheduler.currentTime }) {
+                calls += testScheduler.currentTime
+                if (!online) throw UnknownHostException("DNS")
+                "chat list"
+            }
+        }
+
+        testScheduler.advanceTimeBy(2_999)
+        assertThat(warnings).isEmpty()
+        testScheduler.advanceTimeBy(1)
+        testScheduler.runCurrent()
+        assertThat(warnings).containsExactly(3_000L)
+        testScheduler.advanceTimeBy(14_500)
+        online = true
+        assertThat(result.await()).isEqualTo("chat list")
+        assertThat(calls).containsExactly(0L, 500L, 1_500L, 3_500L, 7_500L, 12_500L, 17_500L).inOrder()
+        assertThat(warnings).containsExactly(3_000L)
+    }
+
+    @Test
+    fun `sidebar DNS recovery before three seconds cancels the pending warning`() = runTest {
+        var calls = 0
+        val warnings = mutableListOf<UnknownHostException>()
+        val result = retrySidebarDns({ true }, { warnings += it }) {
+            if (++calls == 1) throw UnknownHostException("DNS")
+            "chat list"
+        }
+        testScheduler.advanceTimeBy(3_000)
+        assertThat(result).isEqualTo("chat list")
+        assertThat(calls).isEqualTo(2)
+        assertThat(warnings).isEmpty()
+    }
+
     @Test
     fun `offline retry starts fast but backs off on a persistent outage`() = runTest {
         val access = MutableStateFlow(Access.OFFLINE)

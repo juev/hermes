@@ -392,8 +392,7 @@ class SearchReturnJourneyTest {
             }
         }
         compose.waitForIdle()
-        // Search uses HTTP. This fixture intentionally never upgrades the chat socket.
-        compose.waitUntil(5_000) { vm.chat.value != null && vm.access.value == Access.OK }
+        compose.waitUntil(5_000) { vm.chat.value != null }
     }
 
     private fun openChat(id: String) {
@@ -403,6 +402,12 @@ class SearchReturnJourneyTest {
     }
 
     private fun openSearch() {
+        // Search requires HTTP access, not an upgraded socket. Drain the paused Android looper too.
+        compose.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            vm.access.value == Access.OK
+        }
+        compose.waitForIdle()
         compose.onNodeWithContentDescription(strings.get(R.string.chat_chats)).performTouchInput { click() }
         compose.waitForIdle()
         compose.onNodeWithText(strings.get(R.string.sidebar_search)).assertIsEnabled().performTouchInput { click() }

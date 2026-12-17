@@ -180,6 +180,33 @@ internal class OfflineRecovery(
     }
 }
 
+/** Retry automatic sidebar lookups without announcing a short resolver outage. */
+internal suspend fun <T> retrySidebarDns(
+    wanted: () -> Boolean,
+    warn: (UnknownHostException) -> Unit,
+    load: suspend () -> T,
+): T = coroutineScope {
+    var warning: Job? = null
+    var pause = 500L
+    try {
+        var result = runCatching { load() }
+        while (true) {
+            val failure = result.exceptionOrNull() as? UnknownHostException ?: break
+            if (warning == null) warning = launch {
+                delay(3_000)
+                if (wanted()) warn(failure)
+            }
+            delay(pause)
+            if (!wanted()) throw CancellationException("Retired sidebar lookup")
+            pause = (pause * 2).coerceAtMost(5_000L)
+            result = runCatching { load() }
+        }
+        result.getOrThrow()
+    } finally {
+        warning?.cancel()
+    }
+}
+
 /**
  * Finds out whether the app may chat with the server and opens the socket once it may. Tokens kept on
  * the phone mostly still work, so with them the socket connects while the checks run, not after them,
@@ -344,11 +371,15 @@ class MainViewModel(
         viewModelScope.launch {
             container.connection.collectLatest { origin ->
                 if (origin == null) return@collectLatest
+                var previousOwner = origin.session.owner()
                 combine(container.lifetime.owners, origin.session.credentialChanges) { owners, _ ->
                     owners[origin.session.profile.id]
                 }.collect { owner ->
                     clearRetiredSidebar()
-                    if (owner != null) requireSignInIfRevoked(owner, origin)
+                    if (owner != null && container.connection.value === origin && owner == origin.session.owner()) {
+                        if (requireSignInIfRevoked(owner, origin) || owner != previousOwner) setQuery("")
+                        previousOwner = owner
+                    }
                 }
             }
         }
@@ -575,19 +606,28 @@ class MainViewModel(
         // Captured before the request: a sign-out or removal while it is out makes the answer stale,
         // and it must neither greet the user as the list nor mark its chats read.
         val owner = expected ?: connection.session.owner()
-        val wanted = { sidebarCurrent(owner, connection) }
         container.lifetime.publish(owner) {
             if (!bindSidebar(owner, connection)) return@publish
+            if (automatic && loadJob?.isActive == true) return@publish
             loadJob?.cancel()
+            val mode = _sidebar.value.mode
             loadJob = viewModelScope.launch {
+                val producer = checkNotNull(currentCoroutineContext()[Job])
+                val wanted = {
+                    producer.isActive && sidebarCurrent(owner, connection) && _sidebar.value.mode == mode
+                }
                 container.lifetime.publish(owner) {
                     if (wanted()) _sidebar.update { it.copy(loading = true, error = it.error.takeIf { automatic }) }
                 }
                 if (!wanted()) return@launch
                 try {
-                    val mode = _sidebar.value.mode
                     val chat = connection.session.chatFor(owner)
-                    val page = chat.list(limit = PAGE, archived = mode.archived, sources = mode.sources, excludeSources = mode.excludeSources)
+                    val list = suspend { chat.list(limit = PAGE, archived = mode.archived, sources = mode.sources, excludeSources = mode.excludeSources) }
+                    val page = if (automatic) retrySidebarDns(wanted, warn = { error ->
+                        container.lifetime.publish(owner) {
+                            if (wanted()) _sidebar.update { it.copy(loading = false, error = error.message ?: container.strings.get(R.string.error_connection_failed)) }
+                        }
+                    }, load = list) else list()
                     val chats = withReads(connection, chat, withPins(connection, chat, mode.keep(page.chats), mode, forgetGone = true, owner = owner), wanted, owner)
                     container.lifetime.publish(owner) {
                         if (wanted()) {
@@ -600,8 +640,7 @@ class MainViewModel(
                     container.lifetime.publish(owner) {
                         if (wanted()) {
                             if (e is SignInRequiredException) _access.value = Access.SIGN_IN
-                            // The reconnect warning owns automatic DNS failures. A manual error remains actionable.
-                            _sidebar.update { it.copy(loading = false, error = if (automatic && e is UnknownHostException) it.error else e.message) }
+                            _sidebar.update { it.copy(loading = false, error = e.message) }
                         }
                     }
                 }
@@ -664,6 +703,7 @@ class MainViewModel(
         if (!wanted()) return
         val state = _sidebar.value
         if (state.loading || state.listed >= state.total) return
+        loadJob?.cancel()
         loadJob = viewModelScope.launch {
             if (!wanted()) return@launch
             container.lifetime.publish(owner) { if (wanted()) _sidebar.update { it.copy(loading = true) } }
@@ -1077,6 +1117,7 @@ class MainViewModel(
             }
             result as NativeResult.Applied
             clearRetiredSidebar()
+            if (origin != null && container.connection.value === origin && origin.session.owner() == result.owner) setQuery("")
             if (pendingChat?.first == target.id) pendingChat = null
             afterSignoutCleanup?.invoke()
             if (result.cleanupSuperseded || !eligible(result.owner, origin)) return@async LocalSignOutResult.SUPERSEDED
