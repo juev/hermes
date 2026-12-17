@@ -58,8 +58,9 @@ class HermesHttp(
     /**
      * Saves tokens together with the generation of the request that produced them, so a refresh
      * that was on its way back when the profile was signed out or removed cannot restore them.
+     * A retry rejection also supplies the bearer that the authority must still hold to clear it.
      */
-    private val saveTokensAt: (suspend (Tokens?, Long) -> NativeResult)? = null,
+    private val saveTokensAt: (suspend (Tokens?, Long, String?) -> NativeResult)? = null,
     /** The one credential snapshot of an exact generation, for a chain that already captured it. */
     private val credentialsAt: ((Long) -> Tokens?)? = null,
     /** Whether a generation is still the current authority; a stale chain sends nothing. */
@@ -85,7 +86,8 @@ class HermesHttp(
         return accessToken(force, owner.generation)
     }
 
-    private val refreshLock = Mutex()
+    private val localRefreshLock = Mutex()
+    private fun refreshLock(at: Long) = lifetime?.refreshLock(profileId, at) ?: localRefreshLock
 
     fun endpoint(path: String): HttpUrl.Builder = base.newBuilder().addPathSegments(path.trimStart('/'))
 
@@ -95,7 +97,7 @@ class HermesHttp(
     private suspend fun accessToken(force: Boolean, at: Long): String? {
         val current = credentials(at) ?: return null
         if (!force && (current.expiresAt == 0L || now() < current.expiresAt - SKEW_SECONDS)) return current.accessToken
-        return refreshLock.withLock {
+        return refreshLock(at).withLock {
             // Another request may have refreshed while this one waited.
             val latest = credentials(at) ?: return@withLock null
             if (latest.accessToken != current.accessToken && now() < latest.expiresAt - SKEW_SECONDS) return@withLock latest.accessToken
@@ -124,17 +126,20 @@ class HermesHttp(
     /**
      * Saves tokens of [at] and stops the chain when the authority did not take them: a rejected
      * refresh belongs to an older authorization and must not continue with its credentials, and a
-     * current storage failure is reported rather than treated as a sign-out.
+     * current storage failure is reported rather than treated as a sign-out. A conditional clear
+     * returns false when the retry no longer speaks for the current credential.
      */
-    private suspend fun publish(tokens: Tokens?, at: Long) {
+    private suspend fun publish(tokens: Tokens?, at: Long, rejectedBearer: String? = null): Boolean {
         val saveAt = saveTokensAt
         if (saveAt == null) {
+            if (rejectedBearer != null && credentials(at)?.accessToken != rejectedBearer) return false
             saveTokens?.invoke(tokens)
-            return
+            return true
         }
-        when (val result = saveAt(tokens, at)) {
-            is NativeResult.Applied -> Unit
-            NativeResult.Rejected -> throw SignInRequiredException(strings.get(R.string.error_session_expired))
+        return when (val result = saveAt(tokens, at, rejectedBearer)) {
+            is NativeResult.Applied -> true
+            NativeResult.Rejected -> if (rejectedBearer != null) false
+                else throw SignInRequiredException(strings.get(R.string.error_session_expired))
             is NativeResult.Failed -> throw result.error
         }
     }
@@ -146,7 +151,7 @@ class HermesHttp(
         }
         val body = JsonObject(mapOf("refresh_token" to JsonPrimitive(current.refreshToken), "provider" to JsonPrimitive(current.provider)))
         val request = Request.Builder().url(endpoint("auth/native/refresh").build()).post(body.toBody()).build()
-        return client.newCall(request).await(bufferBody = true) { enqueue -> publishWork(lifetime?.let { WorkOwner(profileId, at) }) { enqueue(); true } == true }.consume { response ->
+        return onceClient.newCall(request).await(bufferBody = true) { enqueue -> publishWork(lifetime?.let { WorkOwner(profileId, at) }) { enqueue(); true } == true }.consume { response ->
             when {
                 response.isSuccessful -> {
                     val fresh = parseTokens(response.body.string(), current)
@@ -185,11 +190,15 @@ class HermesHttp(
         }
         if (!retry) return first
         first.close()
-        val retried = send(build, accessToken(true, at), at, transportRetry)
+        val retryToken = accessToken(true, at) ?: throw SignInRequiredException(strings.get(R.string.error_session_expired))
+        val retried = send(build, retryToken, at, transportRetry)
         if (retried.code == 401) {
             retried.close()
-            publish(null, at)
-            throw SignInRequiredException(strings.get(R.string.error_sign_in_rejected))
+            if (refreshLock(at).withLock { publish(null, at, retryToken) } || credentials(at) == null) {
+                throw SignInRequiredException(strings.get(R.string.error_sign_in_rejected))
+            }
+            // A 401 here would make the access probe report SIGN_IN even though the clear lost.
+            throw IOException("Authentication changed while the request was in flight")
         }
         return retried
     }
@@ -202,7 +211,13 @@ class HermesHttp(
         val request = builder.build()
         val path = request.url.encodedPath
         val setup = path.endsWith("/api/auth/ws-ticket") || path.endsWith("/api/system/stats")
-        return client.newCall(request).await(bufferBody = setup) { enqueue -> publishWork(origin) { enqueue(); true } == true }
+        val response = client.newCall(request).await(bufferBody = setup) { enqueue -> publishWork(origin) { enqueue(); true } == true }
+        // OkHttp strips Authorization on cross-origin redirects. That 401 says nothing about our bearer.
+        if (response.code == 401 && token != null && response.request.header("Authorization") != "Bearer $token") {
+            response.close()
+            throw IOException("Unauthorized response from a different authentication context")
+        }
+        return response
     }
 
     /** A client that never repeats a request on a connection failure: a lost answer stays unknown. */

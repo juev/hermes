@@ -106,7 +106,7 @@ class ServerSession(
         strings = strings,
         lifetime = authority,
         profileId = profile.id,
-        saveTokensAt = { tokens, at -> authority.commitRefresh(store, profile.id, at, tokens) },
+        saveTokensAt = { tokens, at, rejectedBearer -> authority.commitRefresh(store, profile.id, at, tokens, rejectedBearer) },
         credentialsAt = { at -> authority.credentials(profile.id, at) },
         holdsAt = { at -> authority.holds(profile.id, at) },
 

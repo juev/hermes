@@ -12,6 +12,60 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class AccessRecoveryTest {
     @Test
+    fun `offline retry starts fast but backs off on a persistent outage`() = runTest {
+        val access = MutableStateFlow(Access.OFFLINE)
+        val checks = mutableListOf<Long>()
+        val recovery = OfflineRecovery(access) { checks += testScheduler.currentTime }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { recovery.follow(MutableSharedFlow()) }
+        testScheduler.advanceTimeBy(17_501)
+        assertThat(checks).containsExactly(500L, 1_500L, 3_500L, 7_500L, 12_500L, 17_500L).inOrder()
+    }
+
+    @Test
+    fun `repeated network wakes never replace the check already running`() = runTest {
+        val access = MutableStateFlow(Access.OFFLINE)
+        val online = MutableSharedFlow<Unit>()
+        var inFlight = false
+        var checks = 0
+        val recovery = OfflineRecovery(access) { checks++; inFlight = true }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { recovery.follow(online) { !inFlight } }
+
+        online.emit(Unit)
+        val started = recovery.checkStarting()
+        repeat(4) { online.emit(Unit) }
+        testScheduler.advanceTimeBy(6_000)
+        assertThat(checks).isEqualTo(1)
+
+        // Once this check has failed, a newer signal can trigger one more check.
+        inFlight = false
+        recovery.checkFailed(started)
+        assertThat(checks).isEqualTo(2)
+        access.value = Access.OK
+        online.emit(Unit)
+        testScheduler.advanceTimeBy(6_000)
+        assertThat(checks).isEqualTo(2)
+    }
+
+    @Test
+    fun `network signals and delayed checks do not retry in the background`() = runTest {
+        val access = MutableStateFlow(Access.OFFLINE)
+        val online = MutableSharedFlow<Unit>()
+        var inForeground = false
+        var checks = 0
+        val recovery = OfflineRecovery(access, { inForeground }) { checks++ }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { recovery.follow(online) }
+        val started = recovery.checkStarting()
+        online.emit(Unit)
+        recovery.checkFailed(started)
+        testScheduler.advanceTimeBy(6_000)
+        assertThat(checks).isEqualTo(0)
+
+        inForeground = true
+        online.emit(Unit)
+        assertThat(checks).isEqualTo(1)
+    }
+
+    @Test
     fun `an offline check recovers in the foreground without a network change`() = runTest {
         val access = MutableStateFlow(Access.OFFLINE)
         var checks = 0
