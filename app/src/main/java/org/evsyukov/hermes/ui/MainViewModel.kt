@@ -371,7 +371,9 @@ class MainViewModel internal constructor(
                 showCachedChats(connection, owner)
                 val restored = task != null && pendingTask === task && restoreTask(task, connection, owner)
                 // A fallback after a delayed restore only fills the empty chat beneath newer routes.
-                if (!restored && _chat.value == null) initialChat(connection, owner, clearScreens = task == null)
+                if (!restored && _chat.value == null) {
+                    initialChat(connection, owner, rejectedId = task?.getString(TASK_CHAT), clearScreens = task == null)
+                }
                 pendingChat?.let { (server, id) ->
                     pendingChat = null
                     if ((server ?: container.servers.initialActiveId) == owner.profileId) openChat(id, connection, owner)
@@ -461,8 +463,10 @@ class MainViewModel internal constructor(
 
     private fun initialChat(connection: Connection, owner: WorkOwner, rejectedId: String? = null, clearScreens: Boolean = true) {
         // A full memory has no slot for another new chat; the last stored chat can still open.
-        if (!newChat(connection, owner, clearScreens)) draftsOf(connection).mostRecentChatId()?.let {
-            if (it != rejectedId && !connection.session.historyDeleted(owner, it)) openChat(it, connection, owner, clearScreens)
+        if (!newChat(connection, owner, clearScreens)) draftsOf(connection).mostRecentChatId {
+            it != rejectedId && !connection.session.historyDeleted(owner, it)
+        }?.let {
+            openChat(it, connection, owner, clearScreens)
         }
     }
 

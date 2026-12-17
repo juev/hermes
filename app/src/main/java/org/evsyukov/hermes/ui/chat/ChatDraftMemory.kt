@@ -95,8 +95,8 @@ class ChatDraftMemory(private val capacity: Int = DEFAULT_CAPACITY) {
     }
 
     /** The chat a screen can open when there is no room for a new chat: the one used last. */
-    fun mostRecentChatId(): String? = synchronized(lock) {
-        drafts.keys.lastOrNull { it is DraftKey.Chat }?.let { (it as DraftKey.Chat).sessionId }
+    fun mostRecentChatId(allowed: (String) -> Boolean): String? = synchronized(lock) {
+        drafts.keys.lastOrNull { it is DraftKey.Chat && allowed(it.sessionId) }?.let { (it as DraftKey.Chat).sessionId }
     }
 
     companion object {
