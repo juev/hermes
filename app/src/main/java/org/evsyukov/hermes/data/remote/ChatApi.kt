@@ -270,6 +270,12 @@ class ChatApi(
         return summary((root["session"] as? JsonObject) ?: root)
     }
 
+    /** A saved task needs current existence, not a cached detail left by the last visit. */
+    internal suspend fun exists(id: String): Boolean {
+        val root = reads.fresh("api/sessions/$id") as? JsonObject ?: return false
+        return ((root["session"] as? JsonObject) ?: root).string("id") == id
+    }
+
     suspend fun search(query: String, limit: Int = 50): List<SearchHit> {
         if (query.isBlank()) return emptyList()
         val root = reads.fresh("api/sessions/search", mapOf("q" to query, "limit" to limit)).jsonObject

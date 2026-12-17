@@ -1,5 +1,6 @@
 package org.evsyukov.hermes.ui
 
+import android.os.Bundle
 import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okio.ByteString.Companion.encodeUtf8
 import org.evsyukov.hermes.AppContainer
 import org.evsyukov.hermes.Connection
 import org.evsyukov.hermes.R
@@ -53,6 +55,7 @@ import org.evsyukov.hermes.ui.chat.DraftKey
 import org.evsyukov.hermes.ui.chat.Shared
 import org.evsyukov.hermes.ui.viewer.ViewerFile
 import java.io.File
+import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.WeakHashMap
@@ -228,13 +231,18 @@ internal suspend fun checkServer(
 enum class LocalSignOutResult { COMPLETE, INCOMPLETE, SUPERSEDED, REJECTED, FAILED }
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
-class MainViewModel(
+class MainViewModel internal constructor(
     val container: AppContainer,
+    restoredTask: Bundle?,
     /** Looks the query up; a test controls the answers without a server. */
     searchChats: suspend (Connection, String) -> List<SearchHit> = { connection, query ->
         connection.session.chat.search(query)
     },
 ) : ViewModel() {
+    constructor(container: AppContainer) : this(container, restoredTask = null)
+    constructor(container: AppContainer, searchChats: suspend (Connection, String) -> List<SearchHit>) :
+        this(container, restoredTask = null, searchChats = searchChats)
+
     val stack = mutableStateListOf<Screen>()
 
     private val _sidebar = MutableStateFlow(SidebarState())
@@ -309,6 +317,7 @@ class MainViewModel(
 
     /** A chat asked for before the server connection exists, e.g. by a notification at a cold start. */
     private var pendingChat: Pair<String?, String>? = null
+    private var pendingTask = restoredTask?.takeIf { it.containsKey(TASK_OWNER) }
 
     /** Numbers settings visits, so two visits are different routes. */
     private val routeVisits = AtomicLong()
@@ -319,7 +328,7 @@ class MainViewModel(
      * connection does not take its draft with it; this map only lets a controller ask for the draft
      * it was opened with. Its keys are weak: a closed controller is not kept alive for its draft.
      */
-    private data class DraftBinding(val connection: Connection, val draft: ChatDraft, val memory: ChatDraftMemory)
+    private data class DraftBinding(val connection: Connection, val draft: ChatDraft, val memory: ChatDraftMemory, val taskOwner: String?)
     private val draftBindings = WeakHashMap<ChatController, DraftBinding>()
 
     /** The screen of the current chat is up in an app in front; a chat opened now starts shown or hidden by it. */
@@ -336,6 +345,7 @@ class MainViewModel(
 
     init {
         viewModelScope.launch {
+            var restoringTask = pendingTask != null
             container.connection.collectLatest { connection ->
                 if (connection != null) beforeInitialConnection?.invoke(connection)
                 val hasCurrentAccess = connection != null && accessConnection === connection &&
@@ -357,10 +367,15 @@ class MainViewModel(
                     _access.value = Access.UNKNOWN
                     _accessError.value = null
                 }
+                val task = pendingTask
                 val owner = awaitInitialOwner(connection)
                 showCachedChats(connection, owner)
-                // A full memory has no slot for another new chat; the last stored chat can still open.
-                if (!newChat(connection, owner)) draftsOf(connection).mostRecentChatId()?.let { openChat(it, connection, owner) }
+                val restored = task != null && pendingTask === task && restoreTask(task, connection, owner)
+                // A fallback after a delayed restore only fills the empty chat beneath newer routes.
+                if (!restored && (!restoringTask || _chat.value == null)) {
+                    initialChat(connection, owner, rejectedId = task?.getString(TASK_CHAT), clearScreens = !restoringTask)
+                }
+                restoringTask = false
                 pendingChat?.let { (server, id) ->
                     pendingChat = null
                     if ((server ?: container.servers.initialActiveId) == owner.profileId) openChat(id, connection, owner)
@@ -410,6 +425,106 @@ class MainViewModel(
             admitted != null
         }
         return checkNotNull(admitted)
+    }
+
+    private fun taskOwner(origin: Connection, owner: WorkOwner): String? = origin.session.publish(owner) {
+        if (container.connection.value !== origin || container.servers.state.value.active != origin.session.profile ||
+            origin.session.revoked(owner)) return@publish null
+        // Use the durable endpoint/account/retirement namespace, not an in-process generation or raw account data.
+        (owner.profileId + "\n" + origin.session.historyPrefix(owner)).encodeUtf8().sha256().hex()
+    }
+
+    internal fun saveTaskDestination(): Bundle {
+        val origin = container.connection.value ?: return pendingTask ?: Bundle.EMPTY
+        val owner = origin.session.owner()
+        val key = taskOwner(origin, owner) ?: return Bundle.EMPTY
+        pendingTask?.takeIf { it.getString(TASK_OWNER) == key }?.let { return it }
+        val chat = _chat.value?.takeIf { draftOf(it, origin) != null && draftBindings[it]?.taskOwner == key }
+        val id = chat?.storedId?.takeUnless { origin.session.historyDeleted(owner, it) }
+        val routes = arrayListOf<String>()
+        for (screen in stack) {
+            routes += when (screen) {
+                is Screen.Settings -> "settings"
+                Screen.Licenses -> "licenses"
+                Screen.Search -> "search"
+                is Screen.Admin -> "admin:${screen.section?.name.orEmpty()}"
+                is Screen.ServerEdit -> when (screen.id) {
+                    null -> "add-server"
+                    owner.profileId -> "edit-server"
+                    else -> break
+                }
+                is Screen.Viewer -> break // Its loader and file access cannot survive the process.
+            }
+        }
+        return Bundle().apply {
+            putString(TASK_OWNER, key)
+            putString(TASK_CHAT, id)
+            putStringArrayList(TASK_ROUTES, routes)
+        }
+    }
+
+    private fun initialChat(connection: Connection, owner: WorkOwner, rejectedId: String? = null, clearScreens: Boolean = true) {
+        // A full memory has no slot for another new chat; the last stored chat can still open.
+        if (!newChat(connection, owner, clearScreens)) draftsOf(connection).mostRecentChatId {
+            it != rejectedId && !connection.session.historyDeleted(owner, it)
+        }?.let {
+            openChat(it, connection, owner, clearScreens)
+        }
+    }
+
+    private suspend fun canRestoreTaskChat(origin: Connection, owner: WorkOwner, id: String): Boolean {
+        val session = origin.session
+        val exists = withTimeoutOrNull(TASK_LOOKUP_TIMEOUT_MS) {
+            try { session.chatFor(owner).exists(id) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (failure: HermesException) {
+                when (failure.status) {
+                    408, 429, in 500..599 -> null
+                    else -> false
+                }
+            }
+            catch (_: SignInRequiredException) { false }
+            catch (_: IOException) { null }
+            catch (_: Exception) { false }
+        }
+        if (exists != null) return exists
+        // An unavailable server can only fall back to the owner's durable transcript.
+        return try { session.savedHistory(owner, id) != null }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { false }
+    }
+
+    private suspend fun restoreTask(task: Bundle, origin: Connection, owner: WorkOwner): Boolean {
+        val key = task.getString(TASK_OWNER) ?: return false
+        val session = origin.session
+        try {
+            if (taskOwner(origin, owner) != key) return false
+            val savedId = task.getString(TASK_CHAT)
+            val id = savedId?.takeIf {
+                !session.historyDeleted(owner, it) && canRestoreTaskChat(origin, owner, it)
+            }
+            if (pendingTask !== task || taskOwner(origin, owner) != key) return false
+            if (id == null || session.historyDeleted(owner, id) || !openChat(id, origin, owner)) {
+                initialChat(origin, owner, rejectedId = savedId)
+            }
+            for (route in task.getStringArrayList(TASK_ROUTES).orEmpty()) {
+                when (route) {
+                    "settings" -> pushSettings()
+                    "licenses" -> push(Screen.Licenses)
+                    "search" -> showSearch()
+                    "add-server" -> push(Screen.ServerEdit(null))
+                    "edit-server" -> push(Screen.ServerEdit(owner.profileId))
+                    "admin:" -> push(Screen.Admin())
+                    else -> {
+                        val section = AdminSection.entries.firstOrNull { "admin:${it.name}" == route } ?: break
+                        push(Screen.Admin(section))
+                    }
+                }
+            }
+            return true
+        } finally {
+            if (pendingTask === task) pendingTask = null
+        }
     }
 
     /**
@@ -513,6 +628,7 @@ class MainViewModel(
 
     /** Switches the app to another saved server; its screen replaces the recovery one at once. */
     fun switchServer(id: String) {
+        pendingTask = null
         pendingChat = null
         viewModelScope.launch { container.servers.activate(id) }
     }
@@ -731,6 +847,7 @@ class MainViewModel(
 
     /** Ordinary navigation ends a result journey only after the destination is admitted. */
     fun openChat(id: String) {
+        pendingTask = null
         val connection = container.connection.value
         if (connection == null) {
             val state = container.servers.state.value
@@ -835,11 +952,12 @@ class MainViewModel(
      * chat, and [notice] says what to clear.
      */
     fun newChat(): Boolean {
+        pendingTask = null
         val connection = container.connection.value ?: return false
         return newChat(connection, connection.session.owner())
     }
 
-    private fun newChat(connection: Connection, owner: WorkOwner): Boolean {
+    private fun newChat(connection: Connection, owner: WorkOwner, clearScreens: Boolean = true): Boolean {
         if (!eligible(owner, connection)) return false
         // The first message of the open new chat is still getting its id. Handing the same draft to
         // another controller would later move the follow-up into the sending chat under its feet.
@@ -856,7 +974,7 @@ class MainViewModel(
         if (current != null && current.state.value.storedId == null && current.state.value.items.isEmpty() &&
             draftOf(current, connection) != null) {
             _searchJourney.value = null
-            stack.clear()
+            if (clearScreens) stack.clear()
             return true
         }
         val draft = memory.obtain(DraftKey.NewChat)
@@ -867,7 +985,7 @@ class MainViewModel(
         current?.close()
         _chat.value = controller(connection, null, draft, owner)
         _searchJourney.value = null
-        stack.clear()
+        if (clearScreens) stack.clear()
         return true
     }
 
@@ -914,6 +1032,7 @@ class MainViewModel(
         // has no owner yet, so it changes no visibility rather than comparing with an unset value.
         var owner: ChatController? = null
         val memory = draftsOf(connection)
+        val taskOwner = taskOwner(connection, initialOwner)
         if (id != null) beforeStoredController?.invoke(connection, initialOwner)
         val created = ChatController(
             connection.session, connection.socket, viewModelScope, container.strings, id,
@@ -957,7 +1076,7 @@ class MainViewModel(
             initialOwner = initialOwner,
         )
         owner = created
-        draftBindings[created] = DraftBinding(connection, draft, memory)
+        draftBindings[created] = DraftBinding(connection, draft, memory, taskOwner)
         return created
     }
 
@@ -1239,6 +1358,7 @@ class MainViewModel(
     }
 
     fun push(screen: Screen) {
+        pendingTask = null
         stack.add(screen)
         // The screen covers the chat: its answers are not being read, so they are announced.
         container.turns.visibleChat = null
@@ -1288,6 +1408,10 @@ class MainViewModel(
         const val PAGE = 50
         const val RETURN_URL = "org.evsyukov.hermes://signed-in"
 
+        private const val TASK_OWNER = "owner"
+        private const val TASK_CHAT = "chat"
+        private const val TASK_ROUTES = "routes"
+        private const val TASK_LOOKUP_TIMEOUT_MS = 3_000L
         private const val TAG = "HermesMain"
     }
 }

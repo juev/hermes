@@ -144,6 +144,8 @@ class ServerSession(
 
     internal fun historyPrefix(owner: WorkOwner) = authority.historyPrefix(owner, observationServer)
 
+    internal fun historyDeleted(owner: WorkOwner, id: String) = authority.historyDeleted(profile.id, historyPrefix(owner) + id)
+
     internal fun historyScope(owner: WorkOwner, id: String): String {
         val key = historyPrefix(owner) + id
         return "${authority.historyVersion(profile.id, key)}:$key"

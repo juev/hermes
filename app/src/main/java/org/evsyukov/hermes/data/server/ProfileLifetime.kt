@@ -76,6 +76,7 @@ class ProfileLifetime private constructor(private val backing: Any) {
     private data class HistoryVersion(val revision: Long = 0L, val lastDelete: Long = 0L)
     private val historyVersions = ConcurrentHashMap<Pair<String, String>, HistoryVersion>()
     internal fun historyVersion(profile: String, key: String) = historyVersions[profile to key]?.revision ?: 0L
+    internal fun historyDeleted(profile: String, key: String) = (historyVersions[profile to key]?.lastDelete ?: 0L) > 0L
 
     // Under historyGate, an undo supersedes reads, but only another DELETE supersedes a DELETE.
     internal fun invalidateHistory(profile: String, key: String, deleting: Long? = null): Boolean {

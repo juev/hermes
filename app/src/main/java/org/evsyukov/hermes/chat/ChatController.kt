@@ -325,6 +325,7 @@ class ChatController(
     /** What the screen sees: the state as of the last change made while the chat was shown. */
     private val published = MutableStateFlow(_state.value)
     val state: StateFlow<ChatState> = published.asStateFlow()
+    internal val storedId: String? get() = _state.value.storedId
 
     /** The chat is on the screen of an app in front. */
     @Volatile

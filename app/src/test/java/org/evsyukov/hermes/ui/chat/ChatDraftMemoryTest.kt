@@ -76,6 +76,8 @@ class ChatDraftMemoryTest {
         val second = checkNotNull(memory.obtain(DraftKey.Chat("two"))).apply { text = "two" }
 
         assertThat(memory.obtain(DraftKey.Chat("three"))).isNull()
+        assertThat(memory.mostRecentChatId { it != "two" }).isEqualTo("one")
+        assertThat(memory.mostRecentChatId { false }).isNull()
 
         assertThat(memory.obtain(DraftKey.Chat("one"))).isSameInstanceAs(first)
         assertThat(memory.obtain(DraftKey.Chat("two"))).isSameInstanceAs(second)
