@@ -81,6 +81,28 @@ class AccessRecoveryTest {
     }
 
     @Test
+    fun `a foreground wake after offline backoff still requires a successful access check`() = runTest {
+        val access = MutableStateFlow(Access.OFFLINE)
+        val wakes = MutableSharedFlow<Unit>()
+        var inForeground = false
+        val checks = mutableListOf<Long>()
+        val recovery = OfflineRecovery(access, { inForeground }) { checks += testScheduler.currentTime }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { recovery.follow(wakes) }
+
+        testScheduler.advanceTimeBy(18_000)
+        assertThat(checks).isEmpty()
+        inForeground = true
+        wakes.emit(Unit)
+
+        assertThat(checks).containsExactly(18_000L)
+        assertThat(access.value).isEqualTo(Access.OFFLINE)
+        access.value = Access.SIGN_IN
+        wakes.emit(Unit)
+        testScheduler.advanceTimeBy(10_000)
+        assertThat(checks).containsExactly(18_000L)
+    }
+
+    @Test
     fun `retry only while visible and not already checking`() = runTest {
         val access = MutableStateFlow(Access.OFFLINE)
         var checks = 0

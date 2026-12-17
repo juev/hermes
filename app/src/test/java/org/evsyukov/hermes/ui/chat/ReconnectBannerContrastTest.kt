@@ -74,6 +74,7 @@ class ReconnectBannerContrastTest {
                     controller = controller, settings = Settings(), serverName = "Home", connected = false,
                     onMenu = {}, onNewChat = {}, openFile = {}, loadFile = { null }, loadModels = { error("not opened") },
                     openLocal = {}, onShown = { _, _ -> }, draft = ChatDraft(),
+                    showReconnectWarning = true, retryAccess = {},
                 )
             }
         }

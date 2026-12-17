@@ -506,7 +506,16 @@ class GatewaySocket(
     }
 
     private fun handle(text: String, via: WebSocket, number: Long, listener: Listener? = null) {
-        if (!current(number)) return
+        val current = locked {
+            if (attempt != number) return@locked false
+            // An ordinary RPC reply also proves that the probed transport is alive.
+            if (http.holds(connectorOwner)) {
+                lastFrameAt = System.currentTimeMillis()
+                frames.incrementAndGet()
+            }
+            true
+        }
+        if (!current) return
         // A terminal reply must finish its original waiter even after retirement. It publishes no
         // event/ready state; request() rechecks authority before returning the result to its caller.
         val reply = runCatching { HermesJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
@@ -524,11 +533,8 @@ class GatewaySocket(
     }
 
     private fun handleAdmitted(text: String, via: WebSocket, number: Long, listener: Listener?, owner: WorkOwner?) {
-        // A frame of an attempt that is over, handed over late by its listener, belongs to no connection
-        // the socket has: it neither tells the app anything nor counts as a sign of life.
+        // A late frame from an attempt that ended during parsing must not publish an event.
         if (!current(number)) return
-        lastFrameAt = System.currentTimeMillis()
-        frames.incrementAndGet()
         val frame = try {
             HermesJson.parseToJsonElement(text) as? JsonObject
         } catch (e: Exception) {

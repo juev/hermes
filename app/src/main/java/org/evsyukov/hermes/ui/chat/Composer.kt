@@ -85,6 +85,7 @@ fun Composer(
     onSend: () -> Unit,
     onError: (String) -> Unit,
     onOpen: (LocalAttachment) -> Unit,
+    sendEnabled: Boolean = true,
 ) {
     val colors = ChatTheme.colors
     val context = LocalContext.current
@@ -125,7 +126,7 @@ fun Composer(
             }
         }
         // One row: the buttons sit at the bottom edge, so a field grown past one line keeps them next to its last line.
-        val canSend = text.isNotBlank() || attachments.isNotEmpty()
+        val canSend = sendEnabled && (text.isNotBlank() || attachments.isNotEmpty())
         Row(verticalAlignment = Alignment.Bottom) {
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Outlined.Add, stringResource(R.string.composer_attach), tint = colors.text) }

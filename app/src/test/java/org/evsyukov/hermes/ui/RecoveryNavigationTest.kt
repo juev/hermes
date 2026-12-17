@@ -8,12 +8,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.Density
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -92,9 +98,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * The recovery screens are the only way out of a server that is down or signed out, so they must
- * reach another saved server and the local settings without probing the server first. The state of a
- * sign-in belongs to one server: switching servers may not carry the route, browser page or error of
+ * The chat drawer and sign-in screen must reach another saved server and the local settings
+ * without probing the server first. A sign-in belongs to one server: switching servers may not carry
+ * the route, browser page or error of
  * the old one, and an answer about a server that is no longer current may not overwrite the current one.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -310,12 +316,17 @@ class RecoveryNavigationTest {
         }
         start(listOf(profile), profile.id)
         show()
-        waitForText(context.getString(R.string.setup_offline_title))
+        waitForText(context.getString(R.string.chat_reconnecting))
+        compose.onNodeWithContentDescription(context.getString(R.string.composer_hint)).performTextInput("offline draft")
+        compose.onNodeWithContentDescription(context.getString(R.string.common_send)).assertIsNotEnabled()
+        openChatsDrawer()
         waitForText("Offline transcript")
         compose.onNodeWithText("Offline transcript").performClick()
         compose.waitUntil(15_000) { viewModel?.chat?.value?.state?.value?.items?.singleOrNull()?.key == "u1" }
         waitForText(context.getString(R.string.chat_reconnecting))
-        waitForText("Offline transcript")
+        compose.onNode(hasText("Offline transcript") and hasAnyAncestor(hasTestTag("transcript"))).assertIsDisplayed()
+        compose.onNodeWithTag("chat-new").performClick()
+        waitForText("offline draft")
     }
 
     @Test
@@ -328,8 +339,9 @@ class RecoveryNavigationTest {
 
         show()
 
-        waitForText(context.getString(R.string.setup_offline_title))
+        waitForText(context.getString(R.string.chat_reconnecting))
         compose.onNodeWithText(context.getString(R.string.setup_retry)).assertIsDisplayed()
+        openChatsDrawer()
         compose.onNodeWithContentDescription(context.getString(R.string.common_settings)).assertIsDisplayed()
 
         val probesBefore = dispatcherA.paths.count { it.endsWith("/api/status") }
@@ -338,12 +350,13 @@ class RecoveryNavigationTest {
         compose.onNodeWithText(context.getString(R.string.settings_haptics)).performClick()
         compose.waitUntil(10_000) { !app.settings.current.value.haptics }
 
-        // Returning lands on the same recovery screen, and the settings never asked the server.
+        // Returning lands on the same chat, and the settings never asked the server.
         compose.onNodeWithContentDescription(context.getString(R.string.common_back)).performClick()
-        waitForText(context.getString(R.string.setup_offline_title))
+        waitForText(context.getString(R.string.chat_reconnecting))
         assertThat(dispatcherA.paths.count { it.endsWith("/api/status") }).isEqualTo(probesBefore)
 
-        compose.onNodeWithText("Alpha").performClick()
+        openChatsDrawer()
+        compose.onNode(hasText("Alpha") and hasClickAction()).performClick()
         compose.onNodeWithText("Beta").performClick()
         compose.waitUntil(15_000) { viewModel?.connection?.value?.session?.profile?.id == profileB.id }
         compose.waitUntil(15_000) { viewModel?.access?.value == Access.OK }
@@ -624,29 +637,32 @@ class RecoveryNavigationTest {
     @Test
     @Config(qualifiers = "ru-rRU-w360dp-h640dp")
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
-    fun `the Russian recovery screen keeps settings and retry reachable at a large font`() = runBlocking<Unit> {
+    fun `the Russian offline chat keeps settings and retry reachable at a large font`() = runBlocking<Unit> {
         val dispatcherA = RecoveryDispatcher(failing = true, detail = "Сервер недоступен. ".repeat(40))
         val profileA = profile("a", LONG_NAME, server(dispatcherA))
         val profileB = profile("b", "Beta", server(RecoveryDispatcher()))
         val app = start(listOf(profileA, profileB), active = profileA.id)
         showLargeFont()
 
-        waitForText(context.getString(R.string.setup_offline_title))
+        waitForText(context.getString(R.string.chat_reconnecting))
+        assertThat(compose.onAllNodes(hasText("Сервер недоступен.", substring = true)).fetchSemanticsNodes()).isEmpty()
 
-        // Settings stays on the screen, outside the scroll of a long error.
+        // Settings stays in the drawer's fixed footer, even at a large font.
+        openChatsDrawer()
         compose.onNodeWithContentDescription(context.getString(R.string.common_settings)).performClick()
         waitForText(context.getString(R.string.settings_appearance))
         compose.onNodeWithContentDescription(context.getString(R.string.common_back)).performClick()
-        waitForText(context.getString(R.string.setup_offline_title))
+        waitForText(context.getString(R.string.chat_reconnecting))
 
-        // Retry is below the fold with this error: a scroll and a tap still reach it.
+        // Retry stays alongside the nonblocking warning, and a failed recheck does not dismiss it.
         val probes = dispatcherA.paths.count { it.endsWith("/api/status") }
-        compose.onNodeWithText(context.getString(R.string.setup_retry)).performScrollTo().performClick()
+        compose.onNodeWithText(context.getString(R.string.setup_retry)).assertIsDisplayed().performClick()
         compose.waitUntil(15_000) { dispatcherA.paths.count { it.endsWith("/api/status") } > probes }
-        waitForText(context.getString(R.string.setup_offline_title))
+        compose.onNodeWithText(context.getString(R.string.chat_reconnecting)).assertIsDisplayed()
 
         // The saved servers and the way to add one open from the pinned footer by a tap.
-        compose.onNodeWithText(LONG_NAME).performClick()
+        openChatsDrawer()
+        compose.onNode(hasText(LONG_NAME) and hasClickAction()).performClick()
         waitForText("Beta")
         compose.onNodeWithText(context.getString(R.string.sidebar_configure, LONG_NAME)).assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.sidebar_add_server)).assertIsDisplayed()
@@ -1201,6 +1217,11 @@ class RecoveryNavigationTest {
         CompositionLocalProvider(LocalDensity provides Density(density.density, density.fontScale * 2f)) {
             HermesApp(requireNotNull(viewModel))
         }
+    }
+
+    private fun openChatsDrawer() {
+        compose.onNodeWithTag("chat-menu").performClick()
+        compose.onNodeWithContentDescription(context.getString(R.string.common_settings)).assertIsDisplayed()
     }
 
     private fun waitForText(text: String) {

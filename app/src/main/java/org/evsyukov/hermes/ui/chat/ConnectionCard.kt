@@ -71,6 +71,7 @@ class ConnectionActions(
     /** Starts connecting an app of the directory and gives its sign-in link. */
     val connectApp: suspend (ConnectorApp) -> String?,
     val openUrl: (String) -> Unit,
+    val connected: Boolean = true,
 )
 
 /**
@@ -100,7 +101,7 @@ fun ConnectionCard(connection: ConnectionOp, actions: ConnectionActions) {
             }
         }
         if (!connection.settled && connection.targets.any { !resolved(it) }) {
-            OutlinedButton(onClick = { actions.proceed(connection.opId) }, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(onClick = { actions.proceed(connection.opId) }, enabled = actions.connected, modifier = Modifier.fillMaxWidth()) {
                 Text(stringResource(R.string.connect_continue), color = colors.text)
             }
         }
@@ -175,9 +176,9 @@ private fun ConnectorRow(connection: ConnectionOp, target: ConnectionTarget, act
             when (target.state) {
                 TargetState.PENDING, TargetState.INITIATED -> {
                     val url = target.connectUrl
-                    RowButton(stringResource(R.string.connect_connect), enabled = url != null) { url?.let { actions.openLink(connection.opId, target.name, it) } }
+                    RowButton(stringResource(R.string.connect_connect), enabled = actions.connected && url != null) { url?.let { actions.openLink(connection.opId, target.name, it) } }
                 }
-                TargetState.FAILED, TargetState.EXPIRED -> RowButton(stringResource(R.string.connect_try_again)) { actions.retry(connection.opId, target.name) }
+                TargetState.FAILED, TargetState.EXPIRED -> RowButton(stringResource(R.string.connect_try_again), enabled = actions.connected) { actions.retry(connection.opId, target.name) }
                 else -> Unit
             }
         }
@@ -216,17 +217,17 @@ private fun McpRow(connection: ConnectionOp, target: ConnectionTarget, actions: 
         if (!connection.settled) {
             val url = target.connectUrl
             when {
-                target.state == TargetState.PENDING && target.action != "authorize" -> RowButton(verb) {
+                target.state == TargetState.PENDING && target.action != "authorize" -> RowButton(verb, enabled = actions.connected) {
                     if (target.requiredEnv.isEmpty()) actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = true))) else setup = true
                 }
                 target.state == TargetState.INITIATED && url != null -> {
                     if (target.name in connection.opened) Waiting(stringResource(R.string.connect_waiting_browser))
-                    RowButton(if (target.action == "authorize") verb else stringResource(R.string.connect_open_browser)) { actions.openLink(connection.opId, target.name, url) }
+                    RowButton(if (target.action == "authorize") verb else stringResource(R.string.connect_open_browser), enabled = actions.connected) { actions.openLink(connection.opId, target.name, url) }
                 }
                 target.state == TargetState.INITIATED || target.state == TargetState.PENDING -> Waiting(verb)
                 target.state == TargetState.FAILED || target.state == TargetState.EXPIRED -> {
                     target.detail.takeIf { it.isNotBlank() }?.let { Text(it, color = colors.dangerText, fontSize = 13.sp) }
-                    RowButton(stringResource(R.string.connect_try_again)) { actions.retry(connection.opId, target.name) }
+                    RowButton(stringResource(R.string.connect_try_again), enabled = actions.connected) { actions.retry(connection.opId, target.name) }
                 }
             }
         }
@@ -237,9 +238,10 @@ private fun McpRow(connection: ConnectionOp, target: ConnectionTarget, actions: 
             note = target.instructions,
             fields = target.requiredEnv,
             confirm = stringResource(R.string.connect_connect),
+            connected = actions.connected,
             onDismiss = {
                 setup = false
-                actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = false)))
+                if (actions.connected) actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = false)))
             },
             onConfirm = { env ->
                 setup = false
@@ -251,7 +253,7 @@ private fun McpRow(connection: ConnectionOp, target: ConnectionTarget, actions: 
 
 /** The credentials an install asks for; Cancel skips the row. */
 @Composable
-private fun EnvDialog(title: String, note: String?, fields: List<EnvField>, confirm: String, onDismiss: () -> Unit, onConfirm: (Map<String, String>) -> Unit) {
+private fun EnvDialog(title: String, note: String?, fields: List<EnvField>, confirm: String, connected: Boolean, onDismiss: () -> Unit, onConfirm: (Map<String, String>) -> Unit) {
     val values = remember { mutableStateMapOf<String, String>().apply { fields.forEach { if (!it.secret) put(it.name, it.default) } } }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -263,7 +265,7 @@ private fun EnvDialog(title: String, note: String?, fields: List<EnvField>, conf
             }
         },
         confirmButton = {
-            TextButton(enabled = fields.none { it.required && values[it.name].isNullOrBlank() }, onClick = { onConfirm(values.filterValues { it.isNotEmpty() }) }) { Text(confirm) }
+            TextButton(enabled = connected && fields.none { it.required && values[it.name].isNullOrBlank() }, onClick = { onConfirm(values.filterValues { it.isNotEmpty() }) }) { Text(confirm) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
     )
@@ -316,8 +318,8 @@ private fun CatalogRow(connection: ConnectionOp, target: ConnectionTarget, actio
             target.state == TargetState.FAILED || target.state == TargetState.EXPIRED -> {
                 Text(listOf(stringResource(R.string.connect_failed), target.detail).filter { it.isNotBlank() }.joinToString(" · "), color = colors.dangerText, fontSize = 13.sp)
                 when {
-                    !connection.settled -> RowButton(stringResource(R.string.connect_try_again)) { actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = true))) }
-                    plugin -> RowButton(stringResource(R.string.connect_try_again)) { actions.reinstall(connection.opId, target.name) }
+                    !connection.settled -> RowButton(stringResource(R.string.connect_try_again), enabled = actions.connected) { actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = true))) }
+                    plugin -> RowButton(stringResource(R.string.connect_try_again), enabled = actions.connected) { actions.reinstall(connection.opId, target.name) }
                 }
             }
             target.state == TargetState.SKIPPED -> Text(stringResource(R.string.connect_state_skipped), color = colors.secondaryText, fontSize = 13.sp)
@@ -327,11 +329,11 @@ private fun CatalogRow(connection: ConnectionOp, target: ConnectionTarget, actio
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             else -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = true))) }, modifier = Modifier.weight(1f)) {
+                OutlinedButton(onClick = { actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = true))) }, enabled = actions.connected, modifier = Modifier.weight(1f)) {
                     Text(stringResource(R.string.connect_install), color = colors.text)
                 }
-                OutlinedButton(onClick = { advanced = true }, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.connect_advanced), color = colors.text, maxLines = 1) }
-                TextButton(onClick = { actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = false))) }) { Text(stringResource(R.string.connect_skip), color = colors.secondaryText) }
+                OutlinedButton(onClick = { advanced = true }, enabled = actions.connected, modifier = Modifier.weight(1f)) { Text(stringResource(R.string.connect_advanced), color = colors.text, maxLines = 1) }
+                TextButton(onClick = { actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = false))) }, enabled = actions.connected) { Text(stringResource(R.string.connect_skip), color = colors.secondaryText) }
             }
         }
     }
@@ -448,7 +450,7 @@ private fun AdvancedDialog(target: ConnectionTarget, actions: ConnectionActions,
             }
         },
         confirmButton = {
-            TextButton(enabled = ready, onClick = {
+            TextButton(enabled = ready && actions.connected, onClick = {
                 val env = values.filterValues { it.isNotEmpty() }.toMutableMap()
                 env["force"] = if (force) "1" else "0"
                 catalog.targetProfile?.let { env["target_profile"] = it }
@@ -492,7 +494,13 @@ private fun DirectoryCard(connection: ConnectionOp, suggested: List<String>, act
     val busy = remember { mutableStateMapOf<String, Boolean>() }
     val failed = remember { mutableStateMapOf<String, Boolean>() }
     var query by remember { mutableStateOf("") }
-    val apps by produceState<Result<List<ConnectorApp>>?>(null, connection.opId) { value = runCatching { actions.directory() } }
+    val apps by produceState<Result<List<ConnectorApp>>?>(null, connection.opId, actions.connected) {
+        if (actions.connected && value?.isSuccess != true) {
+            value = try { Result.success(actions.directory()) }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { Result.failure(e) }
+        }
+    }
     Text(stringResource(R.string.connect_title_directory), color = colors.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
     if (connection.settled) {
         Text(stringResource(R.string.connect_directory_closed), color = colors.secondaryText, fontSize = 13.sp)
@@ -500,7 +508,7 @@ private fun DirectoryCard(connection: ConnectionOp, suggested: List<String>, act
     }
     val result = apps
     when {
-        result == null -> CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+        result == null -> if (actions.connected) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
         result.isFailure -> Text(result.exceptionOrNull()?.message.orEmpty(), color = colors.dangerText, fontSize = 13.sp)
         else -> {
             val all = result.getOrThrow()
@@ -523,7 +531,7 @@ private fun DirectoryCard(connection: ConnectionOp, suggested: List<String>, act
                         else -> stringResource(R.string.connect_state_not_connected)
                     }
                     Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = busy[app.slug] != true) {
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(enabled = actions.connected && busy[app.slug] != true) {
                             busy[app.slug] = true
                             failed.remove(app.slug)
                             scope.launch {
@@ -543,7 +551,7 @@ private fun DirectoryCard(connection: ConnectionOp, suggested: List<String>, act
             }
         }
     }
-    OutlinedButton(onClick = { actions.proceed(connection.opId) }, enabled = apps != null, modifier = Modifier.fillMaxWidth()) {
+    OutlinedButton(onClick = { actions.proceed(connection.opId) }, enabled = actions.connected && apps != null, modifier = Modifier.fillMaxWidth()) {
         Text(stringResource(R.string.connect_continue), color = colors.text)
     }
 }

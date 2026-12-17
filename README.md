@@ -102,8 +102,10 @@ drawer, a new chat from the pencil button or by pulling the chat up past its las
   app and opens the system list to change it. Push needs no exemption: the distributor holds the
   connection.
 - Opened conversations stay in private app storage. The phone shows saved messages offline,
-  refreshes the newest page first and fills in missing history automatically. The offline screen
-  lists saved chats. Deleting a chat, signing out or removing a server removes its local history.
+  refreshes the newest page first and fills in missing history automatically. During reconnect,
+  use the chat drawer to open saved conversations. You can keep writing a draft while offline.
+  Reconnection starts immediately; a warning with Retry appears after three seconds without
+  chat access. Deleting a chat, signing out or removing a server removes its local history.
   Clearing the temporary cache does not. The cache limit (500 MB by default under Settings → Data)
   covers temporary responses, not saved messages. Attachment downloads are cached separately.
   On upgrade, open a chat online once to populate its history. Old temporary responses are not

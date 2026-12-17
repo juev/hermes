@@ -55,6 +55,7 @@ import org.evsyukov.hermes.data.remote.string
 import org.evsyukov.hermes.data.server.ServerSession
 import org.evsyukov.hermes.data.server.WorkOwner
 import java.io.IOException
+import java.net.UnknownHostException
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -191,17 +192,17 @@ class ChatController(
     )
 
     /** Per-operation carrier. A root without a ready transport binds once, never to its replacement. */
-    private class Work(val owner: WorkOwner, val chat: String?, transport: Long, val observationTicket: ObservationTicket? = null, val publicObservationProducer: Boolean = false, val historyItemsAtAction: List<ChatItem>? = null) {
+    private class Work(val owner: WorkOwner, val chat: String?, transport: Long, val observationTicket: ObservationTicket? = null, val publicObservationProducer: Boolean = false, val historyItemsAtAction: List<ChatItem>? = null, val automaticLoad: Boolean = false) {
         val transport = AtomicLong(transport)
     }
     private val workContext = ThreadLocal<Work?>()
-    private fun captureWork(owner: WorkOwner = session.owner(), inheritedTicket: ObservationTicket? = null, publicObservationProducer: Boolean = false, showStoredHistory: Boolean = false): Work {
+    private fun captureWork(owner: WorkOwner = session.owner(), inheritedTicket: ObservationTicket? = null, publicObservationProducer: Boolean = false, showStoredHistory: Boolean = false, automaticLoad: Boolean = false): Work {
         val transport = socket.transport.value
         val real = socket as? org.evsyukov.hermes.data.remote.GatewaySocket
         val eligibleTransport = if (real != null && real.ownerOn(transport) != owner) 0L else transport
-        return Work(owner, _state.value.storedId, eligibleTransport, inheritedTicket ?: session.observations.capture(owner.profileId, session.observationServer, _state.value.storedId.orEmpty()), publicObservationProducer, if (showStoredHistory) current.items else null)
+        return Work(owner, _state.value.storedId, eligibleTransport, inheritedTicket ?: session.observations.capture(owner.profileId, session.observationServer, _state.value.storedId.orEmpty()), publicObservationProducer, if (showStoredHistory) current.items else null, automaticLoad)
     }
-    private val initialWork = captureWork(initialOwner)
+    private val initialWork = captureWork(initialOwner, automaticLoad = true)
 
     @Volatile private var readingPlace = storedId?.let { session.ReadingPlace(initialOwner, it) }
     @Volatile internal var readingPosition: ReadingPosition? = null
@@ -683,7 +684,7 @@ class ChatController(
                 // newer authorization (even on the same Connection); it cannot authorize this
                 // retained chat to reload on its own. A fresh explicit action can start new work.
                 val owner = liveOwner?.takeIf(::holds) ?: lastLoadOwner ?: initialWork.owner
-                val origin = captureWork(owner, liveObservationTicket)
+                val origin = captureWork(owner, liveObservationTicket, automaticLoad = true)
                 beforeReconnectEnqueue?.invoke()
                 // The initial observation can wait while another load joins this transport.
                 // Recheck at the actual binding/queue mutation under the same publication order
@@ -855,7 +856,7 @@ class ChatController(
             val real = socket as? org.evsyukov.hermes.data.remote.GatewaySocket
             val replacement = if (holds(origin.owner) && currentTransport != 0L && origin.transport.get() != 0L &&
                 currentTransport != origin.transport.get() && validJoin() == 0L &&
-                (real == null || real.ownerOn(currentTransport) == origin.owner)) Work(origin.owner, origin.chat, currentTransport, origin.observationTicket) else null
+                (real == null || real.ownerOn(currentTransport) == origin.owner)) Work(origin.owner, origin.chat, currentTransport, origin.observationTicket, automaticLoad = true) else null
             origin = queued ?: rejoin?.takeIf { socket.connections.value != joinedGeneration.get() || validJoin() == 0L } ?: replacement
         }
     }
@@ -873,6 +874,23 @@ class ChatController(
         } finally {
             clearRevokedHistory(origin.owner)
             completed.complete(Unit)
+        }
+    }
+
+    /** Retry only background reads and the wait before a socket RPC, never the RPC itself. */
+    private suspend fun <T> retryAutomaticDns(origin: Work, readiness: Boolean = false, wanted: () -> Boolean = { !closed && holds(origin.owner) }, read: suspend () -> T): T {
+        if (!origin.automaticLoad) return read()
+        val pauses = longArrayOf(500, 750, 1_000, 750).iterator()
+        while (true) {
+            try {
+                return read()
+            } catch (e: IOException) {
+                // A failed upgrade wraps the resolver error; HTTP reads get it directly.
+                val dns = e is UnknownHostException || (readiness && e.cause is UnknownHostException)
+                if (!dns || !pauses.hasNext() || !wanted()) throw e
+                delay(pauses.nextLong())
+                if (!wanted()) throw e
+            }
         }
     }
 
@@ -903,7 +921,7 @@ class ChatController(
         }
         try {
             coroutineScope {
-                val head = async { runCatching { chat.get(id) } }
+                val head = async { runCatching { retryAutomaticDns(origin) { chat.get(id) } } }
                 // A history response must not replace live transcript changes made while it travelled.
                 val beforeHistory = synchronized(lock) {
                     flushStreamed()
@@ -911,7 +929,7 @@ class ChatController(
                 }
 
                 // Start with the newest page; backfill stays off the live join path.
-                val history = async { runCatching { chat.recentHistory(id) } }
+                val history = async { runCatching { retryAutomaticDns(origin) { chat.recentHistory(id) } } }
                 // What the chat was opened for is the transcript, so it goes on the screen as soon as
                 // HTTP answers it. The detail, the live lookup and the resume below may all be
                 // delayed, and none of them says anything the stored rows need to be read.
@@ -980,6 +998,7 @@ class ChatController(
                                 suspend fun resumeAndBind(): JoinAnswer {
                                     if (recovering) synchronized(lock) { earlyTurns = mutableListOf() }
                                     try {
+                                        if (origin.automaticLoad) retryAutomaticDns(origin, readiness = true) { awaitSocket() }
                                         return resume(id, owner).also { bindLoad(it) }
                                     } finally {
                                         if (recovering) synchronized(lock) { earlyTurns = null }
@@ -1014,7 +1033,7 @@ class ChatController(
                     !sends.protects(bound.activity) && !closed && publicationEligible(origin) &&
                     historyScope == session.historyScope(owner, id)
                 val earlyPage = if (catchUp) null else shown
-                val read = if (catchUp) runCatching { chat.recentHistory(id) } else firstRead
+                val read = if (catchUp) runCatching { retryAutomaticDns(origin) { chat.recentHistory(id) } } else firstRead
                 (read.exceptionOrNull() as? CancellationException)?.let { throw it }
                 if (!holds(owner)) return@coroutineScope
                 if (read.isSuccess) {
@@ -1237,7 +1256,7 @@ class ChatController(
             var failure: String? = null
             try {
                 while (current() && page.hasEarlier) {
-                    page = chat.earlierHistory(id, page)
+                    page = retryAutomaticDns(origin, wanted = ::current) { chat.earlierHistory(id, page) }
                     val through = shown.completeThrough
                     if (through != null && page.rows.first().rowId <= through &&
                         shown.rows.any { it.rowId == page.rows.first().rowId }) break
@@ -1356,7 +1375,7 @@ class ChatController(
         // A socket that is not ready yet is given a moment, and a transport the chat may no longer use
         // is a failure of this lookup alone: the history on its way is not the live list's to cancel.
         val ready = socket.state.value == SocketState.READY || try {
-            withTimeoutOrNull(3_000) { awaitSocket(); true } == true
+            withTimeoutOrNull(3_000) { retryAutomaticDns(operation(), readiness = true) { awaitSocket() }; true } == true
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {

@@ -138,8 +138,8 @@ data class SearchEntry(
 enum class Access { UNKNOWN, OK, SIGN_IN, OFFLINE }
 
 /**
- * Checks a server found offline again when the network comes back. A network that comes while a
- * check runs finds no offline server, so it is counted: the check that then fails runs once more.
+ * Checks a server found offline again on foreground or when the network comes back. A wake during
+ * a check is counted: if that check fails, try once more instead of waiting for the next wake.
  * An outage need not change the network. Retry while offline in the foreground, never after
  * a successful check or a request to sign in.
  */
@@ -148,19 +148,19 @@ internal class OfflineRecovery(
     private val foreground: () -> Boolean = { true },
     private val recheck: () -> Unit,
 ) {
-    private val networks = AtomicLong()
+    private val wakes = AtomicLong()
 
     /** What a check remembers from its start. */
-    fun checkStarting(): Long = networks.get()
+    fun checkStarting(): Long = wakes.get()
 
     /** The check that started with [startedAt] found the server offline. */
     fun checkFailed(startedAt: Long) {
-        if (networks.get() != startedAt && canRecover()) recheck()
+        if (wakes.get() != startedAt && canRecover()) recheck()
     }
 
     private fun canRecover() = access.value == Access.OFFLINE && foreground()
 
-    suspend fun follow(online: Flow<Unit>, canRetry: () -> Boolean = { true }) = coroutineScope {
+    suspend fun follow(wakeups: Flow<Unit>, canRetry: () -> Boolean = { true }) = coroutineScope {
         launch {
             access.collectLatest { state ->
                 var pause = 500L
@@ -171,8 +171,8 @@ internal class OfflineRecovery(
                 }
             }
         }
-        online.collect {
-            networks.incrementAndGet()
+        wakeups.collect {
+            wakes.incrementAndGet()
             if (canRecover() && canRetry()) recheck()
         }
     }
@@ -350,7 +350,7 @@ class MainViewModel(
                 .collect { (connection, event) -> event.owner?.let { refreshChats(it, connection) } }
         }
         viewModelScope.launch {
-            recovery.follow(container.online) { accessJob?.isActive != true }
+            recovery.follow(container.recoveryWakeups) { accessJob?.isActive != true }
         }
     }
 

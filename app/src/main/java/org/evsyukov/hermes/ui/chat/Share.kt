@@ -53,7 +53,7 @@ enum class QuickAction(@StringRes val label: Int, @StringRes val prompt: Int) {
 fun quickMessage(prompt: String, text: String): String = if (text.isBlank()) prompt else "$prompt\n\n${text.trim()}"
 
 @Composable
-fun QuickActions(onAction: (QuickAction) -> Unit, modifier: Modifier = Modifier) {
+fun QuickActions(onAction: (QuickAction) -> Unit, modifier: Modifier = Modifier, enabled: Boolean = true) {
     val colors = ChatTheme.colors
     Row(modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         QuickAction.entries.forEach { action ->
@@ -61,7 +61,7 @@ fun QuickActions(onAction: (QuickAction) -> Unit, modifier: Modifier = Modifier)
                 stringResource(action.label),
                 color = colors.text, fontSize = 14.sp,
                 modifier = Modifier.clip(RoundedCornerShape(16.dp)).border(1.dp, colors.composerBorder, RoundedCornerShape(16.dp))
-                    .clickable { onAction(action) }.padding(horizontal = 14.dp, vertical = 8.dp),
+                    .clickable(enabled = enabled) { onAction(action) }.padding(horizontal = 14.dp, vertical = 8.dp),
             )
         }
     }

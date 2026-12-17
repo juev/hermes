@@ -103,7 +103,6 @@
     <string name="setup_signin_inapp">Войти внутри приложения</string>
     <string name="setup_signin_cancel">Отменить</string>
     <string name="setup_server_settings">Настройки сервера</string>
-    <string name="setup_offline_title">Сервер недоступен</string>
     <string name="setup_retry">Повторить</string>
     <string name="common_back">Назад</string>
     <string name="search_placeholder">Поиск по чатам</string>

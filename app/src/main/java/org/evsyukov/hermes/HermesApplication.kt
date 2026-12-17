@@ -24,6 +24,7 @@ class HermesApplication : Application() {
                         c.socket.checkAlive()
                         container.scope.launch { container.activity.initialize(c.session) }
                     }
+                    container.wakeAccessRecovery()
                 }
             },
         )
