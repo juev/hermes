@@ -51,7 +51,14 @@ class ChatMutations(
         rpc("session.archive", buildJsonObject { put("session_key", id); put("archived", archived) })
     }
 
-    suspend fun rename(id: String, title: String) = viaSocketWhenMissing({ chat.mutate(id, title = title) }) {
+    suspend fun rename(id: String, title: String, onHttpFailure: () -> Unit = {}) = viaSocketWhenMissing({
+        try {
+            chat.mutate(id, title = title)
+        } catch (e: Exception) {
+            if (e !is CancellationException && (e as? HermesException)?.status != 404) onHttpFailure()
+            throw e
+        }
+    }) {
         val open = liveOf(id)
         val live = open ?: (
             rpc(

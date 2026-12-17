@@ -60,9 +60,12 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import java.io.IOException
+import java.net.UnknownHostException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 @RunWith(AndroidJUnit4::class)
@@ -91,6 +94,7 @@ class ConnectionChatTest {
 
     /** How many times the stored head of the chat was read, to wait for a reload to reach it. */
     private val summaryGets = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var storedTitle = "Mail"
 
     @Before
     fun setUp() {
@@ -103,8 +107,9 @@ class ConnectionChatTest {
                     // The real detail route has no is_active; only the list and the live-session list know.
                     "/api/sessions/s1" -> {
                         summaryGets.incrementAndGet()
-                        json("""{"id":"s1","title":"Mail","model":"stored-model","last_active":123.0,"input_tokens":100,"output_tokens":10}""")
+                        json("""{"id":"s1","title":"$storedTitle","model":"stored-model","last_active":123.0,"input_tokens":100,"output_tokens":10}""")
                     }
+                    "/api/sessions/s1/mutation-snapshot" -> json("{}") // Admit the PATCH instead of falling back to the socket.
                     "/api/sessions/s2" -> json("""{"id":"s2","title":"Other","model":"other-stored","input_tokens":7,"output_tokens":3,"is_active":true}""")
                     "/api/sessions/s2/messages" -> json("""{"messages":[{"id":10,"role":"user","content":"hello","timestamp":10.0},{"id":11,"role":"assistant","content":"hi","timestamp":11.0}]}""")
 
@@ -202,8 +207,8 @@ class ConnectionChatTest {
         }
     }
 
-    private fun chatFor(id: String, onRead: (String, Double, WorkOwner) -> Unit = { _, _, _ -> }, onLive: (String, String, String) -> Unit = { _, _, _ -> }): ChatController {
-        val session = ServerSession(home, OkHttpClient(), store, strings, ResponseCache(db.responses(), scope, { Long.MAX_VALUE }))
+    private fun chatFor(id: String, onRead: (String, Double, WorkOwner) -> Unit = { _, _, _ -> }, onLive: (String, String, String) -> Unit = { _, _, _ -> }, client: OkHttpClient = OkHttpClient()): ChatController {
+        val session = ServerSession(home, client, store, strings, ResponseCache(db.responses(), scope, { Long.MAX_VALUE }))
         return ChatController(session, gateway, scope, strings, id, onRead = onRead, onLive = onLive)
     }
 
@@ -452,6 +457,209 @@ class ConnectionChatTest {
     }
 
     @Test
+    fun `an automatic history load recovers after DNS fails with the socket still ready`() = runBlocking<Unit> {
+        gateway.connect()
+        val attempts = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().url.encodedPath == "/api/sessions/s1/messages" && attempts.incrementAndGet() == 1) {
+                throw UnknownHostException("test resolver failure")
+            }
+            chain.proceed(chain.request())
+        }.build()
+        val chat = chatFor("s1", client = client)
+        try {
+            withTimeout(5_000) { chat.state.first { it.connections.isNotEmpty() && !it.loading } }
+            val state = chat.state.value
+            assertThat(state.error).isNull()
+            assertThat(state.items.filterIsInstance<ChatItem.User>().map { it.text }).contains("send the report")
+            assertThat(attempts.get()).isEqualTo(2)
+            assertThat(gateway.connections.value).isEqualTo(1)
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `history warns after the grace period and recovers with no new socket connection`() = runBlocking<Unit> {
+        gateway.connect()
+        val allowHistory = AtomicBoolean()
+        val attempts = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().url.encodedPath == "/api/sessions/s1/messages") {
+                attempts.incrementAndGet()
+                if (!allowHistory.get()) throw UnknownHostException("test resolver failure")
+            }
+            chain.proceed(chain.request())
+        }.build()
+        val chat = chatFor("s1", client = client)
+        try {
+            val warned = withTimeout(8_000) { chat.state.first { it.error == "test resolver failure" && !it.loading } }
+            assertThat(warned.items.filterIsInstance<ChatItem.User>()).isEmpty()
+            val afterGrace = attempts.get()
+            withTimeout(8_000) { while (attempts.get() <= afterGrace) delay(10) }
+            assertThat(chat.state.value.error).isEqualTo("test resolver failure")
+            allowHistory.set(true)
+            val recovered = withTimeout(12_000) { chat.state.first { it.error == null && it.items.any { item -> item is ChatItem.User } } }
+            assertThat(recovered.items.filterIsInstance<ChatItem.User>().map { it.text }).contains("send the report")
+            assertThat(gateway.connections.value).isEqualTo(1)
+            assertThat(gateway.methods().count { it == "session.resume" }).isEqualTo(1)
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `automatic reconnect history never discards a hidden failed rename`() = runBlocking<Unit> {
+        gateway.connect()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().method == "PATCH") throw UnknownHostException("rename resolver failure")
+            chain.proceed(chain.request())
+        }.build()
+        val chat = chatFor("s1", client = client)
+        try {
+            withTimeout(5_000) {
+                chat.state.first { it.connections.isNotEmpty() && !it.loading }
+                checkNotNull(chat.loadCompletion).await()
+            }
+            chat.setVisible(false)
+            chat.rename("never saved")
+            withTimeout(5_000) { while (chat.working.error != "rename resolver failure") delay(10) }
+            assertThat(chat.state.value.error).isNull()
+
+            for (failHistory in listOf(true, false)) {
+                val previous = chat.loadCompletion
+                historyFails = failHistory
+                gateway.drop()
+                gateway.connect()
+                withTimeout(5_000) {
+                    while (chat.loadCompletion === previous) delay(10)
+                    checkNotNull(chat.loadCompletion).await()
+                }
+                assertThat(chat.working.error).isEqualTo("rename resolver failure")
+            }
+            chat.setVisible(true)
+            assertThat(chat.state.value.error).isEqualTo("rename resolver failure")
+            chat.dismissError()
+            assertThat(chat.state.value.error).isNull()
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a failed HTTP rename is shown after the same owner reconnects`() = lateHttpRename(fail = true)
+
+    @Test
+    fun `a late HTTP rename success cannot replace the title read after reconnect`() = lateHttpRename(fail = false)
+
+    private fun lateHttpRename(fail: Boolean) = runBlocking<Unit> {
+        gateway.connect()
+        val original = gateway.transport.value
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val patches = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().method == "PATCH" && chain.request().url.encodedPath == "/api/sessions/s1") {
+                patches.incrementAndGet()
+                entered.complete(Unit)
+                check(release.await(10, TimeUnit.SECONDS)) { "rename never released" }
+                if (fail) throw UnknownHostException("rename DNS failure on A")
+            }
+            chain.proceed(chain.request())
+        }.build()
+        val chat = chatFor("s1", client = client)
+        try {
+            withTimeout(5_000) {
+                chat.state.first { it.connections.isNotEmpty() && !it.loading }
+                checkNotNull(chat.loadCompletion).await()
+            }
+            val continuations = chat.continuationProducers
+            chat.rename("late title from A")
+            val rename = continuations.last()
+            withTimeout(5_000) { entered.await() }
+            storedTitle = "Title read on B"
+            gateway.drop()
+            gateway.connect("epoch2")
+            val replacement = gateway.transport.value
+            assertThat(replacement).isNotEqualTo(original)
+            withTimeout(5_000) {
+                while (chat.joinedTransport != replacement) delay(5)
+                checkNotNull(chat.loadCompletion).await()
+            }
+            assertThat(gateway.state.value).isEqualTo(SocketState.READY)
+            assertThat(chat.state.value.title).isEqualTo("Title read on B")
+            assertThat(rename.isCompleted).isFalse()
+            release.countDown()
+            withTimeout(5_000) { rename.join() }
+
+            assertThat(chat.state.value.error).isEqualTo(if (fail) "rename DNS failure on A" else null)
+            assertThat(chat.state.value.title).isEqualTo("Title read on B")
+            assertThat(patches.get()).isEqualTo(1)
+            assertThat(gateway.methods()).doesNotContain("session.title")
+        } finally {
+            release.countDown()
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a manual history refresh exposes DNS failure and keeps the displayed transcript`() = runBlocking<Unit> {
+        gateway.connect()
+        val fail = AtomicBoolean()
+        val attempts = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().url.encodedPath == "/api/sessions/s1/messages" && fail.get()) {
+                attempts.incrementAndGet()
+                throw UnknownHostException("test resolver failure")
+            }
+            chain.proceed(chain.request())
+        }.build()
+        val chat = chatFor("s1", client = client)
+        try {
+            val initial = withTimeout(5_000) {
+                chat.state.first { it.connections.isNotEmpty() && !it.loading }
+                checkNotNull(chat.loadCompletion).await()
+                chat.state.value.items
+            }
+            assertThat(initial.filterIsInstance<ChatItem.User>()).isNotEmpty()
+            fail.set(true)
+            chat.refreshHistory()
+            val failed = withTimeout(5_000) { chat.state.first { it.error != null && !it.loading } }
+            assertThat(failed.error).isEqualTo("test resolver failure")
+            assertThat(failed.items).isEqualTo(initial)
+            assertThat(attempts.get()).isEqualTo(1)
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `an automatic resume waits past a failed DNS setup gate without replaying the RPC`() = runBlocking<Unit> {
+        val failedReady = CompletableDeferred<Unit>()
+        val attempts = AtomicInteger()
+        gateway.beforeAwaitReady = {
+            if (attempts.incrementAndGet() == 1) {
+                failedReady.complete(Unit)
+                throw IOException("test resolver failure", UnknownHostException())
+            }
+            gateway.readyBeforeCount()
+        }
+        val chat = chatFor("s2") // Detail says active, so the opening load attempts resume.
+        try {
+            withTimeout(5_000) {
+                failedReady.await()
+                checkNotNull(chat.loadCompletion).await()
+            }
+            assertThat(chat.state.value.error).isNull()
+            assertThat(chat.boundLiveId).isEqualTo("live2")
+            assertThat(gateway.methods().count { it == "session.resume" }).isEqualTo(1)
+            assertThat(attempts.get()).isEqualTo(2)
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
     fun `an answer that streams when the chat joins stays under the history`() = runBlocking<Unit> {
         historyEndsWithUser = true
         gateway.inflight = "half"
@@ -674,6 +882,8 @@ private class FakeGateway : GatewayChannel {
     /** Whether the next join's answer is lost, as when the connection drops before the result arrives. */
     @Volatile
     var failResume = false
+    @Volatile
+    var beforeAwaitReady: (() -> Unit)? = null
     /** What `config.set` answers: a live switch, a pick queued for the next turn, a refusal. */
     @Volatile
     var configSetResult = "{}"
@@ -683,10 +893,14 @@ private class FakeGateway : GatewayChannel {
 
     /** The connection comes up, for the first time or again after a drop. */
     suspend fun connect(epoch: String = "epoch1") {
-        _transport.value = transports.incrementAndGet()
-        _state.value = SocketState.READY
+        readyBeforeCount()
         _connections.update { it + 1 }
         _ready.emit(epoch)
+    }
+
+    fun readyBeforeCount() {
+        _transport.value = transports.incrementAndGet()
+        _state.value = SocketState.READY
     }
 
     /**
@@ -710,6 +924,7 @@ private class FakeGateway : GatewayChannel {
     }
 
     override suspend fun awaitReady() {
+        beforeAwaitReady?.invoke()
         if (_state.value != SocketState.READY) throw IOException("no connection")
     }
 

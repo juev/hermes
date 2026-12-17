@@ -101,7 +101,6 @@
     <string name="setup_signin_inapp">Sign in inside the app</string>
     <string name="setup_signin_cancel">Cancel</string>
     <string name="setup_server_settings">Server settings</string>
-    <string name="setup_offline_title">Server unavailable</string>
     <string name="setup_retry">Retry</string>
     <string name="common_back">Back</string>
     <string name="search_placeholder">Search chats</string>

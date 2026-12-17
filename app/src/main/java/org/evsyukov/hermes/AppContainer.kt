@@ -170,10 +170,12 @@ class AppContainer(
         }, visibleChat = null, owner = owner, wanted = wanted)
     }
 
-    private val _online = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    private val _recoveryWakeups = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
-    /** Wakes offline access checks on a new route, restored validation, or changed DNS. */
-    val online: SharedFlow<Unit> = _online.asSharedFlow()
+    /** Wakes offline access checks on foreground, a new route, restored validation, or changed DNS. */
+    internal val recoveryWakeups: SharedFlow<Unit> = _recoveryWakeups.asSharedFlow()
+
+    internal fun wakeAccessRecovery() { _recoveryWakeups.tryEmit(Unit) }
 
     init {
         // The authority adopts the persisted profiles and credentials once, before a session is exposed.
@@ -202,12 +204,12 @@ class AppContainer(
             DefaultNetworkCallback(dnsChanged = {
                 // DNS only affects new connections; don't probe or interrupt a connected socket.
                 connection.value?.socket?.let { if (it.state.value == SocketState.DISCONNECTED) it.checkAlive() }
-                _online.tryEmit(Unit)
+                wakeAccessRecovery()
             }) { recover ->
                 val socket = connection.value?.socket
                 if (recover) {
                     socket?.checkAlive()
-                    _online.tryEmit(Unit)
+                    wakeAccessRecovery()
                 } else {
                     socket?.probe()
                 }

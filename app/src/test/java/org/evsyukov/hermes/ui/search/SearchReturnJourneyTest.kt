@@ -17,6 +17,7 @@ import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasContentDescription
@@ -64,6 +65,7 @@ import org.evsyukov.hermes.data.auth.TokenCipher
 import org.evsyukov.hermes.data.remote.ChatSummary
 import org.evsyukov.hermes.data.remote.SearchHit
 import org.evsyukov.hermes.data.server.ServerProfile
+import org.evsyukov.hermes.ui.Access
 import org.evsyukov.hermes.ui.HermesApp
 import org.evsyukov.hermes.ui.MainViewModel
 import org.evsyukov.hermes.ui.Screen
@@ -400,9 +402,15 @@ class SearchReturnJourneyTest {
     }
 
     private fun openSearch() {
+        // Search requires HTTP access, not an upgraded socket. Drain the paused Android looper too.
+        compose.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            vm.access.value == Access.OK
+        }
+        compose.waitForIdle()
         compose.onNodeWithContentDescription(strings.get(R.string.chat_chats)).performTouchInput { click() }
         compose.waitForIdle()
-        compose.onNodeWithText(strings.get(R.string.sidebar_search)).performTouchInput { click() }
+        compose.onNodeWithText(strings.get(R.string.sidebar_search)).assertIsEnabled().performTouchInput { click() }
         compose.waitForIdle()
         compose.waitUntil(5_000) { vm.stack.lastOrNull() is Screen.Search }
     }

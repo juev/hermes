@@ -95,6 +95,7 @@ class SidebarActions(
     val onSettings: () -> Unit,
     val onSwitchServer: (String) -> Unit,
     val onEditServer: (String?) -> Unit,
+    val canUseHttpNow: () -> Boolean = { true },
 )
 
 @Composable
@@ -104,6 +105,7 @@ fun Sidebar(
     servers: List<ServerProfile>,
     activeServer: ServerProfile?,
     actions: SidebarActions,
+    connected: Boolean = true,
 ) {
     val colors = ChatTheme.colors
     val zone = remember { ZoneId.systemDefault() }
@@ -111,12 +113,12 @@ fun Sidebar(
     var expanded by remember { mutableStateOf(emptySet<String>()) }
     val listState = rememberLazyListState()
     val nearEnd by remember { derivedStateOf { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 >= listState.layoutInfo.totalItemsCount - 5 } }
-    LaunchedEffect(nearEnd, state.chats.size) { if (nearEnd) actions.onLoadMore() }
+    LaunchedEffect(nearEnd, state.chats.size, connected) { if (nearEnd && connected) actions.onLoadMore() }
 
     Column(Modifier.fillMaxHeight().width(320.dp).background(colors.sidebar).statusBarsPadding().navigationBarsPadding()) {
         Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Row(
-                Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(colors.selected).clickable(onClick = actions.onSearch).padding(horizontal = 12.dp),
+                Modifier.weight(1f).height(40.dp).clip(RoundedCornerShape(20.dp)).background(colors.selected).clickable(enabled = connected, onClick = actions.onSearch).padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(Icons.Outlined.Search, null, tint = colors.secondaryText, modifier = Modifier.size(20.dp))
@@ -129,12 +131,12 @@ fun Sidebar(
 
         LazyColumn(Modifier.weight(1f), state = listState) {
             item { NavRow(Icons.Outlined.EditNote, stringResource(R.string.common_new_chat), onClick = actions.onNewChat) }
-            item { NavRow(Icons.Outlined.Dns, stringResource(R.string.sidebar_server), onClick = actions.onAdmin) }
+            item { NavRow(Icons.Outlined.Dns, stringResource(R.string.sidebar_server), enabled = connected, onClick = actions.onAdmin) }
             if (state.mode == ListMode.CHATS) {
-                item { NavRow(Icons.Outlined.Schedule, stringResource(R.string.sidebar_cron), onClick = { actions.onShowList(ListMode.CRON) }) }
-                item { NavRow(Icons.Outlined.Archive, stringResource(R.string.sidebar_archive), onClick = { actions.onShowList(ListMode.ARCHIVE) }) }
+                item { NavRow(Icons.Outlined.Schedule, stringResource(R.string.sidebar_cron), enabled = connected, onClick = { actions.onShowList(ListMode.CRON) }) }
+                item { NavRow(Icons.Outlined.Archive, stringResource(R.string.sidebar_archive), enabled = connected, onClick = { actions.onShowList(ListMode.ARCHIVE) }) }
             } else {
-                item { NavRow(Icons.AutoMirrored.Outlined.ArrowBack, stringResource(R.string.sidebar_back), onClick = { actions.onShowList(ListMode.CHATS) }) }
+                item { NavRow(Icons.AutoMirrored.Outlined.ArrowBack, stringResource(R.string.sidebar_back), enabled = connected, onClick = { actions.onShowList(ListMode.CHATS) }) }
                 item {
                     Text(
                         if (state.mode == ListMode.CRON) stringResource(R.string.sidebar_cron) else stringResource(R.string.sidebar_archive),
@@ -148,7 +150,7 @@ fun Sidebar(
                     Text(
                         stringResource(R.string.sidebar_load_failed, error),
                         color = colors.dangerText, fontSize = 13.sp,
-                        modifier = Modifier.padding(16.dp).clickable(onClick = actions.onRefresh),
+                        modifier = Modifier.padding(16.dp).clickable(enabled = connected, onClick = actions.onRefresh),
                     )
                 }
             }
@@ -180,9 +182,10 @@ fun Sidebar(
                             runs = row.runs, expanded = open,
                             onToggleRuns = { expanded = if (open) expanded - row.chat.id else expanded + row.chat.id },
                             jobLabel = if (row.folded) cronJobKey(row.chat) else null,
+                            connected = connected,
                         )
                         if (open) row.runs.forEach { run ->
-                            Box(Modifier.padding(start = 14.dp)) { ChatRow(run, run.id == currentChatId, actions) }
+                            Box(Modifier.padding(start = 14.dp)) { ChatRow(run, run.id == currentChatId, actions, connected = connected) }
                         }
                     }
                 }
@@ -218,9 +221,9 @@ private fun GroupKey.title(): String = when (this) {
 }
 
 @Composable
-private fun NavRow(icon: ImageVector, label: String, onClick: () -> Unit) {
+private fun NavRow(icon: ImageVector, label: String, enabled: Boolean = true, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick).padding(horizontal = 10.dp, vertical = 11.dp),
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp).clip(RoundedCornerShape(10.dp)).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 10.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(icon, null, tint = ChatTheme.colors.text, modifier = Modifier.size(22.dp))
@@ -239,6 +242,7 @@ internal fun ChatRow(
     expanded: Boolean = false,
     onToggleRuns: (() -> Unit)? = null,
     jobLabel: String? = null,
+    connected: Boolean = true,
 ) {
     val colors = ChatTheme.colors
     val haptics = LocalHapticFeedback.current
@@ -260,11 +264,11 @@ internal fun ChatRow(
                 .background(if (selected) colors.selected else colors.sidebar)
                 .combinedClickable(
                     onClick = { actions.onOpen(chat.id) },
-                    onLongClickLabel = manageLabel,
-                    onLongClick = {
+                    onLongClickLabel = if (connected) manageLabel else null,
+                    onLongClick = if (connected) ({
                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
                         menu = true
-                    },
+                    }) else null,
                 )
                 .semantics {
                     if (isSelected) this.selected = true
@@ -310,7 +314,7 @@ internal fun ChatRow(
                 }
             }
         }
-        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+        DropdownMenu(expanded = menu && connected, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text(stringResource(R.string.sidebar_rename)) }, leadingIcon = { Icon(Icons.Outlined.DriveFileRenameOutline, null) }, onClick = { menu = false; renaming = true })
             DropdownMenuItem(
                 text = { Text(stringResource(if (chat.pinned) R.string.sidebar_unpin else R.string.sidebar_pin)) },
@@ -329,26 +333,32 @@ internal fun ChatRow(
             )
         }
     }
-    if (renaming) RenameDialog(label, onDismiss = { renaming = false }) { actions.onRename(chat.id, it); renaming = false }
+    if (renaming) RenameDialog(label, onDismiss = { renaming = false }, enabled = connected) {
+        if (actions.canUseHttpNow()) { actions.onRename(chat.id, it); renaming = false }
+    }
     if (deleting) {
         AlertDialog(
             onDismissRequest = { deleting = false },
             title = { Text(stringResource(R.string.sidebar_delete_title)) },
             text = { Text(stringResource(R.string.sidebar_delete_text, label)) },
-            confirmButton = { TextButton(onClick = { deleting = false; actions.onDelete(chat.id) }) { Text(stringResource(R.string.common_delete), color = colors.dangerText) } },
+            confirmButton = {
+                TextButton(enabled = connected, onClick = {
+                    if (actions.canUseHttpNow()) { actions.onDelete(chat.id); deleting = false }
+                }) { Text(stringResource(R.string.common_delete), color = colors.dangerText) }
+            },
             dismissButton = { TextButton(onClick = { deleting = false }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
 }
 
 @Composable
-fun RenameDialog(current: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+fun RenameDialog(current: String, onDismiss: () -> Unit, enabled: Boolean = true, onConfirm: (String) -> Unit) {
     var text by remember { mutableStateOf(current) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.sidebar_rename_title)) },
         text = { OutlinedTextField(text, { text = it }, singleLine = true) },
-        confirmButton = { TextButton(enabled = text.isNotBlank(), onClick = { onConfirm(text.trim()) }) { Text(stringResource(R.string.common_save)) } },
+        confirmButton = { TextButton(enabled = enabled && text.isNotBlank(), onClick = { onConfirm(text.trim()) }) { Text(stringResource(R.string.common_save)) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
     )
 }

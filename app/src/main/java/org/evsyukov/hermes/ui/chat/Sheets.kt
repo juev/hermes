@@ -70,7 +70,10 @@ fun PromptSheet(
     onApproval: (Prompt.Approval, String) -> Unit,
     onSecret: (Prompt.Secret, String?) -> Unit,
     onCancel: (Prompt) -> Unit,
+    connected: Boolean = true,
 ) {
+    var value by remember(prompt) { mutableStateOf("") }
+    if (!connected) return
     val colors = ChatTheme.colors
     ModalBottomSheet(onDismissRequest = { onCancel(prompt) }, containerColor = colors.background) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).navigationBarsPadding().padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -108,7 +111,6 @@ fun PromptSheet(
                     TextButton(onClick = { onApproval(prompt, "deny") }, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.chat_choice_deny), color = colors.dangerText) }
                 }
                 is Prompt.Secret -> {
-                    var value by remember { mutableStateOf("") }
                     Text(stringResource(if (prompt.sudo) R.string.chat_need_sudo else R.string.chat_need_secret), fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = colors.text)
                     Text(prompt.title, color = colors.secondaryText)
                     OutlinedTextField(value, { value = it }, singleLine = true, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
@@ -139,7 +141,7 @@ internal fun matchingProviders(choices: ModelChoices, query: String): List<Model
 
 /** The providers, models and their filter; apart from the sheet so it can be tested on its own. */
 @Composable
-internal fun ModelList(choices: ModelChoices, current: String?, onPick: (String, String) -> Unit) {
+internal fun ModelList(choices: ModelChoices, current: String?, onPick: (String, String) -> Unit, connected: Boolean = true) {
     val colors = ChatTheme.colors
     var query by remember { mutableStateOf("") }
     Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
@@ -180,7 +182,7 @@ internal fun ModelList(choices: ModelChoices, current: String?, onPick: (String,
                     }
                     items(provider.models, key = { "${provider.slug}/$it" }) { model ->
                         Row(
-                            Modifier.fillMaxWidth().clickable { onPick(provider.slug, model) }.padding(horizontal = 20.dp, vertical = 12.dp),
+                            Modifier.fillMaxWidth().clickable(enabled = connected) { onPick(provider.slug, model) }.padding(horizontal = 20.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(model, color = colors.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
@@ -196,16 +198,22 @@ internal fun ModelList(choices: ModelChoices, current: String?, onPick: (String,
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ModelSheet(current: String?, load: suspend () -> ModelChoices, onPick: (String, String) -> Unit, onDismiss: () -> Unit) {
+fun ModelSheet(current: String?, load: suspend () -> ModelChoices, onPick: (String, String) -> Unit, onDismiss: () -> Unit, connected: Boolean = true) {
     val colors = ChatTheme.colors
-    val choices by produceState<Result<ModelChoices>?>(null) { value = runCatching { load() } }
+    val choices by produceState<Result<ModelChoices>?>(null, connected) {
+        if (connected && value == null) {
+            value = try { Result.success(load()) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { Result.failure(e) }
+        }
+    }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.background) {
         Text(stringResource(R.string.common_model), fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = colors.text, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
         val result = choices
         when {
             result == null -> CircularProgressIndicator(Modifier.padding(32.dp).align(Alignment.CenterHorizontally))
             result.isFailure -> Text(stringResource(R.string.chat_models_failed, result.exceptionOrNull()?.message.orEmpty()), color = colors.dangerText, modifier = Modifier.padding(20.dp))
-            else -> ModelList(result.getOrThrow(), current, onPick)
+            else -> ModelList(result.getOrThrow(), current, onPick, connected)
         }
     }
 }

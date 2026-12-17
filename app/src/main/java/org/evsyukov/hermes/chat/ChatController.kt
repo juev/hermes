@@ -11,6 +11,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.asContextElement
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -21,6 +22,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -55,6 +58,7 @@ import org.evsyukov.hermes.data.remote.string
 import org.evsyukov.hermes.data.server.ServerSession
 import org.evsyukov.hermes.data.server.WorkOwner
 import java.io.IOException
+import java.net.UnknownHostException
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -128,6 +132,9 @@ data class ChatState(
     val questions: List<QuestionCard> = emptyList(),
     /** Delegated children seen live in this chat, oldest first; their latest known state only. */
     val subagents: List<SubagentCard> = emptyList(),
+    // A background read or join can recover without acknowledging an action failure.
+    internal val historyError: String? = null,
+    internal val resumeError: String? = null,
 ) {
     /** A turn runs, and no open answer shows it yet: the chat says it is waiting under the last message. */
     val awaitingAnswer: Boolean get() = running && (items.lastOrNull() as? ChatItem.Assistant)?.streaming != true
@@ -191,17 +198,17 @@ class ChatController(
     )
 
     /** Per-operation carrier. A root without a ready transport binds once, never to its replacement. */
-    private class Work(val owner: WorkOwner, val chat: String?, transport: Long, val observationTicket: ObservationTicket? = null, val publicObservationProducer: Boolean = false, val historyItemsAtAction: List<ChatItem>? = null) {
+    private class Work(val owner: WorkOwner, val chat: String?, transport: Long, val observationTicket: ObservationTicket? = null, val publicObservationProducer: Boolean = false, val historyItemsAtAction: List<ChatItem>? = null, val automaticLoad: Boolean = false, val historyRecovery: Boolean = false) {
         val transport = AtomicLong(transport)
     }
     private val workContext = ThreadLocal<Work?>()
-    private fun captureWork(owner: WorkOwner = session.owner(), inheritedTicket: ObservationTicket? = null, publicObservationProducer: Boolean = false, showStoredHistory: Boolean = false): Work {
+    private fun captureWork(owner: WorkOwner = session.owner(), inheritedTicket: ObservationTicket? = null, publicObservationProducer: Boolean = false, showStoredHistory: Boolean = false, automaticLoad: Boolean = false): Work {
         val transport = socket.transport.value
         val real = socket as? org.evsyukov.hermes.data.remote.GatewaySocket
         val eligibleTransport = if (real != null && real.ownerOn(transport) != owner) 0L else transport
-        return Work(owner, _state.value.storedId, eligibleTransport, inheritedTicket ?: session.observations.capture(owner.profileId, session.observationServer, _state.value.storedId.orEmpty()), publicObservationProducer, if (showStoredHistory) current.items else null)
+        return Work(owner, _state.value.storedId, eligibleTransport, inheritedTicket ?: session.observations.capture(owner.profileId, session.observationServer, _state.value.storedId.orEmpty()), publicObservationProducer, if (showStoredHistory) current.items else null, automaticLoad)
     }
-    private val initialWork = captureWork(initialOwner)
+    private val initialWork = captureWork(initialOwner, automaticLoad = true)
 
     @Volatile private var readingPlace = storedId?.let { session.ReadingPlace(initialOwner, it) }
     @Volatile internal var readingPosition: ReadingPosition? = null
@@ -215,7 +222,7 @@ class ChatController(
         val saved = try { place.read() }
         catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) {
-            edit { it.copy(error = strings.get(R.string.chat_local_unsaved)) }
+            edit { it.copy(error = it.error ?: strings.get(R.string.chat_local_unsaved)) }
             return
         }
         if (place === readingPlace && place.current()) {
@@ -376,7 +383,13 @@ class ChatController(
         }
         // The questions outlive the chat being open: opened again, it finds them as they are now.
         if (_state.value.questions !== asked) questionMemory.keep(_state.value.storedId.orEmpty(), _state.value.questions)
-        if (visible) published.value = _state.value
+        if (visible) published.value = visibleState()
+    }
+
+    private fun visibleState(): ChatState {
+        val state = _state.value
+        val background = state.historyError ?: state.resumeError ?: return state
+        return if (state.error == null) state.copy(error = background) else state
     }
 
     /** Puts the buffered words into the transcript in one pass, as their deltas one by one would have. */
@@ -404,7 +417,7 @@ class ChatController(
                 if (visible) return@synchronized null
                 visible = true
                 flushStreamed()
-                published.value = _state.value
+                published.value = visibleState()
                 pendingRead.also { pendingRead = null }
             }
         }
@@ -461,6 +474,8 @@ class ChatController(
     private val reloadRequests = Channel<Work>(Channel.CONFLATED)
     /** Actual admitted queue entries; observation only, never a load/rejoin decision. */
     internal val acceptedReloadRequests = AtomicLong()
+    private class HistoryRetry(val origin: Work, val historyScope: String, val pause: Long)
+    private var historyRetry: HistoryRetry? = null // Only the load consumer changes this.
 
     /** The answer of `session.create` for a new chat that has not been sent; guarded by [joining]. */
     private var draft: JsonObject? = null
@@ -484,7 +499,7 @@ class ChatController(
 
     private fun clearRevokedHistory(owner: WorkOwner = session.owner()) = session.publish(owner) {
         if (session.revoked(owner)) synchronized(lock) {
-            earlierEpoch.incrementAndGet()
+            invalidateEarlier()
             observedHistory = null
             visiblePage = null
             historyShown = false
@@ -504,6 +519,13 @@ class ChatController(
      * land in a transcript another load has since replaced.
      */
     private val earlierEpoch = AtomicLong()
+    private var earlierFill: Job? = null
+
+    private fun invalidateEarlier() = synchronized(lock) {
+        earlierEpoch.incrementAndGet()
+        earlierFill?.cancel()
+        earlierFill = null
+    }
 
     private var liveRemoteProfile: String? = null
     private data class ObservationWrite(val owner: WorkOwner, val ticket: ObservationTicket)
@@ -683,7 +705,7 @@ class ChatController(
                 // newer authorization (even on the same Connection); it cannot authorize this
                 // retained chat to reload on its own. A fresh explicit action can start new work.
                 val owner = liveOwner?.takeIf(::holds) ?: lastLoadOwner ?: initialWork.owner
-                val origin = captureWork(owner, liveObservationTicket)
+                val origin = captureWork(owner, liveObservationTicket, automaticLoad = true)
                 beforeReconnectEnqueue?.invoke()
                 // The initial observation can wait while another load joins this transport.
                 // Recheck at the actual binding/queue mutation under the same publication order
@@ -706,7 +728,8 @@ class ChatController(
             }
         }
         jobs += scope.launch {
-            for (requested in reloadRequests) {
+            while (true) {
+                val requested = nextLoadRequest()
                 try { runLoads(requested) } finally { completedLoadCycles.incrementAndGet() }
             }
         }
@@ -745,7 +768,7 @@ class ChatController(
         // The same bounded page an open reads is kept, never the whole history: leaving a chat is
         // no reason to pull its oldest rows over the wire.
         val origin = lastLoadOwner ?: liveOwner
-        earlierEpoch.incrementAndGet()
+        invalidateEarlier()
         _state.value.storedId?.let { id -> if (origin != null) recordContinuation(scope.launch {
             beforeCloseWarm?.invoke()
             if (holds(origin)) runCatching {
@@ -846,17 +869,71 @@ class ChatController(
         var origin: Work? = requested
         while (origin != null) {
             rejoinPending.set(null)
-            if (holds(origin.owner)) performLoad(origin)
-            val queued = reloadRequests.tryReceive().getOrNull()?.takeIf { holds(it.owner) }
+            val interruptedBy = if (!holds(origin.owner)) null else if (origin.historyRecovery) recoverHistory(origin) else {
+                performLoad(origin)
+                null
+            }
+            val queued = (reloadRequests.tryReceive().getOrNull() ?: interruptedBy)?.takeIf { holds(it.owner) }
             val rejoin = rejoinPending.getAndSet(null)?.takeIf { holds(it.owner) }
             // A transport may be replaced before its count/collectors arrive. This is a reconnect
             // under the SAME captured owner, never permission sampled from a newer authorization.
             val currentTransport = socket.transport.value
             val real = socket as? org.evsyukov.hermes.data.remote.GatewaySocket
-            val replacement = if (holds(origin.owner) && currentTransport != 0L && origin.transport.get() != 0L &&
+            val replacement = if (!origin.historyRecovery && holds(origin.owner) && currentTransport != 0L && origin.transport.get() != 0L &&
                 currentTransport != origin.transport.get() && validJoin() == 0L &&
-                (real == null || real.ownerOn(currentTransport) == origin.owner)) Work(origin.owner, origin.chat, currentTransport, origin.observationTicket) else null
+                (real == null || real.ownerOn(currentTransport) == origin.owner)) Work(origin.owner, origin.chat, currentTransport, origin.observationTicket, automaticLoad = true) else null
             origin = queued ?: rejoin?.takeIf { socket.connections.value != joinedGeneration.get() || validJoin() == 0L } ?: replacement
+        }
+    }
+
+    private fun noteHistoryOutcome(origin: Work, historyScope: String, failure: Throwable?) {
+        val previous = historyRetry?.takeIf { it.origin.owner == origin.owner && it.historyScope == historyScope }
+        historyRetry = when {
+            failure !is UnknownHostException -> null
+            !origin.automaticLoad -> previous
+            else -> HistoryRetry(origin, historyScope, if (previous == null) 2_000L else (previous.pause * 2).coerceAtMost(30_000L))
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private suspend fun nextLoadRequest(): Work {
+        val retry = historyRetry ?: return reloadRequests.receive()
+        val id = checkNotNull(retry.origin.chat)
+        fun current() = !closed && holds(retry.origin.owner) && id == _state.value.storedId &&
+            session.historyScope(retry.origin.owner, id) == retry.historyScope
+        if (current()) {
+            // Backoff is idle time, not a queued load. An ordinary load always has priority.
+            val requested = coroutineScope {
+                val retired = async { session.awaitHistoryOwnerRetirement(retry.origin.owner) }
+                try {
+                    select<Work?> {
+                        reloadRequests.onReceive { it }
+                        retired.onAwait { null }
+                        onTimeout(retry.pause) {
+                            if (current()) Work(retry.origin.owner, id, 0L, retry.origin.observationTicket, automaticLoad = true, historyRecovery = true) else null
+                        }
+                    }
+                } finally {
+                    retired.cancel()
+                }
+            }
+            if (requested != null) return requested
+        }
+        historyRetry = null
+        return reloadRequests.receive()
+    }
+
+    private suspend fun recoverHistory(origin: Work): Work? = coroutineScope {
+        val attempt = launch { performLoad(origin) }
+        val retired = async { session.awaitHistoryOwnerRetirement(origin.owner) }
+        try {
+            select {
+                reloadRequests.onReceive { newer -> attempt.cancelAndJoin(); newer }
+                retired.onAwait { attempt.cancelAndJoin(); null }
+                attempt.onJoin { null }
+            }
+        } finally {
+            retired.cancel()
         }
     }
 
@@ -876,6 +953,40 @@ class ChatController(
         }
     }
 
+    private fun ChatState.withLoadError(automatic: Boolean, message: String?, resume: Boolean = false): ChatState = when {
+        !automatic -> copy(error = message)
+        resume -> copy(resumeError = message)
+        else -> copy(historyError = message)
+    }
+
+    /** Retry only background reads and the wait before a socket RPC, never the RPC itself. */
+    private suspend fun <T> retryAutomaticDns(
+        origin: Work,
+        readiness: Boolean = false,
+        wanted: () -> Boolean = { !closed && holds(origin.owner) },
+        onPersistentDns: ((IOException) -> Unit)? = null,
+        read: suspend () -> T,
+    ): T {
+        if (!origin.automaticLoad || (origin.historyRecovery && onPersistentDns == null)) return read()
+        val pauses = longArrayOf(500, 750, 1_000, 750).iterator()
+        var backoff = 2_000L
+        while (true) {
+            try {
+                return read()
+            } catch (e: IOException) {
+                // A failed upgrade wraps the resolver error; HTTP reads get it directly.
+                val dns = e is UnknownHostException || (readiness && e.cause is UnknownHostException)
+                if (!dns || !wanted()) throw e
+                if (pauses.hasNext()) delay(pauses.nextLong()) else {
+                    onPersistentDns?.invoke(e) ?: throw e
+                    delay(backoff)
+                    backoff = (2 * backoff).coerceAtMost(30_000L)
+                }
+                if (!wanted()) throw e
+            }
+        }
+    }
+
     private suspend fun performLoadBody(origin: Work) {
         val owner = origin.owner
         val id = origin.chat ?: return
@@ -889,8 +1000,8 @@ class ChatController(
         val chat = session.chatFor(owner)
         publish(owner) {
             synchronized(lock) {
-                earlierEpoch.incrementAndGet()
-                edit { it.copy(loading = true, error = null, earlierLoading = false, earlierError = null) }
+                invalidateEarlier()
+                edit { it.copy(loading = !origin.historyRecovery, earlierLoading = false, earlierError = null) }
             }
         }
         val historyScope = session.historyScope(owner, id)
@@ -903,7 +1014,7 @@ class ChatController(
         }
         try {
             coroutineScope {
-                val head = async { runCatching { chat.get(id) } }
+                val head = async { runCatching { retryAutomaticDns(origin) { chat.get(id) } } }
                 // A history response must not replace live transcript changes made while it travelled.
                 val beforeHistory = synchronized(lock) {
                     flushStreamed()
@@ -911,7 +1022,7 @@ class ChatController(
                 }
 
                 // Start with the newest page; backfill stays off the live join path.
-                val history = async { runCatching { chat.recentHistory(id) } }
+                val history = async { runCatching { retryAutomaticDns(origin) { chat.recentHistory(id) } } }
                 // What the chat was opened for is the transcript, so it goes on the screen as soon as
                 // HTTP answers it. The detail, the live lookup and the resume below may all be
                 // delayed, and none of them says anything the stored rows need to be read.
@@ -920,7 +1031,10 @@ class ChatController(
                     val read = history.await()
                     (read.exceptionOrNull() as? CancellationException)?.let { throw it }
                     if (read.isFailure) publish(owner) { edit { state ->
-                        if (state.hasEarlier) state.copy(earlierError = strings.get(R.string.chat_earlier_failed)) else state
+                        val warned = if (origin.automaticLoad && historyScope == session.historyScope(owner, id)) {
+                            state.withLoadError(true, read.exceptionOrNull()?.message)
+                        } else state
+                        if (warned.hasEarlier) warned.copy(earlierError = strings.get(R.string.chat_earlier_failed)) else warned
                     } }
                     read.getOrNull()?.let { recent ->
                         if (historyScope != session.historyScope(owner, id)) return@async null
@@ -962,13 +1076,13 @@ class ChatController(
                 val since = heardLive.get()
                 // A turn may have ended and disappeared from the live list during the outage.
                 // Only a fresh resume can confirm idle.
-                val recovering = liveOwner == owner && validJoin() == 0L &&
+                val recovering = !origin.historyRecovery && liveOwner == owner && validJoin() == 0L &&
                     _state.value.running
-                val lookup = if (recovering || summary?.active == true) null else liveSession(id)
+                val lookup = if (origin.historyRecovery || recovering || summary?.active == true) null else liveSession(id)
                 val live = lookup?.getOrNull()
                 // Live nowhere the gateway knows: none of the chat's questions can still wait for an answer.
                 if (summary != null && lookup?.isSuccess == true && live == null) closeUnlisted(emptySet(), since)
-                val joined = if (recovering || summary?.active == true || live != null) {
+                val joined = if (!origin.historyRecovery && (recovering || summary?.active == true || live != null)) {
                     runCatching {
                         joining.withLock {
                             // A join over the connection the socket is on now needs no other; one over a
@@ -980,6 +1094,7 @@ class ChatController(
                                 suspend fun resumeAndBind(): JoinAnswer {
                                     if (recovering) synchronized(lock) { earlyTurns = mutableListOf() }
                                     try {
+                                        if (origin.automaticLoad) retryAutomaticDns(origin, readiness = true) { awaitSocket() }
                                         return resume(id, owner).also { bindLoad(it) }
                                     } finally {
                                         if (recovering) synchronized(lock) { earlyTurns = null }
@@ -1014,9 +1129,10 @@ class ChatController(
                     !sends.protects(bound.activity) && !closed && publicationEligible(origin) &&
                     historyScope == session.historyScope(owner, id)
                 val earlyPage = if (catchUp) null else shown
-                val read = if (catchUp) runCatching { chat.recentHistory(id) } else firstRead
+                val read = if (catchUp) runCatching { retryAutomaticDns(origin) { chat.recentHistory(id) } } else firstRead
                 (read.exceptionOrNull() as? CancellationException)?.let { throw it }
                 if (!holds(owner)) return@coroutineScope
+                if (historyScope == session.historyScope(owner, id)) noteHistoryOutcome(origin, historyScope, read.exceptionOrNull())
                 if (read.isSuccess) {
                     val recent = read.getOrThrow()
                     if (earlyPage == null) retain(origin, id, recent, summary)
@@ -1040,6 +1156,7 @@ class ChatController(
                             // A commit may precede the HTTP snapshot even if its event arrived later.
                             stored = provenLiveKeys(page),
                         )
+                        edit { it.copy(historyError = null) }
                         if (origin.historyItemsAtAction != null) edit { state ->
                             if (replaceLocal) state.copy(items = historyItems, currentObservationId = null, historyRefresh = state.historyRefresh + 1)
                             else state.copy(historyRefresh = state.historyRefresh + 1)
@@ -1049,11 +1166,14 @@ class ChatController(
                     } }
                     if (historyScope == session.historyScope(owner, id)) displayedReadAt(initial)?.let { tellRead(id, it, owner) }
                 } else {
-                    publish(owner) { edit { it.copy(loading = false, error = read.exceptionOrNull()?.message,
-                        earlierError = if (it.hasEarlier) strings.get(R.string.chat_earlier_failed) else null) } }
+                    publish(owner) { edit {
+                        it.withLoadError(origin.automaticLoad, read.exceptionOrNull()?.message).copy(loading = false,
+                            earlierError = if (it.hasEarlier) strings.get(R.string.chat_earlier_failed) else null)
+                    } }
                 }
                 joined?.getOrNull()?.let { (joinAnswer, generation) -> adopt(joinAnswer, id, starting = false, generation) }
                 joined?.exceptionOrNull()?.let { throw it }
+                if (joined?.isSuccess == true || lookup?.isSuccess == true) publish(owner) { edit { it.copy(resumeError = null) } }
             }
         } catch (e: Exception) {
             // A local RPC deadline must not cancel the collector of all future reloads.
@@ -1061,7 +1181,7 @@ class ChatController(
                 currentCoroutineContext().ensureActive()
                 if (e !is TimeoutCancellationException) throw e
             }
-            publish(owner) { edit { it.copy(loading = false, error = e.message) } }
+            publish(owner) { edit { it.withLoadError(origin.automaticLoad, e.message, resume = true).copy(loading = false) } }
         }
     }
 
@@ -1232,12 +1352,12 @@ class ChatController(
         fun current() = !closed && earlierEpoch.get() == epoch && publicationEligible(origin) && session.currentHistory(origin.owner, id, recent)
         val chat = session.chatFor(origin.owner)
         edit(flush = false) { it.copy(earlierLoading = true) }
-        launchOwned(origin) {
+        earlierFill = launchOwned(origin) {
             var page = recent
             var failure: String? = null
             try {
                 while (current() && page.hasEarlier) {
-                    page = chat.earlierHistory(id, page)
+                    page = retryAutomaticDns(origin, wanted = ::current, onPersistentDns = { warnEarlierDns(it, ::current) }) { chat.earlierHistory(id, page) }
                     val through = shown.completeThrough
                     if (through != null && page.rows.first().rowId <= through &&
                         shown.rows.any { it.rowId == page.rows.first().rowId }) break
@@ -1264,6 +1384,10 @@ class ChatController(
         }
     }
 
+    private fun warnEarlierDns(error: IOException, current: () -> Boolean) = edit(flush = false) {
+        if (current()) it.copy(earlierLoading = false, earlierError = error.message ?: strings.get(R.string.chat_earlier_failed)) else it
+    }
+
     // A concurrent warm read can already contain the live answer. Only merge it on disk.
     private suspend fun retain(
         origin: Work, id: String, page: HistoryPage, summary: ChatSummary? = null, wanted: () -> Boolean = { !closed },
@@ -1273,7 +1397,7 @@ class ChatController(
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
-            edit(flush = false) { it.copy(error = strings.get(R.string.chat_local_unsaved)) }
+            edit(flush = false) { it.copy(error = it.error ?: strings.get(R.string.chat_local_unsaved)) }
         }
     }
 
@@ -1356,7 +1480,7 @@ class ChatController(
         // A socket that is not ready yet is given a moment, and a transport the chat may no longer use
         // is a failure of this lookup alone: the history on its way is not the live list's to cancel.
         val ready = socket.state.value == SocketState.READY || try {
-            withTimeoutOrNull(3_000) { awaitSocket(); true } == true
+            withTimeoutOrNull(3_000) { retryAutomaticDns(operation(), readiness = true) { awaitSocket() }; true } == true
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
@@ -1626,7 +1750,7 @@ class ChatController(
         // The answer came over `generation`; a connection that came meanwhile may have moved the
         // card or the turn, so that one is joined as well. A count that caught up on the answer's own
         // connection is not such a connection.
-        if (!stillCurrent || (!current && socket.connections.value != generation)) rejoinPending.set(Work(joinAnswer.owner, stored, socket.transport.value, operation().observationTicket))
+        if (!stillCurrent || (!current && socket.connections.value != generation)) rejoinPending.set(Work(joinAnswer.owner, stored, socket.transport.value, operation().observationTicket, automaticLoad = true))
         val storedId = result.string("stored_session_id") ?: stored
         if (storedId != null && readingPlace == null) {
             readingPlace = session.ReadingPlace(joinAnswer.owner, storedId)
@@ -2312,7 +2436,7 @@ class ChatController(
                     if (_state.value.running) rpc("session.interrupt", buildJsonObject { put("session_id", live) })
                     val historyScope = origin.chat?.let { session.historyScope(origin.owner, it) }
                     rpc("session.undo", buildJsonObject { put("session_id", live); put("intent", "retry") })
-                    earlierEpoch.incrementAndGet()
+                    invalidateEarlier()
                     if (origin.chat != null && historyScope != null) withContext(NonCancellable) {
                         session.undoHistory(origin.owner, origin.chat, rowId, users.getOrNull(anchor)?.rowId, localPrompts, historyScope) { next ->
                             val previous = readingPlace
@@ -2352,18 +2476,32 @@ class ChatController(
     fun rename(title: String) = withRoot { origin ->
         val id = _state.value.storedId ?: return@withRoot
         recordContinuation(launchOwned(origin) {
+            var httpFailed = false
             try {
                 // A rename touches no pin.
-                ChatMutations(apiForWork(), socket, liveOf = { stored -> liveId.takeIf { stored == id } }, pinLocally = { _, _ -> }, owner = origin.owner, wanted = { holds(origin.owner) && !closed }, transport = origin.transport.get()).rename(id, title)
+                ChatMutations(apiForWork(), socket, liveOf = { stored -> liveId.takeIf { stored == id } }, pinLocally = { _, _ -> }, owner = origin.owner, wanted = { holds(origin.owner) && !closed }, transport = origin.transport.get())
+                    .rename(id, title) { httpFailed = true }
                 edit { it.copy(title = title) }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                edit { it.copy(error = e.message) }
+                if (httpFailed) {
+                    currentCoroutineContext().ensureActive()
+                    // A REST failure belongs to the user's action, not the socket it started beside.
+                    session.publish(origin.owner) { synchronized(lock) {
+                        if (!closed && holds(origin.owner) && _state.value.storedId == id) {
+                            editNow(flush = false) { it.copy(error = e.message) }
+                        }
+                    } }
+                } else edit { it.copy(error = e.message) }
             }
         })
     }
 
-    fun dismissError() = edit { it.copy(error = null) }
+    fun dismissError() = edit { when {
+        it.error != null -> it.copy(error = null)
+        it.historyError != null -> it.copy(historyError = null)
+        else -> it.copy(resumeError = null)
+    } }
 
     /** Switches the model of this chat; a running turn finishes on the old one. */
     fun chooseModel(provider: String, model: String, confirmed: Boolean = false) = withRoot { origin ->

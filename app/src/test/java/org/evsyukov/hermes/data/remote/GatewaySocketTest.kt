@@ -13,18 +13,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import mockwebserver3.MockResponse
@@ -257,6 +261,69 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `a held foreground probe clears on another valid reply without replacing the socket`() = runBlocking<Unit> {
+        repeat(2) { server.enqueue(upgrade()) }
+        val socket = socket(probeMillis = 2_000)
+        settled(socket)
+        val transport = socket.transport.value
+        val answer = async { socket.call("test.hold", timeoutMillis = 10_000) }
+        val (ws, id) = withTimeout(5_000) { gateway.held.receive() }
+        gateway.silenced += ws
+
+        socket.checkAlive()
+        assertThat(socket.probingLiveness.value).isTrue()
+        ws.send(result(id, """{"ok":true}"""))
+        assertThat(answer.await().jsonObject["ok"]?.jsonPrimitive?.content).isEqualTo("true")
+        assertThat(socket.probingLiveness.value).isFalse()
+        delay(2_100)
+        assertThat(socket.transport.value).isEqualTo(transport)
+        assertThat(gateway.sockets).hasSize(1)
+    }
+
+    @Test
+    fun `a new foreground check can replace a confirmed probe before its finalizer runs`() = runBlocking<Unit> {
+        repeat(2) { server.enqueue(upgrade()) }
+        val socket = socket(firstPause = 30_000, probeMillis = 2_000)
+        settled(socket)
+        val firstTransport = socket.transport.value
+        val answer = async { socket.call("test.hold", timeoutMillis = 10_000) }
+        val (ws, id) = withTimeout(5_000) { gateway.held.receive() }
+        gateway.silenced += ws
+        val oldProbe = CompletableDeferred<Job>()
+        val release = CompletableDeferred<Unit>()
+        val sent = AtomicInteger()
+        socket.onRequestEnqueued = { if (it == "gateway.ping") sent.incrementAndGet() }
+        socket.beforeRequestAwait = { method ->
+            if (method == "gateway.ping" && oldProbe.complete(checkNotNull(currentCoroutineContext()[Job]))) {
+                withContext(NonCancellable) { release.await() }
+            }
+        }
+        try {
+            socket.checkAlive()
+            val first = withTimeout(5_000) { oldProbe.await() }
+            socket.checkAlive()
+            assertThat(sent.get()).isEqualTo(1)
+            ws.send(result(id))
+            withTimeout(5_000) { answer.await() }
+            assertThat(socket.probingLiveness.value).isFalse()
+
+            socket.checkAlive()
+            assertThat(sent.get()).isEqualTo(2)
+            assertThat(socket.probingLiveness.value).isTrue()
+            release.complete(Unit)
+            withTimeout(1_000) { first.join() }
+            assertThat(socket.probingLiveness.value).isTrue()
+            assertThat(socket.transport.value).isEqualTo(firstTransport)
+
+            withTimeout(5_000) { socket.connections.first { it == 2 } }
+            assertThat(socket.probingLiveness.value).isFalse()
+            assertThat(gateway.sockets).hasSize(2)
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    @Test
     fun `a socket that went silent is replaced at once when the app comes to the front`() = runBlocking {
         repeat(2) { server.enqueue(upgrade()) }
         // A pause longer than the test: only the probe may bring the second connection.
@@ -353,22 +420,42 @@ class GatewaySocketTest {
     fun `a late ping failure cannot wake the next attempt after its setup fails`() = runBlocking<Unit> {
         repeat(2) { server.enqueue(upgrade()) }
         val attempts = AtomicInteger()
+        val thirdAttempt = CompletableDeferred<Unit>()
         val socket = socket(firstPause = 60_000, tokens = {
-            if (attempts.incrementAndGet() == 2) throw IOException("offline before opening a socket")
+            when (attempts.incrementAndGet()) {
+                2 -> throw IOException("offline before opening a socket")
+                3 -> thirdAttempt.complete(Unit)
+            }
             null
         })
         settled(socket)
-        val release = Channel<Unit>(1)
-        socket.beforeRequestAwait = { if (it == "gateway.ping") release.receive() }
-        gateway.dropOnPing += gateway.sockets.single()
-        socket.probe()
-        withTimeout(5_000) { socket.state.first { it == SocketState.DISCONNECTED } }
+        val firstPeer = gateway.sockets.single()
+        gateway.silenced += firstPeer
+        val ping = CompletableDeferred<Job>()
+        val release = CompletableDeferred<Unit>()
+        socket.beforeRequestAwait = { method ->
+            if (method == "gateway.ping" && ping.complete(checkNotNull(currentCoroutineContext()[Job]))) {
+                withContext(NonCancellable) {
+                    release.await()
+                    throw IOException("late probe failure")
+                }
+            }
+        }
+        try {
+            socket.probe()
+            val oldProbe = withTimeout(5_000) { ping.await() }
+            assertThat(firstPeer.close(1001, "closed during probe")).isTrue()
+            // Closing during a probe already wakes attempt two. An extra checkAlive here can wake attempt three.
+            withTimeout(5_000) { until { attempts.get() == 2 && socket.state.value == SocketState.DISCONNECTED } }
+            assertThat(oldProbe.isCompleted).isFalse()
 
-        socket.checkAlive()
-        withTimeout(5_000) { until { attempts.get() == 2 && socket.state.value == SocketState.DISCONNECTED } }
-        release.trySend(Unit)
-        delay(500)
-        assertThat(attempts.get()).isEqualTo(2)
+            release.complete(Unit)
+            withTimeout(1_000) { oldProbe.join() }
+            assertThat(withTimeoutOrNull(500) { thirdAttempt.await() }).isNull()
+            assertThat(attempts.get()).isEqualTo(2)
+        } finally {
+            release.complete(Unit)
+        }
 
         socket.checkAlive()
         withTimeout(5_000) { socket.state.first { it == SocketState.READY } }

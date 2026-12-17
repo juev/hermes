@@ -112,6 +112,7 @@ class MessageActions(
     /** Downloads a file of the server for an inline picture; null while it cannot. */
     val loadFile: suspend (String) -> File?,
     val openLocal: (LocalAttachment) -> Unit = {},
+    val remoteFilesEnabled: Boolean = true,
 )
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -275,9 +276,12 @@ private fun AttachmentThumb(attachment: Attachment, actions: MessageActions, loc
     }
     val onServer = attachment.path.startsWith("/") || attachment.path.contains('/')
     if (attachment.image && onServer) {
-        val file by produceState<File?>(null, attachment.path) { value = actions.loadFile(attachment.path) }
+        val file by produceState<File?>(null, attachment.path, actions.remoteFilesEnabled) {
+            if (actions.remoteFilesEnabled && value == null) value = actions.loadFile(attachment.path)
+        }
         Box(
-            Modifier.size(96.dp).clip(RoundedCornerShape(14.dp)).background(colors.userBubble).clickable { actions.openFile(attachment.path) },
+            Modifier.size(96.dp).clip(RoundedCornerShape(14.dp)).background(colors.userBubble)
+                .clickable(enabled = actions.remoteFilesEnabled) { actions.openFile(attachment.path) },
             contentAlignment = Alignment.Center,
         ) {
             val loaded = file
@@ -285,15 +289,15 @@ private fun AttachmentThumb(attachment: Attachment, actions: MessageActions, loc
             else Icon(Icons.AutoMirrored.Outlined.InsertDriveFile, null, tint = colors.faintText)
         }
     } else {
-        FileChip(attachment.name) { if (onServer) actions.openFile(attachment.path) }
+        FileChip(attachment.name, enabled = onServer && actions.remoteFilesEnabled) { actions.openFile(attachment.path) }
     }
 }
 
 @Composable
-fun FileChip(name: String, onClick: () -> Unit) {
+fun FileChip(name: String, enabled: Boolean = true, onClick: () -> Unit) {
     val colors = ChatTheme.colors
     Row(
-        Modifier.clip(RoundedCornerShape(14.dp)).border(1.dp, colors.composerBorder, RoundedCornerShape(14.dp)).clickable(onClick = onClick).padding(horizontal = 12.dp, vertical = 10.dp),
+        Modifier.clip(RoundedCornerShape(14.dp)).border(1.dp, colors.composerBorder, RoundedCornerShape(14.dp)).clickable(enabled = enabled, onClick = onClick).padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(colors.contrast), contentAlignment = Alignment.Center) {
@@ -335,7 +339,7 @@ fun AssistantMessage(
         val media = item.media
         if (media.isNotEmpty()) {
             Spacer(Modifier.size(6.dp))
-            media.forEach { path -> MediaCard(path, actions) }
+            media.forEach { path -> key(path) { MediaCard(path, actions) } }
         }
         item.error?.let { error ->
             Row(
@@ -539,17 +543,22 @@ private fun MediaCard(path: String, actions: MessageActions) {
     val name = path.substringAfterLast('/')
     val image = name.substringAfterLast('.').lowercase() in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp")
     if (image) {
-        val file by produceState<File?>(null, path) { value = actions.loadFile(path) }
+        val file by produceState<File?>(null, path, actions.remoteFilesEnabled) {
+            if (actions.remoteFilesEnabled && value == null) value = actions.loadFile(path)
+        }
         Box(
-            Modifier.padding(vertical = 4.dp).clip(RoundedCornerShape(16.dp)).background(ChatTheme.colors.userBubble).clickable { actions.openFile(path) }
+            Modifier.padding(vertical = 4.dp).clip(RoundedCornerShape(16.dp)).background(ChatTheme.colors.userBubble)
+                .clickable(enabled = actions.remoteFilesEnabled) { actions.openFile(path) }
                 .widthIn(max = 320.dp).heightIn(min = 120.dp, max = 400.dp),
             contentAlignment = Alignment.Center,
         ) {
             val loaded = file
-            if (loaded != null) AsyncImage(loaded, name, contentScale = ContentScale.Fit) else CircularProgressIndicator(Modifier.size(24.dp))
+            if (loaded != null) AsyncImage(loaded, name, contentScale = ContentScale.Fit)
+            else if (actions.remoteFilesEnabled) CircularProgressIndicator(Modifier.size(24.dp))
+            else Icon(Icons.AutoMirrored.Outlined.InsertDriveFile, name, tint = ChatTheme.colors.faintText)
         }
     } else {
-        Box(Modifier.padding(vertical = 4.dp)) { FileChip(name) { actions.openFile(path) } }
+        Box(Modifier.padding(vertical = 4.dp)) { FileChip(name, enabled = actions.remoteFilesEnabled) { actions.openFile(path) } }
     }
 }
 

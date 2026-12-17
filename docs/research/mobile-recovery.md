@@ -130,6 +130,36 @@ visit and one token redemption, followed by authenticated access. Repeat
 with a profile switch or cancellation during the outage: no retired attempt
 may write credentials. Never record callback URLs, codes or verifiers.
 
+## Resume after an idle period (#238)
+
+On rc37, a connection check could replace a new chat with an offline screen,
+while the reconnect banner could disappear as soon as the socket started
+connecting. Neither condition tells us whether an authenticated chat is ready.
+The HTTP status endpoint and a newly issued socket ticket are not a live
+WebSocket probe. Conversely, a socket cannot override a revoked credential.
+
+The chat drawer stays available during recovery. Search and uncached downloads
+need HTTP access, not an upgraded socket. Sending also requires a ready socket
+and no outstanding liveness check. A reply to an existing RPC can confirm that
+socket; a subsequent network change must still start a fresh check.
+
+A live socket does not imply DNS works for a new HTTP connection. Automatic
+history and chat-list reads therefore retry lookup failures independently,
+report a persistent failure after three seconds and stop on retirement. In an
+isolated Kotlin test with virtual time, history recovered at 17 seconds after
+16 seconds of simulated DNS failures without a socket replacement. This does
+not identify the cause of resolver failures on a phone. No pending submission
+is replayed to test connectivity.
+
+For the phone check, keep permanent connection off and notifications enabled.
+Return after a short app switch and after 15–20 minutes. During a brief outage,
+check that a saved conversation and the current draft remain readable and no
+warning flashes. On a longer outage, check for one warning after three seconds,
+including while reconnect attempts alternate between connecting and disconnected.
+Switch profiles while a warning is pending. Restore connectivity without pressing
+Retry, verify the warning clears, then send a **new** prompt and verify exactly
+one corresponding turn. Check an explicit sign-in refusal separately.
+
 ## Device verification still required
 
 Use a disposable chat over direct Dashboard access, without a proxy or embedded

@@ -1,6 +1,8 @@
 package org.evsyukov.hermes.data.server
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.evsyukov.hermes.chat.ObservationTicket
 import org.evsyukov.hermes.data.remote.ChatSummary
@@ -135,6 +137,10 @@ class ServerSession(
     // The process generation fences writes, but is not a stable identity across restarts.
     internal val credentialChanges get() = authority.credentialChanges
     internal fun revoked(owner: WorkOwner) = authority.revoked(owner)
+
+    internal suspend fun awaitHistoryOwnerRetirement(owner: WorkOwner) {
+        combine(authority.owners, credentialChanges) { _, _ -> !holds(owner) || revoked(owner) }.first { it }
+    }
 
     internal fun historyPrefix(owner: WorkOwner) = authority.historyPrefix(owner, observationServer)
 
