@@ -55,6 +55,7 @@ import org.evsyukov.hermes.ui.chat.DraftKey
 import org.evsyukov.hermes.ui.chat.Shared
 import org.evsyukov.hermes.ui.viewer.ViewerFile
 import java.io.File
+import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.WeakHashMap
@@ -316,7 +317,6 @@ class MainViewModel internal constructor(
 
     /** A chat asked for before the server connection exists, e.g. by a notification at a cold start. */
     private var pendingChat: Pair<String?, String>? = null
-    private var pendingShare: Pair<String?, () -> Shared?>? = null
     private var pendingTask = restoredTask?.takeIf { it.containsKey(TASK_OWNER) }
 
     /** Numbers settings visits, so two visits are different routes. */
@@ -366,19 +366,15 @@ class MainViewModel internal constructor(
                     _access.value = Access.UNKNOWN
                     _accessError.value = null
                 }
+                val task = pendingTask
                 val owner = awaitInitialOwner(connection)
                 showCachedChats(connection, owner)
-                val task = pendingTask
-                val restored = task != null && restoreTask(task, connection, owner)
-                // Explicit navigation may already have opened a controller while restoration was checking the chat.
-                if (!restored && _chat.value == null) initialChat(connection, owner)
+                val restored = task != null && pendingTask === task && restoreTask(task, connection, owner)
+                // A fallback after a delayed restore only fills the empty chat beneath newer routes.
+                if (!restored && _chat.value == null) initialChat(connection, owner, clearScreens = task == null)
                 pendingChat?.let { (server, id) ->
                     pendingChat = null
                     if ((server ?: container.servers.initialActiveId) == owner.profileId) openChat(id, connection, owner)
-                }
-                pendingShare?.let { (server, read) ->
-                    pendingShare = null
-                    if ((server ?: container.servers.initialActiveId) == owner.profileId) share(connection, owner, read)
                 }
                 if (accessOwner != owner || accessConnection !== connection || accessJob?.isCancelled != false) checkAccess(owner, connection)
             }
@@ -463,11 +459,33 @@ class MainViewModel internal constructor(
         }
     }
 
-    private fun initialChat(connection: Connection, owner: WorkOwner) {
+    private fun initialChat(connection: Connection, owner: WorkOwner, rejectedId: String? = null, clearScreens: Boolean = true) {
         // A full memory has no slot for another new chat; the last stored chat can still open.
-        if (!newChat(connection, owner)) draftsOf(connection).mostRecentChatId()?.let {
-            if (!connection.session.historyDeleted(owner, it)) openChat(it, connection, owner)
+        if (!newChat(connection, owner, clearScreens)) draftsOf(connection).mostRecentChatId()?.let {
+            if (it != rejectedId && !connection.session.historyDeleted(owner, it)) openChat(it, connection, owner, clearScreens)
         }
+    }
+
+    private suspend fun canRestoreTaskChat(origin: Connection, owner: WorkOwner, id: String): Boolean {
+        val session = origin.session
+        val exists = withTimeoutOrNull(TASK_LOOKUP_TIMEOUT_MS) {
+            try { session.chatFor(owner).exists(id) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (failure: HermesException) {
+                when (failure.status) {
+                    408, 429, in 500..599 -> null
+                    else -> false
+                }
+            }
+            catch (_: SignInRequiredException) { false }
+            catch (_: IOException) { null }
+            catch (_: Exception) { false }
+        }
+        if (exists != null) return exists
+        // An unavailable server can only fall back to the owner's durable transcript.
+        return try { session.savedHistory(owner, id) != null }
+        catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { false }
     }
 
     private suspend fun restoreTask(task: Bundle, origin: Connection, owner: WorkOwner): Boolean {
@@ -475,15 +493,14 @@ class MainViewModel internal constructor(
         val session = origin.session
         try {
             if (taskOwner(origin, owner) != key) return false
-            val id = task.getString(TASK_CHAT)?.takeIf {
-                !session.historyDeleted(owner, it) && withTimeoutOrNull(TASK_LOOKUP_TIMEOUT_MS) {
-                    try { session.chatFor(owner).exists(it) }
-                    catch (cancel: CancellationException) { throw cancel }
-                    catch (_: Exception) { false }
-                } == true
+            val savedId = task.getString(TASK_CHAT)
+            val id = savedId?.takeIf {
+                !session.historyDeleted(owner, it) && canRestoreTaskChat(origin, owner, it)
             }
             if (pendingTask !== task || taskOwner(origin, owner) != key) return false
-            if (id == null || session.historyDeleted(owner, id) || !openChat(id, origin, owner)) initialChat(origin, owner)
+            if (id == null || session.historyDeleted(owner, id) || !openChat(id, origin, owner)) {
+                initialChat(origin, owner, rejectedId = savedId)
+            }
             for (route in task.getStringArrayList(TASK_ROUTES).orEmpty()) {
                 when (route) {
                     "settings" -> pushSettings()
@@ -607,7 +624,6 @@ class MainViewModel internal constructor(
     fun switchServer(id: String) {
         pendingTask = null
         pendingChat = null
-        pendingShare = null
         viewModelScope.launch { container.servers.activate(id) }
     }
 
@@ -826,7 +842,6 @@ class MainViewModel internal constructor(
     /** Ordinary navigation ends a result journey only after the destination is admitted. */
     fun openChat(id: String) {
         pendingTask = null
-        pendingShare = null
         val connection = container.connection.value
         if (connection == null) {
             val state = container.servers.state.value
@@ -936,7 +951,7 @@ class MainViewModel internal constructor(
         return newChat(connection, connection.session.owner())
     }
 
-    private fun newChat(connection: Connection, owner: WorkOwner): Boolean {
+    private fun newChat(connection: Connection, owner: WorkOwner, clearScreens: Boolean = true): Boolean {
         if (!eligible(owner, connection)) return false
         // The first message of the open new chat is still getting its id. Handing the same draft to
         // another controller would later move the follow-up into the sending chat under its feet.
@@ -953,7 +968,7 @@ class MainViewModel internal constructor(
         if (current != null && current.state.value.storedId == null && current.state.value.items.isEmpty() &&
             draftOf(current, connection) != null) {
             _searchJourney.value = null
-            stack.clear()
+            if (clearScreens) stack.clear()
             return true
         }
         val draft = memory.obtain(DraftKey.NewChat)
@@ -964,7 +979,7 @@ class MainViewModel internal constructor(
         current?.close()
         _chat.value = controller(connection, null, draft, owner)
         _searchJourney.value = null
-        stack.clear()
+        if (clearScreens) stack.clear()
         return true
     }
 
@@ -991,28 +1006,12 @@ class MainViewModel internal constructor(
 
     /** Opens a new chat for a share; [read] takes the files of the sharing app, off the main thread. */
     fun share(read: () -> Shared?) {
-        pendingTask = null
-        pendingChat = null
-        val connection = container.connection.value
-        if (connection == null) {
-            val state = container.servers.state.value
-            pendingShare = if (state.active?.url != null || !state.loaded) state.active?.id to read else null
-            return
-        }
-        pendingShare = null
-        share(connection, connection.session.owner(), read)
-    }
-
-    private fun share(connection: Connection, owner: WorkOwner, read: () -> Shared?) {
-        if (!newChat(connection, owner)) return
-        val composer = _chat.value
+        if (!newChat()) return
+        stack.clear()
         viewModelScope.launch {
             val shared = withContext(Dispatchers.IO) { read() } ?: return@launch
-            connection.session.publish(owner) {
-                if (!eligible(owner, connection) || connection.session.revoked(owner) || _chat.value !== composer) return@publish
-                if (shared.skipped > 0) _notice.value = container.strings.get(R.string.share_skipped)
-                if (shared.text.isNotEmpty() || shared.attachments.isNotEmpty()) _shared.value = shared
-            }
+            if (shared.skipped > 0) _notice.value = container.strings.get(R.string.share_skipped)
+            if (shared.text.isNotEmpty() || shared.attachments.isNotEmpty()) _shared.value = shared
         }
     }
 

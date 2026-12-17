@@ -34,7 +34,10 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         savedStateRegistry.registerSavedStateProvider(TASK_DESTINATION) { vm.saveTaskDestination() }
         // Android can recreate the task with the original notification, link or share still attached.
-        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) handle(intent)
+        if (savedInstanceState == null && intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0) {
+            handle(intent)
+            share(intent)
+        }
         askForNotifications()
         setContent { HermesApp(vm) }
     }
@@ -49,17 +52,19 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handle(intent)
+        share(intent)
+    }
+
+    private fun share(intent: Intent) {
+        if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
+        val context = applicationContext
+        vm.share { readShared(context, intent) }
     }
 
     /** A notification opens its chat; the return from the sign-in page needs nothing, the loopback got the code. */
-    private fun handle(intent: Intent) {
-        if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_SEND_MULTIPLE) {
-            val context = applicationContext
-            vm.share { readShared(context, intent) }
-            return
-        }
-        intent.getStringExtra(EXTRA_CHAT)?.let { vm.openChat(it) }
-        intent.data?.takeIf { it.scheme == SCHEME && it.host == "add-server" }?.let { vm.openServerLink(it.toString()) }
+    private fun handle(intent: Intent?) {
+        intent?.getStringExtra(EXTRA_CHAT)?.let { vm.openChat(it) }
+        intent?.data?.takeIf { it.scheme == SCHEME && it.host == "add-server" }?.let { vm.openServerLink(it.toString()) }
     }
 
     companion object {

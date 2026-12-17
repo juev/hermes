@@ -36,6 +36,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import mockwebserver3.Dispatcher
+import mockwebserver3.MockResponse
+import mockwebserver3.RecordedRequest
 import org.evsyukov.hermes.AppContainer
 import org.evsyukov.hermes.Connection
 import org.evsyukov.hermes.HermesApplication
@@ -277,6 +280,8 @@ class DraftNavigationTest {
     private fun withActivity(
         launch: Intent,
         saved: Bundle? = null,
+        access: Access = Access.OK,
+        beforeReady: (MainViewModel) -> Unit = {},
         verify: (ActivityController<MainActivity>, MainViewModel) -> Unit,
     ) {
         shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
@@ -293,7 +298,8 @@ class DraftNavigationTest {
             // Exercise MainActivity's actual factory without needing a rendered Compose window.
             val model = ReflectionHelpers.getField<Lazy<MainViewModel>>(activity.get(), "vm\$delegate").value
             activityJobs += checkNotNull(model.viewModelScope.coroutineContext[Job])
-            await { model.access.value == Access.OK && model.chat.value?.let { model.draftOf(it) != null } == true }
+            beforeReady(model)
+            await { model.access.value == access && model.chat.value?.let { model.draftOf(it) != null } == true }
             verify(activity, model)
         }
     }
@@ -338,6 +344,56 @@ class DraftNavigationTest {
         }
     }
 
+    private fun saveTaskWithDurableHistory(id: String): Bundle {
+        val profile = prepareResumeProfile(id)
+        server.messages = """{"session_id":"s1","messages":[{"id":1,"role":"user","content":"saved transcript","timestamp":10}]}"""
+        lateinit var saved: Bundle
+        withActivity(launcherIntent()) { activity, model ->
+            model.openChat("s1")
+            val session = checkNotNull(model.connection.value).session
+            val owner = session.owner()
+            onMain {
+                while (session.savedHistory(owner, "s1") == null) delay(10)
+            }
+            saved = activity.saveStoppedTask()
+        }
+        container.drafts.of(profile.id).clear()
+        return saved
+    }
+
+    @Test
+    fun resumeDestinationShowsDurableTranscriptWhenServerIsUnavailable() {
+        val saved = saveTaskWithDurableHistory("resume-offline")
+        server.http.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest) = MockResponse.Builder().code(503).build()
+        }
+        withActivity(launcherIntent(), saved, access = Access.OFFLINE) { _, model ->
+            val chat = checkNotNull(model.chat.value)
+            assertThat(chat.state.value.storedId).isEqualTo("s1")
+            model.chatShown(chat, true)
+            await { chat.state.value.items.filterIsInstance<ChatItem.User>().any { it.text == "saved transcript" } }
+        }
+    }
+
+    @Test
+    fun resumeDestinationDoesNotUseDurableHistoryForServerDeletion() = checkResumeRefusal(404)
+
+    @Test
+    fun resumeDestinationDoesNotUseDurableHistoryForServerAuthRefusal() = checkResumeRefusal(403)
+
+    private fun checkResumeRefusal(status: Int) {
+        val saved = saveTaskWithDurableHistory("resume-refused-$status")
+        val online = server.http.dispatcher
+        server.http.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.url.encodedPath == "/api/sessions/s1") MockResponse.Builder().code(status).build()
+                else online.dispatch(request)
+        }
+        withActivity(launcherIntent(), saved) { _, model ->
+            assertThat(model.chat.value?.state?.value?.storedId).isNull()
+        }
+    }
+
     @Test
     fun resumeDestinationRestoresSettingsInsteadOfReplayingOldNotification() {
         prepareResumeProfile("resume-settings")
@@ -355,6 +411,27 @@ class DraftNavigationTest {
     }
 
     @Test
+    fun resumeDestinationKeepsSettingsOpenedDuringDelayedChatLookup() {
+        val saved = saveTaskWithDurableHistory("resume-delayed-settings")
+        val detail = server.holdSummary()
+        lateinit var settings: Screen
+        try {
+            withActivity(launcherIntent(), saved, beforeReady = { model ->
+                await { detail.entered.count == 0L }
+                assertThat(model.chat.value).isNull()
+                model.pushSettings()
+                settings = model.stack.single()
+                detail.release.countDown()
+            }) { _, model ->
+                assertThat(model.stack).containsExactly(settings)
+                assertThat(model.chat.value?.state?.value?.storedId).isNull()
+            }
+        } finally {
+            detail.release.countDown()
+        }
+    }
+
+    @Test
     fun resumeDestinationDoesNotReplayDismissedAddServerLinkFromRecents() {
         prepareResumeProfile("resume-recents")
         val launch = addServerIntent("Old")
@@ -367,6 +444,21 @@ class DraftNavigationTest {
         val historyLaunch = Intent(launch).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
         withActivity(historyLaunch, saved) { _, model ->
             assertThat(model.draftServer.value).isNull()
+        }
+    }
+
+    @Test
+    fun resumeDestinationDoesNotReplayTheShareThatStartedTheTask() {
+        prepareResumeProfile("resume-share")
+        val launch = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, "old share")
+        lateinit var saved: Bundle
+        withActivity(launch) { activity, model ->
+            model.pushSettings()
+            saved = activity.saveStoppedTask()
+        }
+        withActivity(launch, saved) { _, model ->
+            assertThat(model.stack.lastOrNull()).isInstanceOf(Screen.Settings::class.java)
+            assertThat(model.shared.value).isNull()
         }
     }
 
