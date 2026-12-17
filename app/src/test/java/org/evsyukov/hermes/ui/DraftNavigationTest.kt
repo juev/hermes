@@ -1,7 +1,12 @@
 package org.evsyukov.hermes.ui
 
+import android.Manifest
 import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.os.Bundle
 import android.os.Looper
+import android.os.Parcel
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.lifecycle.viewModelScope
@@ -33,12 +38,15 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.evsyukov.hermes.AppContainer
 import org.evsyukov.hermes.Connection
+import org.evsyukov.hermes.HermesApplication
+import org.evsyukov.hermes.MainActivity
 import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.LiveGateway
 import org.evsyukov.hermes.chat.LiveServer
 import org.evsyukov.hermes.chat.LocalAttachment
 import org.evsyukov.hermes.data.auth.TokenCipher
 import org.evsyukov.hermes.data.remote.SocketState
+import org.evsyukov.hermes.data.server.SCHEME
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.ui.chat.DraftKey
 import org.junit.Rule
@@ -46,8 +54,11 @@ import org.junit.rules.TestRule
 import org.junit.runners.model.Statement
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 
 /**
@@ -68,6 +79,7 @@ class DraftNavigationTest {
     private var vm: MainViewModel? = null
     private val connectionInputs = java.util.concurrent.CopyOnWriteArrayList<Triple<Connection, ServerProfile, Long?>>()
     private val writePhases = mutableListOf<DraftRoomWritePhase>()
+    private val activityJobs = mutableListOf<Job>()
     private val driver = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     internal var joinDeadlineMillis = 5_000L
 
@@ -94,7 +106,7 @@ class DraftNavigationTest {
     fun tearDown() {
         val app = if (::container.isInitialized) container else null
         val ownedServers = listOfNotNull(firstServer, secondServer)
-        val roots = listOfNotNull(driver.coroutineContext[Job], vm?.viewModelScope?.coroutineContext?.get(Job), app?.scope?.coroutineContext?.get(Job))
+        val roots = listOfNotNull(driver.coroutineContext[Job], vm?.viewModelScope?.coroutineContext?.get(Job), app?.scope?.coroutineContext?.get(Job)) + activityJobs
         var joined = false
         var phasesClosed = false
         val steps = mutableListOf<suspend () -> Unit>(
@@ -255,6 +267,166 @@ class DraftNavigationTest {
     private fun draftOf(controller: ChatController) = checkNotNull(checkNotNull(vm).draftOf(controller))
 
     private fun profile(id: String, on: LiveServer = server) = ServerProfile(id, id, on.http.url("/").toString())
+
+    private fun prepareResumeProfile(id: String): ServerProfile {
+        acquireContainer()
+        runBlocking { container.servers.clearSyntheticServers() }
+        return profile(id).also(::connect)
+    }
+
+    private fun withActivity(
+        launch: Intent,
+        saved: Bundle? = null,
+        verify: (ActivityController<MainActivity>, MainViewModel) -> Unit,
+    ) {
+        shadowOf(context).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        // Bind the existing plain-cipher fixture instead of starting a second container/Android Keystore.
+        val application = HermesApplication().also { ReflectionHelpers.setField(it, "container", container) }
+        Robolectric.buildActivity(MainActivity::class.java, launch).use { activity ->
+            shadowOf(activity.get()).setApplication(application)
+            activity.create(saved).start()
+            if (saved != null) activity.restoreInstanceState(saved)
+            activity.postCreate(saved).resume().postResume()
+            // Exercise MainActivity's actual factory without needing a rendered Compose window.
+            val model = ReflectionHelpers.getField<Lazy<MainViewModel>>(activity.get(), "vm\$delegate").value
+            activityJobs += checkNotNull(model.viewModelScope.coroutineContext[Job])
+            await { model.access.value == Access.OK && model.chat.value?.let { model.draftOf(it) != null } == true }
+            verify(activity, model)
+        }
+    }
+
+    private fun ActivityController<MainActivity>.saveStoppedTask(): Bundle {
+        val saved = Bundle()
+        pause().stop().saveInstanceState(saved)
+        val parcel = Parcel.obtain()
+        return try {
+            parcel.writeBundle(saved)
+            parcel.setDataPosition(0)
+            checkNotNull(parcel.readBundle(MainActivity::class.java.classLoader))
+        } finally {
+            parcel.recycle()
+        }
+    }
+
+    private fun launcherIntent() = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+
+    private fun notificationIntent() = Intent(context, MainActivity::class.java)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        .putExtra(MainActivity.EXTRA_CHAT, "s1")
+
+    private fun addServerIntent(name: String) = Intent(Intent.ACTION_VIEW, Uri.parse("$SCHEME://add-server?url=example.org&name=$name"))
+
+    @Test
+    fun resumeDestinationRestoresChatAfterLauncherTaskRecreation() {
+        val profile = prepareResumeProfile("resume-launcher")
+        lateinit var saved: Bundle
+        lateinit var previous: MainViewModel
+        withActivity(launcherIntent()) { activity, model ->
+            previous = model
+            model.openChat("s1")
+            assertThat(model.chat.value?.state?.value?.storedId).isEqualTo("s1")
+            saved = activity.saveStoppedTask()
+        }
+        // The task bundle survives process death; its draft memory does not.
+        container.drafts.of(profile.id).clear()
+        withActivity(launcherIntent(), saved) { _, model ->
+            assertThat(model).isNotSameInstanceAs(previous)
+            assertThat(model.chat.value?.state?.value?.storedId).isEqualTo("s1")
+        }
+    }
+
+    @Test
+    fun resumeDestinationRestoresSettingsInsteadOfReplayingOldNotification() {
+        prepareResumeProfile("resume-settings")
+        val launch = notificationIntent()
+        lateinit var saved: Bundle
+        withActivity(launch) { activity, model ->
+            assertThat(model.chat.value?.state?.value?.storedId).isEqualTo("s1")
+            model.pushSettings()
+            assertThat(model.stack.lastOrNull()).isInstanceOf(Screen.Settings::class.java)
+            saved = activity.saveStoppedTask()
+        }
+        withActivity(launch, saved) { _, model ->
+            assertThat(model.stack.lastOrNull()).isInstanceOf(Screen.Settings::class.java)
+        }
+    }
+
+    @Test
+    fun resumeDestinationDoesNotReplayDismissedAddServerLinkFromRecents() {
+        prepareResumeProfile("resume-recents")
+        val launch = addServerIntent("Old")
+        lateinit var saved: Bundle
+        withActivity(launch) { activity, model ->
+            assertThat(model.draftServer.value?.name).isEqualTo("Old")
+            model.closeDraftServer()
+            saved = activity.saveStoppedTask()
+        }
+        val historyLaunch = Intent(launch).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+        withActivity(historyLaunch, saved) { _, model ->
+            assertThat(model.draftServer.value).isNull()
+        }
+    }
+
+    @Test
+    fun resumeDestinationStillHonorsNewNotificationInRestoredTask() {
+        prepareResumeProfile("resume-new-notification")
+        lateinit var saved: Bundle
+        withActivity(launcherIntent()) { activity, _ -> saved = activity.saveStoppedTask() }
+        withActivity(launcherIntent(), saved) { activity, model ->
+            model.pushSettings()
+            activity.pause().newIntent(notificationIntent()).resume()
+            assertThat(model.chat.value?.state?.value?.storedId).isEqualTo("s1")
+            assertThat(model.stack).isEmpty()
+        }
+    }
+
+    @Test
+    fun resumeDestinationStillHonorsNewAddServerLinkInRestoredTask() {
+        prepareResumeProfile("resume-new-link")
+        lateinit var saved: Bundle
+        withActivity(launcherIntent()) { activity, _ -> saved = activity.saveStoppedTask() }
+        withActivity(launcherIntent(), saved) { activity, model ->
+            activity.pause().newIntent(addServerIntent("New")).resume()
+            assertThat(model.draftServer.value?.name).isEqualTo("New")
+        }
+    }
+
+    @Test
+    fun resumeDestinationDoesNotRestoreAChatOnAnotherProfile() {
+        prepareResumeProfile("resume-profile-one")
+        lateinit var saved: Bundle
+        withActivity(launcherIntent()) { activity, model ->
+            model.openChat("s1")
+            assertThat(model.chat.value?.state?.value?.storedId).isEqualTo("s1")
+            saved = activity.saveStoppedTask()
+        }
+        val other = profile("resume-profile-two", otherServer)
+        connect(other)
+        withActivity(launcherIntent(), saved) { _, model ->
+            assertThat(model.connection.value?.session?.profile).isEqualTo(other)
+            assertThat(model.chat.value?.state?.value?.storedId).isNull()
+        }
+    }
+
+    @Test
+    fun resumeDestinationDoesNotReopenDeletedChatFromOldNotification() {
+        prepareResumeProfile("resume-deleted")
+        val launch = notificationIntent()
+        lateinit var saved: Bundle
+        withActivity(launch) { activity, model ->
+            assertThat(model.chat.value?.state?.value?.storedId).isEqualTo("s1")
+            model.deleteChat("s1")
+            val deletion = checkNotNull(model.mutationProducer)
+            await { deletion.isCompleted }
+            assertThat(server.deleteArrived.count).isEqualTo(0L)
+            assertThat(model.notice.value).isNull()
+            assertThat(model.chat.value?.state?.value?.storedId).isNull()
+            saved = activity.saveStoppedTask()
+        }
+        withActivity(launch, saved) { _, model ->
+            assertThat(model.chat.value?.state?.value?.storedId).isNull()
+        }
+    }
 
     @Test
     fun `a draft survives switching to another chat and back`() {
