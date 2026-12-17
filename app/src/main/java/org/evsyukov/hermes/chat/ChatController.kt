@@ -506,6 +506,8 @@ class ChatController(
             historyShown = false
             streamed.clear()
             pendingRead = null
+            runningSubagents.clear()
+            earlySubagents = null
             liveId = null
             invalidateJoin()
             editNow(false) { ChatState(storedId = it.storedId) }
@@ -671,6 +673,17 @@ class ChatController(
     @Volatile
     private var joinedOn = 0L
 
+    // Guarded by lock. Each accepted event gets a fresh stamp, even if its card looks unchanged.
+    private class SubagentSeen(val owner: WorkOwner, val transport: Long)
+    private val runningSubagents = mutableMapOf<String, SubagentSeen>()
+    private var pendingSubagentRoster: Any? = null
+    private class EarlySubagents(val owner: WorkOwner, val transport: Long, val stored: String) {
+        val frames = ArrayList<GatewayEvent>()
+        var overflowed = false
+    }
+    private var earlySubagents: EarlySubagents? = null
+    private var subagentRosterOverflowOn = 0L
+
     init {
         observationRecovery = launchOwned(initialWork) { restoreObservations(initialWork.owner, initialWork.chat.orEmpty()) }
         jobs += observationRecovery
@@ -683,7 +696,11 @@ class ChatController(
         // reads the socket itself, so a value that arrives late cannot undo a newer join.
         jobs += scope.launch {
             socket.transport.collect {
-                synchronized(lock) { if (joinedOn != 0L && socket.transport.value != joinedOn) invalidateJoin() }
+                synchronized(lock) {
+                    val current = socket.transport.value
+                    if (earlySubagents?.transport != current) earlySubagents = null
+                    if (joinedOn != 0L && current != joinedOn) invalidateJoin()
+                }
             }
         }
         // After a reconnect the old live id may be gone: join the session again. The count of
@@ -763,7 +780,7 @@ class ChatController(
         publish(snapshotOwner) { synchronized(lock) { flushStreamed(); observationBook.refreshItems(_state.value.items); stageObservations(); persistObservations() } }
         closed = true
         jobs.forEach { it.cancel() }
-        synchronized(lock) { early.clear(); stopPending = false; stoppedAnswerKey = null }
+        synchronized(lock) { early.clear(); earlySubagents = null; stopPending = false; stoppedAnswerKey = null }
         // Keep what the chat shows on the phone: opening it again puts that on the screen at once
         // and refreshes it under the surface, rather than waiting for the server with an empty chat.
         // The same bounded page an open reads is kept, never the whole history: leaving a chat is
@@ -1079,11 +1096,15 @@ class ChatController(
                 // Only a fresh resume can confirm idle.
                 val recovering = !origin.historyRecovery && liveOwner == owner && validJoin() == 0L &&
                     _state.value.running
-                val lookup = if (origin.historyRecovery || recovering || summary?.active == true) null else liveSession(id)
+                // Children can outlive the parent, including its entry in the active-session list.
+                val checkingChildren = !origin.historyRecovery && synchronized(lock) {
+                    validJoin() == 0L && runningSubagents.values.any { it.owner == owner && it.transport != socket.transport.value }
+                }
+                val lookup = if (origin.historyRecovery || recovering || checkingChildren || summary?.active == true) null else liveSession(id)
                 val live = lookup?.getOrNull()
                 // Live nowhere the gateway knows: none of the chat's questions can still wait for an answer.
                 if (summary != null && lookup?.isSuccess == true && live == null) closeUnlisted(emptySet(), since)
-                val joined = if (!origin.historyRecovery && (recovering || summary?.active == true || live != null)) {
+                val joined = if (!origin.historyRecovery && (recovering || checkingChildren || summary?.active == true || live != null)) {
                     runCatching {
                         joining.withLock {
                             // A join over the connection the socket is on now needs no other; one over a
@@ -1096,7 +1117,10 @@ class ChatController(
                                     if (recovering) synchronized(lock) { earlyTurns = mutableListOf() }
                                     try {
                                         if (origin.automaticLoad) retryAutomaticDns(origin, readiness = true) { awaitSocket() }
-                                        return resume(id, owner).also { bindLoad(it) }
+                                        return resume(id, owner).also {
+                                            bindLoad(it)
+                                            reconcileSubagents(it)
+                                        }
                                     } finally {
                                         if (recovering) synchronized(lock) { earlyTurns = null }
                                     }
@@ -1469,7 +1493,49 @@ class ChatController(
             resume(stored, owner)
         }
         val generation = if (generationAtStart == 0) socket.connections.value else generationAtStart
-        return adopt(joinAnswer, stored, starting, generation)
+        return adopt(joinAnswer, stored, starting, generation).also {
+            if (stored != null) reconcileSubagents(joinAnswer)
+        }
+    }
+
+    /** A reconnect can retire stale running cards, but the roster cannot report how they ended. */
+    private fun reconcileSubagents(join: JoinAnswer) {
+        val origin = operation()
+        val live = join.answer.string("session_id") ?: return
+        val stored = _state.value.storedId ?: return
+        val transport = join.transport
+        fun current() = !closed && transport != 0L && validJoin() == transport &&
+            liveOwner == origin.owner && liveId == live && _state.value.storedId == stored
+
+        val check = Any()
+        val candidates = publish(origin.owner) { synchronized(lock) {
+            if (!current() || subagentRosterOverflowOn == transport) return@synchronized null
+            runningSubagents.filterValues { it.owner == origin.owner && it.transport != transport }
+                .takeIf { it.isNotEmpty() }?.also { pendingSubagentRoster = check }
+        } } ?: return
+        launchOwned(origin) {
+            if (publish(origin.owner) { synchronized(lock) { current() && pendingSubagentRoster === check } } != true) return@launchOwned
+            val ids = try {
+                val result = socket.callOn(origin.owner, transport, "subagent.list",
+                    buildJsonObject { put("session_id", live) }, timeoutMillis = 10_000)
+                liveSubagentIds(result) ?: return@launchOwned
+            } catch (_: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                return@launchOwned
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                return@launchOwned // An older gateway may not support the method.
+            }
+            publish(origin.owner) { synchronized(lock) {
+                if (!current() || pendingSubagentRoster !== check) return@synchronized
+                val missing = candidates.keys.filterTo(HashSet()) { it !in ids && runningSubagents[it] === candidates[it] }
+                if (missing.isNotEmpty()) edit(flush = false) { state ->
+                    runningSubagents.keys.removeAll(missing)
+                    state.copy(subagents = state.subagents.filterNot { it.id in missing })
+                }
+            } }
+        }
     }
 
     /**
@@ -1513,6 +1579,16 @@ class ChatController(
         // entered before this point but had not gone to the server yet is newer too.
         val activity = sends.mark()
         val (answer, transport) = onTransport {
+            // The gateway can attach before replying. Keep the same child buffer on a retry over this transport.
+            val on = operation().transport.get()
+            publish(owner) { synchronized(lock) {
+                if (!closed && liveOwner == owner && on != 0L && on == socket.transport.value) {
+                    val early = earlySubagents
+                    if (early == null || early.owner != owner || early.transport != on || early.stored != stored) {
+                        earlySubagents = EarlySubagents(owner, on, stored)
+                    }
+                }
+            } }
             rpc(
                 "session.resume",
                 buildJsonObject {
@@ -1568,6 +1644,15 @@ class ChatController(
                 is GatewayEvent -> takeWithdrawal(observation, entry.ordinal)
                 is ServerRequest -> takeQuestion(observation, socket.connections.value, entry.ordinal)
             }
+        }
+        val children = earlySubagents
+        if (children != null && children.owner == owner && children.transport == validJoin() &&
+            children.stored == _state.value.storedId && !closed
+        ) {
+            earlySubagents = null
+            // A dropped observation could be newer than the roster; don't remove cards on that join.
+            if (children.overflowed) subagentRosterOverflowOn = transport
+            for (frame in children.frames) if (frame.sessionId == live) applyEvent(frame, owner)
         }
     } }
 
@@ -1633,12 +1718,14 @@ class ChatController(
      */
     private fun forgetLive(owner: WorkOwner) = publish(owner) { synchronized(lock) {
         liveId = null
+        earlySubagents = null
         invalidateJoin()
     } }
 
     /** The join can no longer be trusted: its connection is lost. Guarded by [lock]. */
     private fun invalidateJoin() {
         joinedOn = 0L
+        pendingSubagentRoster = null
         answerKeys.clear()
         resumeCursor = null
         executionGeneration = null
@@ -2975,7 +3062,13 @@ class ChatController(
                     if (liveOwner != origin.owner) return@synchronized
                     if (event.transport == joinedOn) return@synchronized applyEvent(event, origin.owner)
                     val id = event.sessionId ?: return@synchronized
-                    if (event.type == "message.start" || event.type == "message.complete" || event.type == "session.info") {
+                    if (event.type.startsWith("subagent.") && event.type != "subagent.text") {
+                        earlySubagents?.takeIf { it.owner == origin.owner && it.transport == event.transport &&
+                            it.transport == socket.transport.value && !closed }?.let { children ->
+                            if (children.frames.size < EARLY_SUBAGENT_LIMIT) children.frames.add(event)
+                            else children.overflowed = true
+                        }
+                    } else if (event.type == "message.start" || event.type == "message.complete" || event.type == "session.info") {
                         earlyTurns?.let { frames ->
                             // Coalesce snapshots only. Turn boundaries carry independent admission IDs.
                             if (event.type == "session.info") frames.removeAll { it.sessionId == id && it.type == event.type }
@@ -3014,9 +3107,17 @@ class ChatController(
         // Delegated children are application state, not part of the answer: they leave the transcript
         // and the busy flag alone, and can keep reporting after the parent's turn ended.
         if (event.type.startsWith("subagent.")) {
+            if (event.transport == 0L || event.transport != validJoin()) return
             edit(flush = false) { state ->
                 val anchor = (state.items.lastOrNull() as? ChatItem.Assistant)?.key
-                state.copy(subagents = applySubagentEvent(state.subagents, event.type, event.payload, anchor))
+                val cards = applySubagentEvent(state.subagents, event.type, event.payload, anchor)
+                if (cards !== state.subagents) event.payload.rosterSubagentId()?.let { id ->
+                    // A spawn request can be queued before the gateway adds the child to its live registry.
+                    if (cards.any { it.id == id && it.status == SubagentStatus.RUNNING && !it.terminal }) {
+                        runningSubagents[id] = SubagentSeen(origin, event.transport)
+                    } else runningSubagents.remove(id)
+                }
+                state.copy(subagents = cards)
             }
             return
         }
@@ -3353,6 +3454,7 @@ class ChatController(
 
         /** How many approval identities keep a replay/tombstone record; enough for one long turn. */
         const val APPROVAL_HISTORY = 64
+        const val EARLY_SUBAGENT_LIMIT = 128
 
         /** The events [reduce] builds the transcript from. */
         val TRANSCRIPT_EVENTS = setOf(

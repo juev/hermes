@@ -1,6 +1,9 @@
 package org.evsyukov.hermes.chat
 
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.evsyukov.hermes.data.remote.string
 
 /**
@@ -93,6 +96,20 @@ private fun subagentIdentity(payload: JsonObject): String? {
     payload.string("delegation_id")?.trim()?.takeUnless { it.isEmpty() }?.let { return "delegation:$it:$index" }
     val goal = payload.string("goal")?.trim().orEmpty()
     return if (goal.isEmpty()) null else "goal:$goal:$index"
+}
+
+internal fun JsonObject.rosterSubagentId(): String? =
+    (this["subagent_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+
+/** The entire live list must be usable before absence of an ID means anything. */
+internal fun liveSubagentIds(result: JsonElement): Set<String>? {
+    val rows = (result as? JsonObject)?.get("subagents") as? JsonArray ?: return null
+    val ids = HashSet<String>()
+    for (row in rows) {
+        val id = (row as? JsonObject)?.rosterSubagentId() ?: return null
+        if (!ids.add(id)) return null
+    }
+    return ids
 }
 
 private fun subagentStatus(status: String?): SubagentStatus? = when (status?.trim()?.lowercase()) {

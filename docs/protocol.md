@@ -430,11 +430,19 @@ parameters a client sends; the shapes were observed on v0.22.5 against the dashb
   day of its own.
 - A child can keep reporting after the parent's `message.complete`: such frames change only its card,
   not the transcript and not the composer's busy state. Cards are the joined chat's view, not stored
-  history: Android keeps them in the chat controller's memory, so an ordinary history refresh and a
-  reconnect of that controller preserve them, while replacing the controller loses them. Android does
-  not call `subagent.list` to rebuild the roster and `session.events.since` has no card state; a join
-  that no longer reports a child leaves its card at the last status seen, and no terminal state is
-  invented when the latest status is unavailable.
+  history: Android keeps them in the chat controller's memory, so an ordinary history refresh
+  preserves them and replacing the controller loses them. `session.events.since` has no card state.
+- After rejoining on a new connection, Android asks `subagent.list({session_id})` for the joined live
+  session if it still has running cards with server-issued child IDs, even when the parent is idle.
+  A valid `subagents` list removes only those older running cards that are absent and have not since
+  reported an event. It does not invent a completion or add cards for previously unseen children.
+  Listed, terminal, queued-only and fallback-ID cards are left alone: the live list does not cover
+  children that have not registered yet. Unavailable, unsupported, malformed or retired-join replies
+  leave the last known state intact.
+- Child events received while `session.resume` is pending are buffered on that transport, including
+  a Send-triggered resume and a timeout retry on the same connection. Only events for the live session
+  named by the successful reply are applied, before the roster can remove cards. If the bounded buffer
+  fills and an event is dropped, the roster does not remove cards on that connection.
 - How a tool run is identified and folded into a line, and why reasoning between two tool calls belongs
   to the group.
 - Usage and cost totals, cached input, and when they settle.
