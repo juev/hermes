@@ -4,21 +4,27 @@ import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.OkHttpClient
 import org.evsyukov.hermes.AppStrings
 import org.evsyukov.hermes.data.auth.TokenCipher
 import org.evsyukov.hermes.data.cache.ResponseCache
+import org.evsyukov.hermes.data.remote.RpcException
 import org.evsyukov.hermes.data.server.ServerProfile
 import org.evsyukov.hermes.data.server.ServerSession
 import org.evsyukov.hermes.data.server.ServerStore
@@ -75,7 +81,26 @@ class SubagentCardsTest {
         gateway.start("delegate")
         val chat = chat()
         chat.until { (it.items.lastOrNull() as? ChatItem.Assistant)?.streaming == true && !it.loading }
+        withTimeout(10_000) {
+            checkNotNull(chat.loadCompletion).await()
+            gateway.awaitEventCollector()
+        }
         return chat
+    }
+
+    /** Waits for the reconnect's actual load, not just the next READY or published history. */
+    private suspend fun ChatController.reconnect() {
+        val previous = loadCompletion
+        gateway.drop()
+        gateway.connect()
+        withTimeout(10_000) {
+            while (loadCompletion === previous) delay(10)
+            checkNotNull(loadCompletion).await()
+        }
+    }
+
+    private fun roster(vararg ids: String) = buildJsonObject {
+        put("subagents", JsonArray(ids.map { child(it, "Roster goal").with("status" to "running") }))
     }
 
     private fun child(id: String, goal: String, index: Int = 0, count: Int = 1): JsonObject = buildJsonObject {
@@ -195,7 +220,7 @@ class SubagentCardsTest {
     }
 
     @Test
-    fun `cards survive an ordinary history refresh and a reconnect without inventing a status`() = runBlocking<Unit> {
+    fun `cards survive an ordinary history refresh and an unsupported roster on reconnect`() = runBlocking<Unit> {
         val chat = liveTurn()
         try {
             val docs = child("sub-a", "Read the docs")
@@ -207,14 +232,156 @@ class SubagentCardsTest {
             chat.refreshHistory()
             val refreshed = chat.until { it.historyRefresh > 0 }
             assertThat(refreshed.subagents).isEqualTo(seen)
+            assertThat(gateway.count("subagent.list")).isEqualTo(0)
+            val attempted = CompletableDeferred<Job>()
+            gateway.subagentList = {
+                attempted.complete(currentCoroutineContext().job)
+                throw RpcException(-32601, "Method not found", null)
+            }
 
-            gateway.drop()
-            gateway.connect()
-            withTimeout(10_000) { while (chat.joinedTransport == 0L) delay(10) }
-            // The gateway replays no child roster on a join; the card keeps the last status it saw.
+            chat.reconnect()
+            withTimeout(10_000) { attempted.await().join() }
             assertThat(chat.state.value.subagents).isEqualTo(seen)
             assertThat(chat.state.value.subagents.single().terminal).isFalse()
+            assertThat(chat.state.value.resumeError).isNull()
         } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `reconnect removes a child whose completion was missed and keeps listed and terminal cards`() = runBlocking<Unit> {
+        val chat = liveTurn()
+        try {
+            val missed = child("missed", "Finished offline")
+            val live = child("live", "Still running")
+            val done = child("done", "Known outcome")
+            val queued = child("queued", "Not started")
+            val fallback = JsonObject(child("unused", "No roster identity") - "subagent_id")
+            gateway.event("subagent.start", missed)
+            gateway.event("subagent.start", live)
+            gateway.event("subagent.tool", live.with("tool_name" to "terminal", "tool_preview" to "ls"))
+            gateway.event("subagent.complete", done.with("status" to "failed"))
+            gateway.event("subagent.spawn_requested", queued)
+            gateway.event("subagent.start", fallback)
+            gateway.deliver()
+            val before = chat.state.value.subagents
+            assertThat(before.map { it.goal }).containsExactly("Finished offline", "Still running", "Known outcome", "Not started", "No roster identity").inOrder()
+            gateway.complete()
+            val idle = chat.until { !it.running }
+            assertThat(idle.subagents).isEqualTo(before)
+
+            gateway.subagentList = { roster("live", "never-seen") }
+            chat.reconnect()
+            // Join the continuations actually admitted by the completed reconnect before sampling the cards.
+            withTimeout(10_000) { chat.continuationProducers.toList().forEach { it.join() } }
+            assertThat(chat.state.value.subagents).isEqualTo(before.filterNot { it.id == "missed" })
+            assertThat(gateway.calls.filter { it.first == "subagent.list" }.map { it.second })
+                .containsExactly(buildJsonObject { put("session_id", "live1") })
+            assertThat(gateway.callTransports.filter { it.first == "subagent.list" }.map { it.second })
+                .containsExactly(chat.joinedTransport)
+            assertThat(chat.state.value.running).isFalse()
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a malformed roster is not evidence a card has ended`() = runBlocking<Unit> {
+        val chat = liveTurn()
+        try {
+            gateway.event("subagent.start", child("existing", "Existing child"))
+            val seen = chat.until { it.subagents.isNotEmpty() }.subagents
+            val attempted = CompletableDeferred<Job>()
+            gateway.subagentList = {
+                attempted.complete(currentCoroutineContext().job)
+                buildJsonObject {
+                    put("subagents", JsonArray(listOf(child("unrelated", "Valid row"), buildJsonObject {
+                        put("subagent_id", JsonPrimitive(42))
+                    })))
+                }
+            }
+
+            chat.reconnect()
+            withTimeout(10_000) { attempted.await().join() }
+            assertThat(chat.state.value.subagents).isEqualTo(seen)
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `an empty roster preserves events received while the roster was in flight`() = runBlocking<Unit> {
+        val chat = liveTurn()
+        val release = CompletableDeferred<Unit>()
+        try {
+            val updated = child("updated", "Still active")
+            val completed = child("completed", "Finishes after reconnect")
+            val stale = child("stale", "Completion was missed")
+            val fresh = child("fresh", "Started after reconnect")
+            gateway.event("subagent.start", updated)
+            gateway.event("subagent.start", completed)
+            gateway.event("subagent.start", stale)
+            chat.until { it.subagents.size == 3 }
+            val attempted = CompletableDeferred<Job>()
+            gateway.subagentList = {
+                val answer = roster()
+                attempted.complete(currentCoroutineContext().job)
+                release.await()
+                answer
+            }
+
+            chat.reconnect()
+            val attempt = withTimeout(10_000) { attempted.await() }
+            gateway.event("subagent.start", updated) // An identical-looking live update still counts.
+            gateway.event("subagent.complete", completed.with("status" to "timeout"))
+            gateway.event("subagent.start", fresh)
+            gateway.deliver()
+            val before = chat.state.value.subagents
+            assertThat(before.map { it.id }).containsExactly("updated", "completed", "stale", "fresh").inOrder()
+            assertThat(before.first { it.id == "completed" }.status).isEqualTo(SubagentStatus.TIMEOUT)
+
+            release.complete(Unit)
+            withTimeout(10_000) { attempt.join() }
+            assertThat(chat.state.value.subagents).isEqualTo(before.filterNot { it.id == "stale" })
+        } finally {
+            release.complete(Unit)
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `a delayed roster from a retired transport cannot clear cards`() = runBlocking<Unit> {
+        val chat = liveTurn()
+        val release = CompletableDeferred<Unit>()
+        try {
+            val child = child("existing", "Continues")
+            gateway.event("subagent.start", child)
+            val seen = chat.until { it.subagents.isNotEmpty() }.subagents
+            gateway.complete()
+            chat.until { !it.running }
+            gateway.hosted = false // Parent idle and absent from the generic active-session list.
+            val attempted = CompletableDeferred<Job>()
+            gateway.subagentList = {
+                attempted.complete(currentCoroutineContext().job)
+                release.await()
+                roster()
+            }
+
+            chat.reconnect()
+            val attempt = withTimeout(10_000) { attempted.await() }
+            gateway.drop()
+            release.complete(Unit)
+            withTimeout(10_000) { attempt.join() }
+            assertThat(chat.state.value.subagents).isEqualTo(seen)
+
+            gateway.subagentList = { roster("existing") }
+            chat.reconnect()
+            withTimeout(10_000) { chat.continuationProducers.toList().forEach { it.join() } }
+            assertThat(gateway.count("subagent.list")).isEqualTo(2)
+            assertThat(chat.state.value.subagents).isEqualTo(seen)
+        } finally {
+            release.complete(Unit)
             chat.close()
         }
     }

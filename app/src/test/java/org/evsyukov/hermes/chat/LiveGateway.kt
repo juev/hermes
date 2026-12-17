@@ -184,6 +184,10 @@ internal class LiveGateway : GatewayChannel {
     @Volatile
     var afterResume: (suspend () -> Unit)? = null
 
+    /** Optional response (or delay/refusal) for the reconnect's live child roster. */
+    @Volatile
+    var subagentList: (suspend () -> JsonElement)? = null
+
     /**
      * Held while `session.active_list` is answered: a test keeps the initial load before its join,
      * so a message can be sent before the join is asked. Null answers at once.
@@ -536,6 +540,7 @@ internal class LiveGateway : GatewayChannel {
         if (method == "prompt.submit") beforePrompt?.invoke(params)
         return when (method) {
             "config.get" -> buildJsonObject { put("value", busyMode) }
+            "subagent.list" -> subagentList?.invoke() ?: JsonObject(emptyMap())
             "session.redirect", "session.steer" -> correction
             "image.attach_bytes" -> buildJsonObject { put("path", "uploads/test.png"); put("mime", "image/png") }
             "prompt.submit" -> receipt
