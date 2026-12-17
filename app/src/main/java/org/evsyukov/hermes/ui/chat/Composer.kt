@@ -232,7 +232,7 @@ private fun PendingAttachment(attachment: LocalAttachment, onOpen: () -> Unit, o
                     modifier = Modifier.size(64.dp).clip(RoundedCornerShape(12.dp)).clickable(onClick = onOpen),
                 )
             } else {
-                Box(Modifier.size(width = 150.dp, height = 64.dp)) { FileChip(attachment.name, onOpen) }
+                Box(Modifier.size(width = 150.dp, height = 64.dp)) { FileChip(attachment.name, onClick = onOpen) }
             }
         }
         Box(

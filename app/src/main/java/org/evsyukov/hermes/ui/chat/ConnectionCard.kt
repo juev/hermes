@@ -72,6 +72,7 @@ class ConnectionActions(
     val connectApp: suspend (ConnectorApp) -> String?,
     val openUrl: (String) -> Unit,
     val connected: Boolean = true,
+    val canUseServerNow: () -> Boolean = { connected },
 )
 
 /**
@@ -241,11 +242,13 @@ private fun McpRow(connection: ConnectionOp, target: ConnectionTarget, actions: 
             connected = actions.connected,
             onDismiss = {
                 setup = false
-                if (actions.connected) actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = false)))
+                if (actions.canUseServerNow()) actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = false)))
             },
             onConfirm = { env ->
-                setup = false
-                actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = true, env = env)))
+                if (actions.canUseServerNow()) {
+                    setup = false
+                    actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = true, env = env)))
+                }
             },
         )
     }
@@ -339,8 +342,10 @@ private fun CatalogRow(connection: ConnectionOp, target: ConnectionTarget, actio
     }
     if (advanced) {
         AdvancedDialog(target, actions, onDismiss = { advanced = false }) { env ->
-            advanced = false
-            actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = true, env = env)))
+            if (actions.canUseServerNow()) {
+                advanced = false
+                actions.answer(connection.opId, listOf(TargetAnswer(target.name, approved = true, env = env)))
+            }
         }
     }
 }

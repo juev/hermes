@@ -83,7 +83,9 @@ import org.evsyukov.hermes.ui.sidebar.Sidebar
 import org.evsyukov.hermes.ui.sidebar.SidebarActions
 import org.evsyukov.hermes.ui.theme.ChatTheme
 import org.evsyukov.hermes.ui.theme.HermesTheme
+import org.evsyukov.hermes.ui.viewer.ViewerFile
 import org.evsyukov.hermes.ui.viewer.ViewerScreen
+import java.io.IOException
 
 @Composable
 fun HermesApp(vm: MainViewModel) {
@@ -117,7 +119,6 @@ private fun MainScreen(vm: MainViewModel) {
     val owners by container.lifetime.owners.collectAsStateWithLifecycle()
     val owner = owners[active?.id]
     val settings by container.settings.current.collectAsStateWithLifecycle()
-    val sidebar = vm.sidebar.collectAsStateWithLifecycle()
     val search by vm.search.collectAsStateWithLifecycle()
     val searchEntry by vm.searchEntry.collectAsStateWithLifecycle()
     val searchJourney by vm.searchJourney.collectAsStateWithLifecycle()
@@ -125,7 +126,18 @@ private fun MainScreen(vm: MainViewModel) {
     val drawer = key(active, owner) { rememberDrawerState(DrawerValue.Closed) }
     val scope = rememberCoroutineScope()
     val socketState = connection?.socket?.state?.collectAsStateWithLifecycle()
+    val probing = connection?.socket?.probingLiveness?.collectAsStateWithLifecycle()
     val ready = connection != null && owner != null && chatReady(access, socketState?.value)
+    fun current(check: () -> Boolean = { true }): Boolean = connection != null && owner != null && connection.session.publish(owner) {
+        vm.connection.value === connection && container.servers.state.value.active == connection.session.profile &&
+            !connection.session.revoked(owner) && vm.access.value != Access.SIGN_IN && check()
+    } == true
+    fun canUseServer(): Boolean = connection != null && current {
+        serverActionsReady(vm.access.value, connection.socket.state.value, connection.socket.probingLiveness.value)
+    }
+    fun canUseHttp(): Boolean = current { httpAvailable(vm.access.value) }
+    val httpActionsEnabled = current() && httpAvailable(access)
+    val actionsEnabled = current() && serverActionsReady(access, socketState?.value, probing?.value == true)
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val warning = if (connection != null && owner != null) key(connection, owner) {
         val signal = remember(vm, connection, lifecycle) {
@@ -207,18 +219,17 @@ private fun MainScreen(vm: MainViewModel) {
         return
     }
 
-    fun current(): Boolean = connection != null && owner != null && vm.connection.value === connection &&
-        container.servers.state.value.active == connection.session.profile && container.lifetime.holds(owner.profileId, owner.generation) &&
-        vm.access.value != Access.SIGN_IN
-    fun canUseServer(): Boolean = current() && chatReady(vm.access.value, connection?.socket?.state?.value)
-
     val retry: () -> Unit = { if (owner != null && connection != null && current()) vm.checkAccess(owner, connection) }
     val controller = chat
     val chatDraft = if (current()) controller?.let { vm.draftOf(it, connection) } else null
-    // Subscribe for recomposition, but read the list after checking the controller binding so a
-    // separately collected snapshot from the outgoing profile cannot appear in the new drawer.
-    val listed = if (chatDraft != null) sidebar.value.let { vm.sidebar.value } else SidebarState()
-    val saved = if (connection != null && owner != null && !ready && current()) key(connection, owner) {
+    // Discard the collected snapshot on any profile or authorization change.
+    val listed = if (chatDraft != null && current()) key(connection, owner) {
+        val source = remember(vm, connection, owner) {
+            vm.sidebar.map { if (current()) it else SidebarState() }
+        }
+        source.collectAsStateWithLifecycle(initialValue = SidebarState()).value
+    } else SidebarState()
+    val saved = if (connection != null && owner != null && !httpActionsEnabled && current()) key(connection, owner) {
         produceState(emptyList<ChatSummary>()) {
             try {
                 val chats = connection.session.savedChats(owner)
@@ -230,26 +241,27 @@ private fun MainScreen(vm: MainViewModel) {
             }
         }.value
     } else emptyList()
-    val visibleSidebar = if (ready) listed else listed.copy(
+    val visibleSidebar = if (httpActionsEnabled) listed else listed.copy(
         mode = ListMode.CHATS,
         chats = (listed.chats + saved).distinctBy { it.id },
     )
 
     val actions = SidebarActions(
-        onSearch = { if (canUseServer()) { vm.showSearch(); closeDrawer() } },
+        onSearch = { if (canUseHttp()) { vm.showSearch(); closeDrawer() } },
         onNewChat = { if (current() && vm.newChat()) closeDrawer() },
         onOpen = { if (current()) { vm.openChat(it); closeDrawer() } },
-        onRename = { id, title -> if (canUseServer()) vm.renameChat(id, title) },
-        onPin = { id, pinned -> if (canUseServer()) vm.pinChat(id, pinned) },
-        onArchive = { id, archived -> if (canUseServer()) vm.archiveChat(id, archived) },
-        onDelete = { id -> if (canUseServer()) vm.deleteChat(id) },
-        onLoadMore = { if (canUseServer()) vm.loadMoreChats() },
-        onRefresh = { if (canUseServer()) vm.refreshChats() else retry() },
-        onShowList = { if (canUseServer()) vm.showList(it) },
-        onAdmin = { if (canUseServer()) { vm.push(Screen.Admin()); closeDrawer() } },
+        onRename = { id, title -> if (canUseHttp()) vm.renameChat(id, title) },
+        onPin = { id, pinned -> if (canUseHttp()) vm.pinChat(id, pinned) },
+        onArchive = { id, archived -> if (canUseHttp()) vm.archiveChat(id, archived) },
+        onDelete = { id -> if (canUseHttp()) vm.deleteChat(id) },
+        onLoadMore = { if (canUseHttp()) vm.loadMoreChats() },
+        onRefresh = { if (canUseHttp()) vm.refreshChats() },
+        onShowList = { if (canUseHttp()) vm.showList(it) },
+        onAdmin = { if (canUseHttp()) { vm.push(Screen.Admin()); closeDrawer() } },
         onSettings = { vm.pushSettings(); closeDrawer() },
         onSwitchServer = { id -> vm.switchServer(id); closeDrawer() },
         onEditServer = { id -> vm.push(Screen.ServerEdit(id)); closeDrawer() },
+        canUseHttpNow = ::canUseHttp,
     )
 
     ModalNavigationDrawer(
@@ -261,7 +273,7 @@ private fun MainScreen(vm: MainViewModel) {
             val currentChatId by remember(chat, chatDraft) {
                 if (chatDraft != null) chat?.state?.map { it.storedId }?.distinctUntilChanged() ?: flowOf(null) else flowOf(null)
             }.collectAsStateWithLifecycle(null)
-            key(active, owner) { Sidebar(visibleSidebar, currentChatId, servers.servers, active, actions, connected = ready) }
+            key(active, owner) { Sidebar(visibleSidebar, currentChatId, servers.servers, active, actions, connected = httpActionsEnabled) }
         },
     ) {
         if (controller == null || connection == null || chatDraft == null) {
@@ -274,16 +286,33 @@ private fun MainScreen(vm: MainViewModel) {
                 if (warning) ReconnectBanner(onRetry = retry)
             }
         } else {
+            fun canUseChat() = vm.chat.value === controller && canUseServer()
+            fun canUseChatHttp() = vm.chat.value === controller && canUseHttp()
+            suspend fun loadRemote(path: String, chatId: String?) = withContext(Dispatchers.IO) {
+                if (!canUseChatHttp()) throw IOException(container.strings.get(R.string.error_connection_failed))
+                val file = container.attachments.get(connection.session, path, chatId)
+                if (!current() || vm.chat.value !== controller) throw IOException(container.strings.get(R.string.error_connection_failed))
+                file
+            }
             key(connection, owner) {
                 ChatScreen(
                     controller = controller,
                     settings = settings,
                     serverName = connection.session.profile.name,
-                    connected = ready,
+                    connected = actionsEnabled,
                     onMenu = { scope.launch { drawer.open() } },
                     onNewChat = { if (current()) vm.newChat() },
-                    openFile = { path -> if (current()) vm.openServerFile(path, controller.state.value.storedId) },
-                    loadFile = { path -> if (current()) vm.serverFile(path, controller.state.value.storedId) else null },
+                    openFile = { path ->
+                        if (canUseChatHttp()) {
+                            val chatId = controller.state.value.storedId
+                            vm.push(Screen.Viewer(ViewerFile(path.substringAfterLast('/'), null) { loadRemote(path, chatId) }))
+                        }
+                    },
+                    loadFile = { path ->
+                        try { loadRemote(path, controller.state.value.storedId) }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { null }
+                    },
                     loadModels = { connection.session.admin.modelOptions() },
                     openLocal = { attachment -> if (current()) vm.openLocalFile(container.attachments.put(attachment.name, attachment.bytes), attachment.name, attachment.mime) },
                     onShown = vm::chatShown,
@@ -292,7 +321,8 @@ private fun MainScreen(vm: MainViewModel) {
                     onSharedTaken = vm::sharedTaken,
                     showReconnectWarning = warning,
                     retryAccess = retry,
-                    canSendNow = ::canUseServer,
+                    canUseServerNow = ::canUseChat,
+                    remoteFilesEnabled = httpActionsEnabled,
                 )
             }
         }

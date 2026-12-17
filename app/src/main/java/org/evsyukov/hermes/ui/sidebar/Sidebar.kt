@@ -95,6 +95,7 @@ class SidebarActions(
     val onSettings: () -> Unit,
     val onSwitchServer: (String) -> Unit,
     val onEditServer: (String?) -> Unit,
+    val canUseHttpNow: () -> Boolean = { true },
 )
 
 @Composable
@@ -149,7 +150,7 @@ fun Sidebar(
                     Text(
                         stringResource(R.string.sidebar_load_failed, error),
                         color = colors.dangerText, fontSize = 13.sp,
-                        modifier = Modifier.padding(16.dp).clickable(onClick = actions.onRefresh),
+                        modifier = Modifier.padding(16.dp).clickable(enabled = connected, onClick = actions.onRefresh),
                     )
                 }
             }
@@ -332,13 +333,19 @@ internal fun ChatRow(
             )
         }
     }
-    if (renaming) RenameDialog(label, onDismiss = { renaming = false }, enabled = connected) { actions.onRename(chat.id, it); renaming = false }
+    if (renaming) RenameDialog(label, onDismiss = { renaming = false }, enabled = connected) {
+        if (actions.canUseHttpNow()) { actions.onRename(chat.id, it); renaming = false }
+    }
     if (deleting) {
         AlertDialog(
             onDismissRequest = { deleting = false },
             title = { Text(stringResource(R.string.sidebar_delete_title)) },
             text = { Text(stringResource(R.string.sidebar_delete_text, label)) },
-            confirmButton = { TextButton(enabled = connected, onClick = { deleting = false; actions.onDelete(chat.id) }) { Text(stringResource(R.string.common_delete), color = colors.dangerText) } },
+            confirmButton = {
+                TextButton(enabled = connected, onClick = {
+                    if (actions.canUseHttpNow()) { actions.onDelete(chat.id); deleting = false }
+                }) { Text(stringResource(R.string.common_delete), color = colors.dangerText) }
+            },
             dismissButton = { TextButton(onClick = { deleting = false }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }

@@ -6,9 +6,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -37,10 +41,12 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.evsyukov.hermes.AppStrings
 import org.evsyukov.hermes.R
+import org.evsyukov.hermes.chat.Attachment
 import org.evsyukov.hermes.chat.ChatController
 import org.evsyukov.hermes.chat.ChatItem
 import org.evsyukov.hermes.chat.ChatState
 import org.evsyukov.hermes.chat.LocalObservation
+import org.evsyukov.hermes.chat.ObservationFile
 import org.evsyukov.hermes.chat.correctionPoint
 import org.evsyukov.hermes.chat.Delivery
 import org.evsyukov.hermes.chat.LiveGateway
@@ -59,6 +65,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * A screen over the chat takes the chat screen out of the composition. What the user prepared and the
@@ -126,6 +134,75 @@ class ChatScreenStateTest {
         assertThat(gateway.count("session.interrupt")).isEqualTo(0)
         assertThat((chat.state.value.items.last() as? ChatItem.Assistant)?.streaming).isTrue()
         chat.close()
+    }
+
+    @Test
+    fun `a tap before the probe state recomposes does not consume the draft`() = runBlocking<Unit> {
+        val chat = runningChat(fromComposer = true)
+        val draft = ChatDraft().apply { text = "follow-up" }
+        var renderedReady by mutableStateOf(true)
+        val liveReady = AtomicBoolean(true)
+        compose.setContent {
+            HermesTheme {
+                ChatScreen(
+                    controller = chat, settings = Settings(), serverName = "Home", connected = renderedReady,
+                    onMenu = {}, onNewChat = {}, openFile = {}, loadFile = { null }, loadModels = { error("not opened") },
+                    openLocal = {}, onShown = { c, visible -> c.setVisible(visible) }, draft = draft,
+                    canUseServerNow = liveReady::get,
+                )
+            }
+        }
+        val send = compose.onNodeWithContentDescription(app.getString(R.string.common_send))
+        send.assertIsEnabled()
+        liveReady.set(false)
+        send.assertIsEnabled().performClick()
+        field("follow-up").assertExists()
+        assertThat(gateway.count("prompt.submit")).isEqualTo(1)
+
+        compose.runOnIdle { renderedReady = false }
+        send.assertIsNotEnabled()
+        liveReady.set(true)
+        compose.runOnIdle { renderedReady = true }
+        send.assertIsEnabled().performClick()
+        compose.waitUntil(5_000) { gateway.count("prompt.submit") == 2 }
+        assertThat(gateway.calls.filter { it.first == "prompt.submit" }.map { it.second.string("text") })
+            .containsExactly("first", "follow-up").inOrder()
+        chat.close()
+    }
+
+    @Test
+    fun `local previews open while remote previews wait for a usable connection`() {
+        var connected by mutableStateOf(false)
+        val remoteLoads = AtomicInteger()
+        val localOpens = AtomicInteger()
+        val item = ChatItem.User("u1", "Attachments", listOf(
+            Attachment("local.png", "local.png", image = true),
+            Attachment("/remote.png", "remote.png", image = true),
+            Attachment("/remote.txt", "remote.txt", image = false),
+        ))
+        val local = ObservationFile("local.png", "image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP471AEAAPzAbLX/rGNAAAAAElFTkSuQmCC")
+        compose.setContent {
+            HermesTheme {
+                UserBubble(item, last = false, files = listOf(local), actions = MessageActions(
+                    copy = {}, share = {}, speak = {}, regenerate = null, edit = {},
+                    openFile = { error("unexpected remote open") },
+                    loadFile = { remoteLoads.incrementAndGet(); null },
+                    openLocal = { localOpens.incrementAndGet() }, remoteFilesEnabled = connected,
+                ))
+            }
+        }
+        compose.waitUntil(5_000) {
+            compose.onAllNodes(hasContentDescription("local.png") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithContentDescription("local.png").performClick()
+        compose.onNodeWithText("remote.txt").assertIsNotEnabled()
+        assertThat(localOpens.get()).isEqualTo(1)
+        assertThat(remoteLoads.get()).isEqualTo(0)
+
+        compose.runOnIdle { connected = true }
+        compose.onNodeWithText("remote.txt").assertIsEnabled()
+        compose.waitUntil(5_000) { remoteLoads.get() > 0 }
+        assertThat(remoteLoads.get()).isEqualTo(1)
     }
 
     @Test

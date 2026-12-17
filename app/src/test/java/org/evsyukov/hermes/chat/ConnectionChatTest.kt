@@ -478,6 +478,73 @@ class ConnectionChatTest {
     }
 
     @Test
+    fun `history warns after the grace period and recovers with no new socket connection`() = runBlocking<Unit> {
+        gateway.connect()
+        val allowHistory = AtomicBoolean()
+        val attempts = AtomicInteger()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().url.encodedPath == "/api/sessions/s1/messages") {
+                attempts.incrementAndGet()
+                if (!allowHistory.get()) throw UnknownHostException("test resolver failure")
+            }
+            chain.proceed(chain.request())
+        }.build()
+        val chat = chatFor("s1", client = client)
+        try {
+            val warned = withTimeout(8_000) { chat.state.first { it.error == "test resolver failure" && !it.loading } }
+            assertThat(warned.items.filterIsInstance<ChatItem.User>()).isEmpty()
+            val afterGrace = attempts.get()
+            withTimeout(8_000) { while (attempts.get() <= afterGrace) delay(10) }
+            assertThat(chat.state.value.error).isEqualTo("test resolver failure")
+            allowHistory.set(true)
+            val recovered = withTimeout(12_000) { chat.state.first { it.error == null && it.items.any { item -> item is ChatItem.User } } }
+            assertThat(recovered.items.filterIsInstance<ChatItem.User>().map { it.text }).contains("send the report")
+            assertThat(gateway.connections.value).isEqualTo(1)
+            assertThat(gateway.methods().count { it == "session.resume" }).isEqualTo(1)
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
+    fun `automatic reconnect history never discards a hidden failed rename`() = runBlocking<Unit> {
+        gateway.connect()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            if (chain.request().method == "PATCH") throw UnknownHostException("rename resolver failure")
+            chain.proceed(chain.request())
+        }.build()
+        val chat = chatFor("s1", client = client)
+        try {
+            withTimeout(5_000) {
+                chat.state.first { it.connections.isNotEmpty() && !it.loading }
+                checkNotNull(chat.loadCompletion).await()
+            }
+            chat.setVisible(false)
+            chat.rename("never saved")
+            withTimeout(5_000) { while (chat.working.error != "rename resolver failure") delay(10) }
+            assertThat(chat.state.value.error).isNull()
+
+            for (failHistory in listOf(true, false)) {
+                val previous = chat.loadCompletion
+                historyFails = failHistory
+                gateway.drop()
+                gateway.connect()
+                withTimeout(5_000) {
+                    while (chat.loadCompletion === previous) delay(10)
+                    checkNotNull(chat.loadCompletion).await()
+                }
+                assertThat(chat.working.error).isEqualTo("rename resolver failure")
+            }
+            chat.setVisible(true)
+            assertThat(chat.state.value.error).isEqualTo("rename resolver failure")
+            chat.dismissError()
+            assertThat(chat.state.value.error).isNull()
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
     fun `a manual history refresh exposes DNS failure and keeps the displayed transcript`() = runBlocking<Unit> {
         gateway.connect()
         val fail = AtomicBoolean()

@@ -17,6 +17,7 @@ import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.hasContentDescription
@@ -64,6 +65,7 @@ import org.evsyukov.hermes.data.auth.TokenCipher
 import org.evsyukov.hermes.data.remote.ChatSummary
 import org.evsyukov.hermes.data.remote.SearchHit
 import org.evsyukov.hermes.data.server.ServerProfile
+import org.evsyukov.hermes.ui.Access
 import org.evsyukov.hermes.ui.HermesApp
 import org.evsyukov.hermes.ui.MainViewModel
 import org.evsyukov.hermes.ui.Screen
@@ -390,7 +392,8 @@ class SearchReturnJourneyTest {
             }
         }
         compose.waitForIdle()
-        compose.waitUntil(5_000) { vm.chat.value != null }
+        // Search uses HTTP. This fixture intentionally never upgrades the chat socket.
+        compose.waitUntil(5_000) { vm.chat.value != null && vm.access.value == Access.OK }
     }
 
     private fun openChat(id: String) {
@@ -402,7 +405,7 @@ class SearchReturnJourneyTest {
     private fun openSearch() {
         compose.onNodeWithContentDescription(strings.get(R.string.chat_chats)).performTouchInput { click() }
         compose.waitForIdle()
-        compose.onNodeWithText(strings.get(R.string.sidebar_search)).performTouchInput { click() }
+        compose.onNodeWithText(strings.get(R.string.sidebar_search)).assertIsEnabled().performTouchInput { click() }
         compose.waitForIdle()
         compose.waitUntil(5_000) { vm.stack.lastOrNull() is Screen.Search }
     }

@@ -257,6 +257,26 @@ class GatewaySocketTest {
     }
 
     @Test
+    fun `a held foreground probe clears on another valid reply without replacing the socket`() = runBlocking<Unit> {
+        repeat(2) { server.enqueue(upgrade()) }
+        val socket = socket(probeMillis = 2_000)
+        settled(socket)
+        val transport = socket.transport.value
+        val answer = async { socket.call("test.hold", timeoutMillis = 10_000) }
+        val (ws, id) = withTimeout(5_000) { gateway.held.receive() }
+        gateway.silenced += ws
+
+        socket.checkAlive()
+        assertThat(socket.probingLiveness.value).isTrue()
+        ws.send(result(id, """{"ok":true}"""))
+        assertThat(answer.await().jsonObject["ok"]?.jsonPrimitive?.content).isEqualTo("true")
+        assertThat(socket.probingLiveness.value).isFalse()
+        delay(2_100)
+        assertThat(socket.transport.value).isEqualTo(transport)
+        assertThat(gateway.sockets).hasSize(1)
+    }
+
+    @Test
     fun `a socket that went silent is replaced at once when the app comes to the front`() = runBlocking {
         repeat(2) { server.enqueue(upgrade()) }
         // A pause longer than the test: only the probe may bring the second connection.

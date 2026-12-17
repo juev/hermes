@@ -9,10 +9,41 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.evsyukov.hermes.data.remote.SocketState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReconnectWarningTest {
+    @Test
+    fun `a routine liveness probe blocks actions but does not start a warning`() = runTest {
+        val access = MutableStateFlow(Access.OK)
+        val socket = MutableStateFlow(SocketState.READY)
+        val probing = MutableStateFlow(false)
+        fun canActNow() = serverActionsReady(access.value, socket.value, probing.value)
+        val warnings = mutableListOf<Boolean>()
+        backgroundScope.launch { reconnectWarning(access, socket).collect { warnings += it } }
+        runCurrent()
+
+        assertTrue(canActNow())
+        probing.value = true
+        assertFalse("a captured action must read liveness again at invocation", canActNow())
+        assertTrue("a healthy HTTP connection can still serve Search", httpAvailable(access.value))
+        advanceTimeBy(4_000)
+        runCurrent()
+        assertEquals(listOf(false), warnings)
+        probing.value = false
+        assertTrue(canActNow())
+
+        socket.value = SocketState.CONNECTING
+        assertFalse(canActNow())
+        assertTrue(httpAvailable(access.value))
+        socket.value = SocketState.READY
+        access.value = Access.OFFLINE
+        assertFalse(canActNow())
+        assertFalse(httpAvailable(access.value))
+    }
+
     @Test
     fun `brief disconnect and failed access check never show a warning`() = runTest {
         val access = MutableStateFlow(Access.OK)

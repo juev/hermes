@@ -99,6 +99,7 @@ import org.evsyukov.hermes.R
 import java.io.File
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.evsyukov.hermes.chat.ChatController
@@ -314,7 +315,8 @@ fun ChatScreen(
     onSharedTaken: () -> Unit = {},
     showReconnectWarning: Boolean = false,
     retryAccess: (() -> Unit)? = null,
-    canSendNow: () -> Boolean = { connected },
+    canUseServerNow: () -> Boolean = { connected },
+    remoteFilesEnabled: Boolean = connected,
 ) {
     // Below STARTED — the app in the background — the screen takes no new state; it takes the
     // latest when it comes back, not every step in between.
@@ -393,8 +395,10 @@ fun ChatScreen(
     }
     pull.enabled = settings.pullForNewChat && state.items.isNotEmpty()
 
+    fun onServer(action: () -> Unit) { if (canUseServerNow()) action() }
+
     fun send(text: String = draft.text.trim()) {
-        if (!canSendNow() || text.isEmpty() && draft.attachments.isEmpty()) return
+        if (!canUseServerNow() || text.isEmpty() && draft.attachments.isEmpty()) return
         if (settings.haptics) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         if (!controller.send(text, draft.attachments, fromComposer = true)) return
         draft.text = ""
@@ -414,24 +418,27 @@ fun ChatScreen(
     val quickActions = draft.fromShare && state.items.isEmpty() && (draft.text.isNotBlank() || draft.attachments.isNotEmpty())
 
     // The server gives the phone no link back from the browser; coming back to the app is the sign.
-    LifecycleResumeEffect(controller) {
-        controller.browserReturned()
+    LifecycleResumeEffect(controller, connected) {
+        onServer { controller.browserReturned() }
         onPauseOrDispose {}
     }
     fun openUrl(url: String) = CustomTabsIntent.Builder().setShowTitle(true).build().launchUrl(context, Uri.parse(url))
     val connectionActions = ConnectionActions(
-        answer = controller::answerConnection,
-        proceed = controller::continueConnection,
-        retry = controller::retryConnection,
-        reinstall = controller::reinstallPlugin,
+        answer = { opId, answers -> onServer { controller.answerConnection(opId, answers) } },
+        proceed = { opId -> onServer { controller.continueConnection(opId) } },
+        retry = { opId, name -> onServer { controller.retryConnection(opId, name) } },
+        reinstall = { opId, name -> onServer { controller.reinstallPlugin(opId, name) } },
         openLink = { opId, name, url ->
-            controller.linkOpened(opId, name)
-            openUrl(url)
+            onServer { controller.linkOpened(opId, name); openUrl(url) }
         },
-        directory = controller::connectorDirectory,
-        connectApp = controller::connectApp,
+        directory = {
+            if (!canUseServerNow()) throw CancellationException()
+            controller.connectorDirectory()
+        },
+        connectApp = { app -> if (canUseServerNow()) controller.connectApp(app) else null },
         openUrl = ::openUrl,
         connected = connected,
+        canUseServerNow = canUseServerNow,
     )
     // A card stands under the answer whose tool opened it; one whose answer is not in the chat stands at the end.
     val cardsOf = remember(displayedItems, state.connections) {
@@ -544,12 +551,10 @@ fun ChatScreen(
     }
     val questionActions = QuestionActions(
         answer = { id, answers ->
-            controller.answerQuestion(id, answers)
-            keepEndInView(id)
+            onServer { controller.answerQuestion(id, answers); keepEndInView(id) }
         },
         cancel = { id ->
-            controller.cancelQuestion(id)
-            keepEndInView(id)
+            onServer { controller.cancelQuestion(id); keepEndInView(id) }
         },
     )
 
@@ -570,11 +575,12 @@ fun ChatScreen(
                 }
             }
         },
-        regenerate = if (connected) controller::regenerate else null,
-        edit = { if (connected) editing = it },
+        regenerate = if (connected) ({ onServer { controller.regenerate() } }) else null,
+        edit = { onServer { editing = it } },
         openFile = openFile,
         loadFile = loadFile,
         openLocal = openLocal,
+        remoteFilesEnabled = remoteFilesEnabled,
     )
 
     Column(Modifier.fillMaxSize().background(colors.background).statusBarsPadding().imePadding()) {
@@ -586,9 +592,9 @@ fun ChatScreen(
             canRename = state.storedId != null,
             onMenu = onMenu,
             onNewChat = onNewChat,
-            onModels = { models = true },
-            onRename = { renaming = true },
-            onRefreshHistory = controller::refreshHistory,
+            onModels = { onServer { models = true } },
+            onRename = { onServer { renaming = true } },
+            onRefreshHistory = { onServer { controller.refreshHistory() } },
             connected = connected,
         )
         if (showReconnectWarning) ReconnectBanner(onRetry = retryAccess)
@@ -646,7 +652,7 @@ fun ChatScreen(
                             val failed = state.earlierError != null
                             Column(Modifier.fillMaxWidth().padding(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(stringResource(if (failed) R.string.chat_earlier_failed else R.string.chat_loading_earlier))
-                                if (failed) TextButton(onClick = controller::reload, enabled = connected) { Text(stringResource(R.string.chat_earlier_retry)) }
+                                if (failed) TextButton(onClick = { onServer { controller.reload() } }, enabled = connected) { Text(stringResource(R.string.chat_earlier_retry)) }
                             }
                         }
                     }
@@ -728,32 +734,37 @@ fun ChatScreen(
     state.prompt?.let { prompt ->
         PromptSheet(
             prompt,
-            onApproval = { approval, choice -> controller.answerApproval(approval, choice) },
-            onSecret = { secret, value -> controller.answerSecret(secret, value) },
-            onCancel = { rendered -> controller.cancelPrompt(rendered) },
+            onApproval = { approval, choice -> onServer { controller.answerApproval(approval, choice) } },
+            onSecret = { secret, value -> onServer { controller.answerSecret(secret, value) } },
+            onCancel = { rendered -> onServer { controller.cancelPrompt(rendered) } },
             connected = connected,
         )
     }
     if (models) {
-        ModelSheet(state.model, loadModels, onPick = { provider, model -> models = false; controller.chooseModel(provider, model) }, onDismiss = { models = false }, connected = connected)
+        ModelSheet(
+            state.model,
+            load = { if (!canUseServerNow()) throw CancellationException(); loadModels() },
+            onPick = { provider, model -> onServer { models = false; controller.chooseModel(provider, model) } },
+            onDismiss = { models = false }, connected = connected,
+        )
     }
     state.modelConfirm?.let { (provider, model, message) ->
         AlertDialog(
             onDismissRequest = controller::dismissModelConfirm,
             title = { Text(stringResource(R.string.chat_switch_title, model)) },
             text = { Text(message) },
-            confirmButton = { TextButton(enabled = connected, onClick = { controller.chooseModel(provider, model, confirmed = true) }) { Text(stringResource(R.string.chat_switch)) } },
+            confirmButton = { TextButton(enabled = connected, onClick = { onServer { controller.chooseModel(provider, model, confirmed = true) } }) { Text(stringResource(R.string.chat_switch)) } },
             dismissButton = { TextButton(onClick = controller::dismissModelConfirm) { Text(stringResource(R.string.common_cancel)) } },
         )
     }
-    if (renaming) RenameDialog(state.title, onDismiss = { renaming = false }, enabled = connected) { controller.rename(it); renaming = false }
+    if (renaming) RenameDialog(state.title, onDismiss = { renaming = false }, enabled = connected) { title -> onServer { controller.rename(title); renaming = false } }
     editing?.let { item ->
         var text by remember(item) { mutableStateOf(item.text) }
         AlertDialog(
             onDismissRequest = { editing = null },
             title = { Text(stringResource(R.string.chat_edit_title)) },
             text = { androidx.compose.material3.OutlinedTextField(text, { text = it }, modifier = Modifier.fillMaxWidth()) },
-            confirmButton = { TextButton(enabled = connected && text.isNotBlank(), onClick = { editing = null; controller.editLast(text.trim()) }) { Text(stringResource(R.string.common_send)) } },
+            confirmButton = { TextButton(enabled = connected && text.isNotBlank(), onClick = { onServer { editing = null; controller.editLast(text.trim()) } }) { Text(stringResource(R.string.common_send)) } },
             dismissButton = { TextButton(onClick = { editing = null }) { Text(stringResource(R.string.common_cancel)) } },
         )
     }

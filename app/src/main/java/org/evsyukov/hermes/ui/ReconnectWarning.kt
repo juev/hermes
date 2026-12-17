@@ -10,8 +10,13 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.transformLatest
 import org.evsyukov.hermes.data.remote.SocketState
 
+internal fun httpAvailable(access: Access): Boolean = access == Access.OK
+
 internal fun chatReady(access: Access, socket: SocketState?): Boolean =
-    access == Access.OK && socket == SocketState.READY
+    httpAvailable(access) && socket == SocketState.READY
+
+internal fun serverActionsReady(access: Access, socket: SocketState?, probing: Boolean): Boolean =
+    chatReady(access, socket) && !probing
 
 private enum class WarningPhase { CLEAR, BACKGROUND, WAITING }
 

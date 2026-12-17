@@ -74,6 +74,9 @@ class GatewaySocket(
     private val _state = MutableStateFlow(SocketState.DISCONNECTED)
     override val state: StateFlow<SocketState> = _state.asStateFlow()
 
+    private val _probingLiveness = MutableStateFlow(false)
+    override val probingLiveness: StateFlow<Boolean> = _probingLiveness.asStateFlow()
+
     private val _events = MutableSharedFlow<GatewayEvent>(extraBufferCapacity = 1024, onBufferOverflow = BufferOverflow.SUSPEND)
     override val events: SharedFlow<GatewayEvent> = _events.asSharedFlow()
 
@@ -136,9 +139,6 @@ class GatewaySocket(
     @Volatile
     private var lastFrameAt = 0L
 
-    /** Frames received so far; a probe counts what came after its ping. */
-    private val frames = AtomicLong()
-
     /** For the tests: the heartbeat of a connection runs. */
     internal val heartbeatRunning: Boolean get() = heartbeat?.isActive == true
 
@@ -147,6 +147,7 @@ class GatewaySocket(
     private var pings = false
 
     @Volatile private var connectorOwner: WorkOwner? = null
+    private var ticketedOwner: WorkOwner? = null
 
     // Every entry to the socket monitor takes authority first. A flow/deferred/cancellation
     // continuation resumed here may synchronously check authority on this same thread.
@@ -174,8 +175,7 @@ class GatewaySocket(
                     probing?.cancel()
                     socket?.cancel()
                     socket = null
-                    lose()
-                    _state.value = SocketState.DISCONNECTED
+                    markDisconnected()
                     val error = IOException("Socket authorization replaced")
                     pending.close().forEach { it.completeExceptionally(error) }
                     readyGate.completeExceptionally(error)
@@ -209,8 +209,7 @@ class GatewaySocket(
             // was ready has completed already and a caller would loop on it without ever suspending.
             readyGate.completeExceptionally(closed)
             readyGate = CompletableDeferred<Unit>().apply { completeExceptionally(closed) }
-            lose()
-            _state.value = SocketState.DISCONNECTED
+            markDisconnected()
             pending.close()
         }
         lost.forEach { it.completeExceptionally(closed) }
@@ -243,30 +242,35 @@ class GatewaySocket(
     }
 
     override fun probe() = locked {
-        if (!wanted || _state.value != SocketState.READY || !pings || probing?.isActive == true) return@locked
-        val probed = socket ?: return@locked
+        if (!wanted || _state.value != SocketState.READY || !pings || _probingLiveness.value || probing?.isActive == true ||
+            !http.holds(connectorOwner)) return@locked
+        val probed = readyOn ?: return@locked
+        val number = attempt
+        _probingLiveness.value = true
         // Enqueue the ping under the same lock as the readiness check; only the reply can wait.
         probing = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val sentAt = System.currentTimeMillis()
-            val seen = frames.get()
-            val alive = try {
+            var failed = false
+            try {
                 request(probed, "gateway.ping", timeoutMillis = probeMillis)
-                true
-            } catch (e: RpcException) {
+            } catch (_: RpcException) {
                 // An error is an answer too.
-                true
-            } catch (e: TimeoutCancellationException) {
-                frames.get() > seen
-            } catch (e: IOException) {
-                // The socket dropped meanwhile.
-                false
-            }
-            if (!alive) locked retry@{
-                if (socket !== probed || !http.holds(connectorOwner)) return@retry
-                Log.i(TAG, "Gateway socket dead after ${System.currentTimeMillis() - sentAt} ms of checking, reconnecting")
-                probed.cancel()
-                // The loop tries again at once instead of after its pause.
-                wakeup.trySend(Unit)
+            } catch (_: TimeoutCancellationException) {
+                failed = true
+            } catch (_: IOException) {
+                failed = true
+            } finally {
+                locked finishProbe@{
+                    if (attempt != number || readyOn !== probed) return@finishProbe
+                    if (failed && _probingLiveness.value && http.holds(connectorOwner)) {
+                        Log.i(TAG, "Gateway socket dead after ${System.currentTimeMillis() - sentAt} ms of checking, reconnecting")
+                        // The loop tries again at once instead of after its pause.
+                        wakeup.trySend(Unit)
+                        probed.cancel()
+                    } else {
+                        _probingLiveness.value = false
+                    }
+                }
             }
         }
     }
@@ -358,12 +362,13 @@ class GatewaySocket(
             attempt++
             socket?.cancel()
             heartbeat?.cancel()
+            // The peer can close before the pending probe gets its failure. Wake here for that attempt.
+            if (wanted && _probingLiveness.value) wakeup.trySend(Unit)
             // A socket that gave up keeps the failed gate of its last attempt until the next start, so a
             // caller that looks only now, e.g. one whose start ran the whole attempt, fails with the
             // reason at once instead of waiting for a connection nobody opens.
             readyGate = if (wanted) CompletableDeferred() else gate
-            lose()
-            _state.value = SocketState.DISCONNECTED
+            markDisconnected()
             // The loop ends here, so the next start must begin another one.
             if (!wanted) connector = null
             wanted to pending.close()
@@ -381,6 +386,13 @@ class GatewaySocket(
     private suspend fun socketUrl(owner: WorkOwner?): String {
         val url = http.endpoint("api/ws")
         val token = if (owner == null) http.accessToken() else http.accessToken(owner)
+        if (owner != null) locked {
+            // Credential revocation can keep the same generation. Don't downgrade its reconnect to anonymous.
+            if (connectorOwner != owner || !http.holds(owner) || (token == null && ticketedOwner == owner)) {
+                throw SignInRequiredException(strings.get(R.string.error_session_expired))
+            }
+            if (token != null) ticketedOwner = owner
+        }
         if (token != null) {
             val answer = (if (owner == null) http.postJson("api/auth/ws-ticket") else http.postJson(owner, "api/auth/ws-ticket")).jsonObject
             val ticket = answer.string("ticket")
@@ -506,40 +518,37 @@ class GatewaySocket(
     }
 
     private fun handle(text: String, via: WebSocket, number: Long, listener: Listener? = null) {
+        val frame = runCatching { HermesJson.parseToJsonElement(text) as? JsonObject }.getOrNull() ?: return
+        val id = frame["id"]?.str()
+        val method = frame.string("method")
+        val reply = method == null && id != null && ("result" in frame || frame["error"] is JsonObject)
         val current = locked {
             if (attempt != number) return@locked false
-            // An ordinary RPC reply also proves that the probed transport is alive.
-            if (http.holds(connectorOwner)) {
+            if ((reply || method != null) && http.holds(connectorOwner)) {
                 lastFrameAt = System.currentTimeMillis()
-                frames.incrementAndGet()
+                // An ordinary RPC reply also proves that the probed transport is alive.
+                if (readyOn === via) _probingLiveness.value = false
             }
             true
         }
         if (!current) return
         // A terminal reply must finish its original waiter even after retirement. It publishes no
         // event/ready state; request() rechecks authority before returning the result to its caller.
-        val reply = runCatching { HermesJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
-        val id = reply?.get("id")?.str()
-        if (reply != null && reply.string("method") == null && id != null) {
+        if (reply) {
             val deferred = pending.take(id) ?: return
-            beforeTerminalCompletion?.invoke(reply)
-            val error = reply["error"] as? JsonObject
+            beforeTerminalCompletion?.invoke(frame)
+            val error = frame["error"] as? JsonObject
             if (error != null) deferred.completeExceptionally(RpcException(error.long("code")?.toInt() ?: -1, error.string("message") ?: strings.get(R.string.error_server), error["data"]))
-            else deferred.complete(reply["result"] ?: JsonNull)
+            else deferred.complete(frame["result"] ?: JsonNull)
             return
         }
         val origin = connectorOwner
-        http.publishWork(origin) { handleAdmitted(text, via, number, listener, origin) }
+        http.publishWork(origin) { handleAdmitted(frame, via, number, listener, origin) }
     }
 
-    private fun handleAdmitted(text: String, via: WebSocket, number: Long, listener: Listener?, owner: WorkOwner?) {
+    private fun handleAdmitted(frame: JsonObject, via: WebSocket, number: Long, listener: Listener?, owner: WorkOwner?) {
         // A late frame from an attempt that ended during parsing must not publish an event.
         if (!current(number)) return
-        val frame = try {
-            HermesJson.parseToJsonElement(text) as? JsonObject
-        } catch (e: Exception) {
-            null
-        } ?: return
         val id = frame["id"]?.str()
         val method = frame.string("method")
         when {
@@ -562,17 +571,6 @@ class GatewaySocket(
                 }
             }
             method != null && id != null -> _requests.tryEmit(ServerRequest(id, method, frame["params"] as? JsonObject ?: JsonObject(emptyMap()), transport = number))
-            id != null -> {
-                val deferred = pending.take(id) ?: return
-                val error = frame["error"] as? JsonObject
-                if (error != null) {
-                    deferred.completeExceptionally(
-                        RpcException(error.long("code")?.toInt() ?: -1, error.string("message") ?: strings.get(R.string.error_server), error["data"]),
-                    )
-                } else {
-                    deferred.complete(frame["result"] ?: JsonNull)
-                }
-            }
         }
     }
 
@@ -624,6 +622,12 @@ class GatewaySocket(
     private fun lose() {
         readyOn = null
         _transport.value = 0
+    }
+
+    private fun markDisconnected() {
+        lose()
+        _state.value = SocketState.DISCONNECTED
+        _probingLiveness.value = false
     }
 
     private fun startHeartbeat(number: Long, via: WebSocket) = locked {

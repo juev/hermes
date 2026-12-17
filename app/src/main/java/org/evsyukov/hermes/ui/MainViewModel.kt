@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
@@ -53,6 +54,7 @@ import org.evsyukov.hermes.ui.chat.Shared
 import org.evsyukov.hermes.ui.viewer.ViewerFile
 import java.io.File
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.WeakHashMap
 import java.util.concurrent.atomic.AtomicLong
 
@@ -238,6 +240,9 @@ class MainViewModel(
     val connection: StateFlow<Connection?> get() = container.connection
 
     private var loadJob: Job? = null
+    private data class SidebarBinding(val connection: Connection, val owner: WorkOwner)
+    private var sidebarBinding: SidebarBinding? = null
+    private val sidebarCacheOwners = mutableMapOf<String, WorkOwner>()
 
     /** The server has answered for the list shown, so the copy on the phone must not replace it. */
     private var listedByServer = false
@@ -314,20 +319,14 @@ class MainViewModel(
                 _chat.value?.close()
                 _chat.value = null
                 draftBindings.clear()
-                if (!hasCurrentAccess) {
-                    _sidebar.value = SidebarState()
-                    listedByServer = false
-                }
+                if (sidebarBinding?.connection !== connection) clearSidebar(keepMode = false)
                 if (connection == null) {
                     // No server answers for this one anymore: work for it must not bring its state back.
-                    loadJob?.cancel()
                     checkAccess(null)
                     return@collectLatest
                 }
                 if (!hasCurrentAccess) {
                     accessJob?.cancel()
-                    loadJob?.cancel()
-                    cachedListProducer?.cancel()
                     _access.value = Access.UNKNOWN
                     _accessError.value = null
                 }
@@ -342,12 +341,23 @@ class MainViewModel(
                 if (accessOwner != owner || accessConnection !== connection || accessJob?.isCancelled != false) checkAccess(owner, connection)
             }
         }
+        viewModelScope.launch {
+            container.connection.collectLatest { origin ->
+                if (origin == null) return@collectLatest
+                combine(container.lifetime.owners, origin.session.credentialChanges) { owners, _ ->
+                    owners[origin.session.profile.id]
+                }.collect { owner ->
+                    clearRetiredSidebar()
+                    if (owner != null) requireSignInIfRevoked(owner, origin)
+                }
+            }
+        }
         // The gateway tells when the list of chats changed anywhere: Telegram, the desktop, cron.
         viewModelScope.launch {
             container.connection.filterNotNull().flatMapLatest { connection -> connection.socket.events.map { connection to it } }
                 .filter { (_, event) -> event.type == "sessions.changed" || event.type == "session.title" }
                 .debounce(700)
-                .collect { (connection, event) -> event.owner?.let { refreshChats(it, connection) } }
+                .collect { (connection, event) -> event.owner?.let { refreshChats(it, connection, automatic = true) } }
         }
         viewModelScope.launch {
             recovery.follow(container.recoveryWakeups) { accessJob?.isActive != true }
@@ -386,7 +396,8 @@ class MainViewModel(
             return
         }
         val owner = expected ?: origin.session.owner()
-        if (!eligible(owner, origin)) return
+        if (owner.profileId != origin.session.profile.id || !eligible(owner, origin)) return
+        if (requireSignInIfRevoked(owner, origin)) return
         accessJob?.cancel()
         // Keep the offline screen stable during an automatic retry on this connection.
         if (accessOwner != owner || accessConnection !== origin || _access.value != Access.OFFLINE) {
@@ -398,6 +409,7 @@ class MainViewModel(
         accessJob = viewModelScope.launch {
             fun admit() {
                 if (!eligible(owner, origin)) throw CancellationException("Retired access origin")
+                if (requireSignInIfRevoked(owner, origin)) throw CancellationException("Revoked access origin")
             }
             try {
                 admit()
@@ -408,22 +420,24 @@ class MainViewModel(
                     hasTokens,
                     { admit(); val required = origin.session.authInfo(owner).required; admit(); required },
                     { admit(); origin.session.probe(owner) },
-                    { admit(); origin.socket.start(owner) },
+                    { container.lifetime.publish(owner) { admit(); origin.socket.start(owner) } },
                 )
-                if (!eligible(owner, origin)) return@launch
-                container.lifetime.publish(owner) {
-                    if (container.connection.value === origin) {
+                val allowed = container.lifetime.publish(owner) {
+                    if (container.connection.value !== origin) return@publish false
+                    if (requireSignInIfRevoked(owner, origin)) false else {
                         _access.value = access
                         if (access == Access.OK) _accessError.value = null
+                        access == Access.OK
                     }
-                }
-                if (access != Access.OK || !eligible(owner, origin)) return@launch
-                refreshChats(owner, origin)
-                container.scope.launch { if (eligible(owner, origin)) runCatching { container.push.reconcile() } }
+                } == true
+                if (!allowed) return@launch
+                refreshChats(owner, origin, automatic = true)
+                container.scope.launch { if (eligible(owner, origin) && !origin.session.revoked(owner)) runCatching { container.push.reconcile() } }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 container.lifetime.publish(owner) {
                     if (container.connection.value === origin) {
+                        if (requireSignInIfRevoked(owner, origin)) return@publish
                         if (e is SignInRequiredException) _access.value = Access.SIGN_IN else {
                             _accessError.value = e.message ?: container.strings.get(R.string.error_connection_failed)
                             _access.value = Access.OFFLINE
@@ -434,6 +448,15 @@ class MainViewModel(
             }
         }
     }
+
+    private fun requireSignInIfRevoked(owner: WorkOwner, origin: Connection): Boolean =
+        container.lifetime.publish(owner) {
+            if (container.connection.value !== origin || !origin.session.revoked(owner)) return@publish false
+            clearRetiredSidebar()
+            _accessError.value = null
+            _access.value = Access.SIGN_IN
+            true
+        } == true
 
     private fun eligible(expected: WorkOwner?, expectedConnection: Connection?): Boolean {
         if (expectedConnection != null && container.connection.value !== expectedConnection) return false
@@ -513,41 +536,76 @@ class MainViewModel(
     private fun currentOrigin(origin: Connection, profileId: String): Boolean =
         container.connection.value === origin && container.lifetime.present(profileId)
 
-    fun refreshChats(expected: WorkOwner? = null, expectedConnection: Connection? = null) {
+    private fun clearSidebar(keepMode: Boolean = true) {
+        sidebarBinding = null
+        loadJob?.cancel()
+        cachedListProducer?.cancel()
+        loadJob = null
+        cachedListProducer = null
+        listedByServer = false
+        _sidebar.value = SidebarState(mode = if (keepMode) _sidebar.value.mode else ListMode.CHATS)
+    }
+
+    private fun clearRetiredSidebar() {
+        val bound = sidebarBinding ?: return
+        if (!sidebarCurrent(bound.owner, bound.connection)) {
+            clearSidebar(keepMode = container.connection.value === bound.connection)
+        }
+    }
+
+    /** Called under the owner's publication guard before admitting a list producer. */
+    private fun bindSidebar(owner: WorkOwner, connection: Connection): Boolean {
+        if (owner.profileId != connection.session.profile.id || !eligible(owner, connection) || connection.session.revoked(owner)) return false
+        val binding = SidebarBinding(connection, owner)
+        if (sidebarBinding != binding) {
+            val previous = sidebarBinding
+            clearSidebar(keepMode = previous == null || previous.connection === connection)
+            sidebarBinding = binding
+        }
+        sidebarCacheOwners.getOrPut(owner.profileId) { owner }
+        return true
+    }
+
+    private fun sidebarCurrent(owner: WorkOwner, connection: Connection): Boolean =
+        sidebarBinding?.let { it.connection === connection && it.owner == owner } == true &&
+            eligible(owner, connection) && !connection.session.revoked(owner)
+
+    fun refreshChats(expected: WorkOwner? = null, expectedConnection: Connection? = null, automatic: Boolean = false) {
         val connection = expectedConnection ?: container.connection.value ?: return
         // Captured before the request: a sign-out or removal while it is out makes the answer stale,
         // and it must neither greet the user as the list nor mark its chats read.
         val owner = expected ?: connection.session.owner()
-        val at = owner.generation
-        val wanted = { eligible(owner, connection) }
-        if (!wanted()) return
+        val wanted = { sidebarCurrent(owner, connection) }
         container.lifetime.publish(owner) {
-            if (!wanted()) return@publish
+            if (!bindSidebar(owner, connection)) return@publish
             loadJob?.cancel()
             loadJob = viewModelScope.launch {
-            if (!wanted()) return@launch
-            container.lifetime.publish(owner) { if (wanted()) _sidebar.update { it.copy(loading = true, error = null) } }
-            try {
-                val mode = _sidebar.value.mode
-                val chat = connection.session.chatFor(WorkOwner(connection.session.profile.id, at))
-                val page = chat.list(limit = PAGE, archived = mode.archived, sources = mode.sources, excludeSources = mode.excludeSources)
-                val chats = withReads(connection, chat, withPins(connection, chat, mode.keep(page.chats), mode, forgetGone = true, owner = owner), wanted, owner)
                 container.lifetime.publish(owner) {
-                    if (wanted()) {
-                        _sidebar.update { if (it.mode == mode) it.copy(chats = chats, total = page.total, listed = page.chats.size, loading = false) else it }
-                        listedByServer = true
-                    }
+                    if (wanted()) _sidebar.update { it.copy(loading = true, error = it.error.takeIf { automatic }) }
                 }
-            } catch (cancel: CancellationException) { throw cancel }
-            catch (e: Exception) {
-                container.lifetime.publish(owner) {
-                    if (wanted()) {
-                        if (e is SignInRequiredException) _access.value = Access.SIGN_IN
-                        _sidebar.update { it.copy(loading = false, error = e.message) }
+                if (!wanted()) return@launch
+                try {
+                    val mode = _sidebar.value.mode
+                    val chat = connection.session.chatFor(owner)
+                    val page = chat.list(limit = PAGE, archived = mode.archived, sources = mode.sources, excludeSources = mode.excludeSources)
+                    val chats = withReads(connection, chat, withPins(connection, chat, mode.keep(page.chats), mode, forgetGone = true, owner = owner), wanted, owner)
+                    container.lifetime.publish(owner) {
+                        if (wanted()) {
+                            _sidebar.update { if (it.mode == mode) it.copy(chats = chats, total = page.total, listed = page.chats.size, loading = false, error = null) else it }
+                            listedByServer = true
+                        }
+                    }
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (e: Exception) {
+                    container.lifetime.publish(owner) {
+                        if (wanted()) {
+                            if (e is SignInRequiredException) _access.value = Access.SIGN_IN
+                            // The reconnect warning owns automatic DNS failures. A manual error remains actionable.
+                            _sidebar.update { it.copy(loading = false, error = if (automatic && e is UnknownHostException) it.error else e.message) }
+                        }
                     }
                 }
             }
-        }
         }
     }
 
@@ -563,7 +621,7 @@ class MainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (forgetGone && e is HermesException && e.status == 404) container.pins.setOwned(owner, container.lifetime, id, false) { eligible(owner, connection) }
+                if (forgetGone && e is HermesException && e.status == 404) container.pins.setOwned(owner, container.lifetime, id, false) { sidebarCurrent(owner, connection) }
                 null
             }
         }
@@ -579,9 +637,15 @@ class MainViewModel(
 
     /** Shows the first page the phone keeps until the server answers, or when it cannot. */
     private fun showCachedChats(connection: Connection, owner: WorkOwner = connection.session.owner()) {
-        val cached = connection.session.chatFor(owner).cached ?: return
+        val cached = container.lifetime.publish(owner) {
+            // Legacy sidebar cache keys are profile-wide, not generation-scoped.
+            if (bindSidebar(owner, connection) && sidebarCacheOwners[owner.profileId] == owner) {
+                connection.session.chatFor(owner).cached
+            } else null
+        } ?: return
         val mode = _sidebar.value.mode
-        val wanted = { eligible(owner, connection) }
+        val wanted = { sidebarCurrent(owner, connection) }
+        cachedListProducer?.cancel()
         cachedListProducer = viewModelScope.launch {
             val page = runCatching {
                 cached.list(limit = PAGE, archived = mode.archived, sources = mode.sources, excludeSources = mode.excludeSources)
@@ -595,17 +659,17 @@ class MainViewModel(
 
     fun loadMoreChats() {
         val connection = container.connection.value ?: return
+        val owner = connection.session.owner()
+        val wanted = { sidebarCurrent(owner, connection) }
+        if (!wanted()) return
         val state = _sidebar.value
         if (state.loading || state.listed >= state.total) return
-        val at = container.lifetime.current(connection.session.profile.id)
-        val owner = WorkOwner(connection.session.profile.id, at)
-        val wanted = { eligible(owner, connection) }
-        viewModelScope.launch {
+        loadJob = viewModelScope.launch {
             if (!wanted()) return@launch
             container.lifetime.publish(owner) { if (wanted()) _sidebar.update { it.copy(loading = true) } }
             try {
                 val mode = state.mode
-                val chat = connection.session.chatFor(WorkOwner(connection.session.profile.id, at))
+                val chat = connection.session.chatFor(owner)
                 val page = chat.list(offset = state.listed, limit = PAGE, archived = mode.archived, sources = mode.sources, excludeSources = mode.excludeSources)
                 val more = withReads(connection, chat, mode.keep(page.chats), wanted, owner)
                 // The first page already brought every pinned chat, so the ones met again are left out.
@@ -827,7 +891,7 @@ class MainViewModel(
                 }
                 // The sidebar of the connection that asked still needs the new chat, whatever chat
                 // of that connection is on the screen.
-                if (sameConnection) refreshChats()
+                if (sameConnection) refreshChats(automatic = true)
             },
             onLive = { live, stored, title -> if (container.connection.value === connection) container.turns.bind(live, stored, title) },
             onTurnStart = {
@@ -1012,6 +1076,7 @@ class MainViewModel(
                 return@async LocalSignOutResult.FAILED
             }
             result as NativeResult.Applied
+            clearRetiredSidebar()
             if (pendingChat?.first == target.id) pendingChat = null
             afterSignoutCleanup?.invoke()
             if (result.cleanupSuperseded || !eligible(result.owner, origin)) return@async LocalSignOutResult.SUPERSEDED
@@ -1061,7 +1126,7 @@ class MainViewModel(
                     if (wanted()) _notice.value = error.message ?: container.strings.get(R.string.error_failed)
                 }
             }
-            if (wanted()) refreshChats(owner, origin)
+            if (wanted()) refreshChats(owner, origin, automatic = true)
         }
     }
 

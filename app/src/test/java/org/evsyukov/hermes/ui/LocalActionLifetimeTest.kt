@@ -2101,6 +2101,54 @@ class LocalActionLifetimeTest {
     }
 
     @Test
+    fun `same-owner credential revocation requires sign-in without anonymous access retry`() = runBlocking<Unit> {
+        val alpha = profile("revoked-active-alpha", "Alpha", alphaServer.server)
+        val beta = profile("revoked-active-beta", "Beta", betaServer.server)
+        makeContainer()
+        seed(alpha, beta)
+        startViewModel(alpha)
+        val origin = checkNotNull(container.connection.value)
+        val owner = origin.session.owner()
+
+        container.lifetime.commitRefresh(container.servers, alpha.id, owner.generation, null, rejectedBearer = "alpha-token")
+        assertThat(origin.session.owner()).isEqualTo(owner)
+        assertThat(origin.session.revoked(owner)).isTrue()
+        withTimeout(5_000) { vm.access.first { it == Access.SIGN_IN } }
+        val statuses = alphaServer.requests.count { it.url.encodedPath == "/api/status" }
+        withContext(mainDispatcher) { vm.checkAccess() }
+        assertThat(vm.access.value).isEqualTo(Access.SIGN_IN)
+        assertThat(alphaServer.requests.count { it.url.encodedPath == "/api/status" }).isEqualTo(statuses)
+    }
+
+    @Test
+    fun `sign out clears old sidebar rows before the next access check`() = runBlocking<Unit> {
+        val alpha = profile("retired-sidebar-alpha", "Alpha", alphaServer.server)
+        val beta = profile("retired-sidebar-beta", "Beta", betaServer.server)
+        alphaServer.sessions = """{"sessions":[${summary("private chat")}],"total":1}"""
+        makeContainer()
+        seed(alpha, beta)
+        startViewModel(alpha)
+        assertThat(vm.sidebar.value.chats.map { it.title }).containsExactly("private chat")
+        val origin = checkNotNull(container.connection.value)
+        val previousOwner = origin.session.owner()
+        val retired = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        vm.afterSignoutCleanup = { retired.complete(Unit); release.await() }
+        val signingOut = async { vm.signOut() }
+        try {
+            withTimeout(5_000) { retired.await() }
+            assertThat(container.connection.value).isSameInstanceAs(origin)
+            assertThat(origin.session.owner()).isNotEqualTo(previousOwner)
+            assertThat(vm.sidebar.value.chats).isEmpty()
+            assertThat(vm.sidebar.value.loading).isFalse()
+        } finally {
+            release.complete(Unit)
+            withTimeout(5_000) { signingOut.await() }
+            vm.afterSignoutCleanup = null
+        }
+    }
+
+    @Test
     fun `C access waiting before store read cannot borrow replacement authorization`() = runBlocking<Unit> {
         val alpha = profile("completion-access-store-alpha", "Alpha", alphaServer.server)
         val beta = profile("completion-access-store-beta", "Beta", betaServer.server)

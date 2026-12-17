@@ -200,7 +200,13 @@ internal fun ModelList(choices: ModelChoices, current: String?, onPick: (String,
 @Composable
 fun ModelSheet(current: String?, load: suspend () -> ModelChoices, onPick: (String, String) -> Unit, onDismiss: () -> Unit, connected: Boolean = true) {
     val colors = ChatTheme.colors
-    val choices by produceState<Result<ModelChoices>?>(null) { value = runCatching { load() } }
+    val choices by produceState<Result<ModelChoices>?>(null, connected) {
+        if (connected && value == null) {
+            value = try { Result.success(load()) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { Result.failure(e) }
+        }
+    }
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.background) {
         Text(stringResource(R.string.common_model), fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = colors.text, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
         val result = choices

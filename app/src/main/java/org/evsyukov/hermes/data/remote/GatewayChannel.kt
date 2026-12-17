@@ -1,9 +1,13 @@
 package org.evsyukov.hermes.data.remote
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+
+private val noLivenessProbe = MutableStateFlow(false).asStateFlow()
 
 /**
  * What a chat asks of the gateway: the state of the connection, the events and questions it brings,
@@ -16,6 +20,9 @@ import kotlinx.serialization.json.JsonObject
 interface GatewayChannel {
     val sessionAuthority: Boolean get() = false
     val state: StateFlow<SocketState>
+
+    /** READY is not yet confirmed after a foreground or network liveness check. */
+    val probingLiveness: StateFlow<Boolean> get() = noLivenessProbe
 
     /** Events of the sessions; nothing is kept for a collector that comes late. */
     val events: SharedFlow<GatewayEvent>
