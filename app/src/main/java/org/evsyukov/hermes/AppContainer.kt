@@ -2,6 +2,7 @@ package org.evsyukov.hermes
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED
@@ -55,6 +56,7 @@ import org.evsyukov.hermes.push.PushMessages
 import org.evsyukov.hermes.push.UnifiedPushDistributor
 import org.evsyukov.hermes.ui.chat.ProfileDraftMemory
 import java.io.File
+import java.net.InetAddress
 
 /** The server the app works with now, its HTTP routes and its chat channel. */
 class Connection(val session: ServerSession, val socket: GatewayChannel) {
@@ -170,7 +172,7 @@ class AppContainer(
 
     private val _online = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
-    /** Wakes offline access checks on a new route or restored validation, not on loss. */
+    /** Wakes offline access checks on a new route, restored validation, or changed DNS. */
     val online: SharedFlow<Unit> = _online.asSharedFlow()
 
     init {
@@ -197,7 +199,11 @@ class AppContainer(
         }
         // A network that came back or changed is tried at once, not after the pause of the socket.
         context.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(
-            DefaultNetworkCallback { recover ->
+            DefaultNetworkCallback(dnsChanged = {
+                // DNS only affects new connections; don't probe or interrupt a connected socket.
+                connection.value?.socket?.let { if (it.state.value == SocketState.DISCONNECTED) it.checkAlive() }
+                _online.tryEmit(Unit)
+            }) { recover ->
                 val socket = connection.value?.socket
                 if (recover) {
                     socket?.checkAlive()
@@ -252,7 +258,10 @@ class AppContainer(
 }
 
 /** Validation can wake recovery, but is not a prerequisite for reaching a private server. */
-internal class DefaultNetworkCallback(private val changed: (Boolean) -> Unit) : ConnectivityManager.NetworkCallback() {
+internal class DefaultNetworkCallback(
+    private val dnsChanged: () -> Unit = {},
+    private val changed: (Boolean) -> Unit,
+) : ConnectivityManager.NetworkCallback() {
     // The VPN can survive a handoff or a gap between its underlying transports.
     private val uplinks = buildList {
         add(NetworkCapabilities.TRANSPORT_WIFI)
@@ -267,11 +276,19 @@ internal class DefaultNetworkCallback(private val changed: (Boolean) -> Unit) : 
     }
     private var current: Network? = null
     private var previous: NetworkCapabilities? = null
+    private data class DnsConfig(
+        val servers: List<InetAddress>,
+        val domains: String?,
+        val privateDnsActive: Boolean,
+        val privateDnsName: String?,
+    )
+    private var previousDns: DnsConfig? = null
 
     override fun onAvailable(network: Network) {
         if (current == network) return
         current = network
         previous = null
+        previousDns = null
         changed(true)
     }
 
@@ -279,6 +296,7 @@ internal class DefaultNetworkCallback(private val changed: (Boolean) -> Unit) : 
         if (current != network) return
         current = null
         previous = null
+        previousDns = null
         changed(false)
     }
 
@@ -296,6 +314,15 @@ internal class DefaultNetworkCallback(private val changed: (Boolean) -> Unit) : 
         } else if (wasValidated != validated || uplinks.any { before.hasTransport(it) && !capabilities.hasTransport(it) }) {
             changed(false)
         }
+    }
+
+    override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+        if (current != network) return
+        val before = previousDns
+        val dns = with(linkProperties) { DnsConfig(dnsServers.toList(), domains, isPrivateDnsActive, privateDnsServerName) }
+        previousDns = dns
+        // The initial snapshot follows onAvailable, which already woke recovery.
+        if (before != null && before != dns) dnsChanged()
     }
 }
 

@@ -143,7 +143,11 @@ enum class Access { UNKNOWN, OK, SIGN_IN, OFFLINE }
  * An outage need not change the network. Retry while offline in the foreground, never after
  * a successful check or a request to sign in.
  */
-internal class OfflineRecovery(private val access: StateFlow<Access>, private val recheck: () -> Unit) {
+internal class OfflineRecovery(
+    private val access: StateFlow<Access>,
+    private val foreground: () -> Boolean = { true },
+    private val recheck: () -> Unit,
+) {
     private val networks = AtomicLong()
 
     /** What a check remembers from its start. */
@@ -151,21 +155,25 @@ internal class OfflineRecovery(private val access: StateFlow<Access>, private va
 
     /** The check that started with [startedAt] found the server offline. */
     fun checkFailed(startedAt: Long) {
-        if (networks.get() != startedAt) recheck()
+        if (networks.get() != startedAt && canRecover()) recheck()
     }
+
+    private fun canRecover() = access.value == Access.OFFLINE && foreground()
 
     suspend fun follow(online: Flow<Unit>, canRetry: () -> Boolean = { true }) = coroutineScope {
         launch {
             access.collectLatest { state ->
+                var pause = 500L
                 if (state == Access.OFFLINE) while (access.value == Access.OFFLINE) {
-                    delay(5_000)
-                    if (access.value == Access.OFFLINE && canRetry()) recheck()
+                    delay(pause)
+                    if (canRecover() && canRetry()) recheck()
+                    pause = (pause * 2).coerceAtMost(5_000L)
                 }
             }
         }
         online.collect {
             networks.incrementAndGet()
-            if (access.value == Access.OFFLINE) recheck()
+            if (canRecover() && canRetry()) recheck()
         }
     }
 }
@@ -265,7 +273,7 @@ class MainViewModel(
     /** Stored-controller construction boundary, outside the lifetime publication guard. */
     @Volatile internal var beforeStoredController: ((Connection, WorkOwner) -> Unit)? = null
 
-    private val recovery = OfflineRecovery(access) { checkAccess() }
+    private val recovery = OfflineRecovery(access, { container.turns.inForeground }) { checkAccess() }
 
     /** A chat asked for before the server connection exists, e.g. by a notification at a cold start. */
     private var pendingChat: Pair<String?, String>? = null
@@ -342,7 +350,7 @@ class MainViewModel(
                 .collect { (connection, event) -> event.owner?.let { refreshChats(it, connection) } }
         }
         viewModelScope.launch {
-            recovery.follow(container.online) { container.turns.inForeground && accessJob?.isActive != true }
+            recovery.follow(container.online) { accessJob?.isActive != true }
         }
     }
 

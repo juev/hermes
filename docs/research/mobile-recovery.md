@@ -92,6 +92,29 @@ on the corrected source (`6e54d44`):
   arrives. Retire the live copy only with matching session, profile, transport,
   full receipt row coverage and final answer. Equal text alone is not evidence.
 
+## Distinguish token rejection from lookup failure (#243)
+
+`ReviewHttpLifetimeTest` holds a POST retry until another session sharing the
+same store has persisted a newer bearer. On the previous implementation the
+late 401 cleared both memory and storage. Check the generation **and** the
+rejected bearer under the credential write lock: a successful rotation keeps
+the generation. Fail the stale request without replay; retain sign-in for a
+current rejection. An identity provider may independently invalidate refresh
+tokens when a browser session ends, even before their nominal expiry. A new
+APK cannot extend those grants. If the operator enables `offline_access`,
+authorize again and verify refresh beyond browser expiry as well as explicit
+revocation. Signing out of the browser alone may leave offline grants valid.
+
+`DefaultNetworkTest` covers changes to DNS configuration without a route
+change. `AccessRecoveryTest` checks foreground fallback intervals starting at
+500 ms and capped at 5 s. In a JVM loopback probe with the resolver restored
+at 250 ms and no connectivity event, a check succeeded at 578 ms versus
+5,139 ms before the change. These are individual observations, not device
+latencies. `HttpClientsTest` checks the fixed operation and host-role labels
+under `HermesNetwork`; do not share raw logs. During a failure compare the
+same endpoint in the phone browser before changing networks. Record the
+screen, time, labels and whether authenticated access returns without login.
+
 ## Device verification still required
 
 Use a disposable chat over direct Dashboard access, without a proxy or embedded

@@ -40,7 +40,14 @@ sealed interface NativeResult {
  * caller can mint authority by asking for generation zero.
  */
 class ProfileLifetime private constructor(private val backing: Any) {
-    private data class Bound(val generation: Long, val tokens: Tokens?, val revoked: Boolean = false)
+    private data class Bound(
+        val generation: Long, val tokens: Tokens?, val revoked: Boolean = false, val refreshLock: Mutex = Mutex(),
+    )
+
+    // Sessions sharing this authorization must never submit the same rotating refresh token twice.
+    internal fun refreshLock(profileId: String, at: Long): Mutex? = synchronized(guard) {
+        bindings[profileId]?.takeIf { it.generation == at }?.refreshLock
+    }
 
     /** Serializes auth transitions and actual local persistence, never held across network/browser waits. */
     private val gate = Mutex()
@@ -92,7 +99,7 @@ class ProfileLifetime private constructor(private val backing: Any) {
         if (epochs[profileId] != at) return
         val previous = bindings[profileId]
         val changedAccount = previous?.tokens?.let { it.provider to it.userId } != tokens?.let { it.provider to it.userId }
-        bindings[profileId] = Bound(at, tokens, previous?.revoked == true || changedAccount)
+        bindings[profileId] = (previous ?: Bound(at, null)).copy(tokens = tokens, revoked = previous?.revoked == true || changedAccount)
         credentialChanges.value++
     }
 
@@ -282,11 +289,13 @@ class ProfileLifetime private constructor(private val backing: Any) {
     /**
      * Saves tokens produced by a refresh of [at]. The owner does not change; a stale refresh
      * writes nothing, and a storage failure is reported instead of being taken for a rejection.
+     * A retry rejection must still match [rejectedBearer] when admitted under the same gate.
      */
-    suspend fun commitRefresh(store: ServerStore, profileId: String, at: Long, tokens: Tokens?): NativeResult =
+    suspend fun commitRefresh(store: ServerStore, profileId: String, at: Long, tokens: Tokens?, rejectedBearer: String? = null): NativeResult =
         gate.withLock {
             bootstrapLocked(store)
             if (!holds(profileId, at)) return@withLock NativeResult.Rejected
+            if (rejectedBearer != null && credentials(profileId, at)?.accessToken != rejectedBearer) return@withLock NativeResult.Rejected
             withContext(NonCancellable) {
                 try {
                     store.writeCredentialsNow(profileId, tokens)
