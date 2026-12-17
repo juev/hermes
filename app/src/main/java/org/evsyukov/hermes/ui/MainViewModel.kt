@@ -345,6 +345,7 @@ class MainViewModel internal constructor(
 
     init {
         viewModelScope.launch {
+            var restoringTask = pendingTask != null
             container.connection.collectLatest { connection ->
                 if (connection != null) beforeInitialConnection?.invoke(connection)
                 val hasCurrentAccess = connection != null && accessConnection === connection &&
@@ -371,9 +372,10 @@ class MainViewModel internal constructor(
                 showCachedChats(connection, owner)
                 val restored = task != null && pendingTask === task && restoreTask(task, connection, owner)
                 // A fallback after a delayed restore only fills the empty chat beneath newer routes.
-                if (!restored && _chat.value == null) {
-                    initialChat(connection, owner, rejectedId = task?.getString(TASK_CHAT), clearScreens = task == null)
+                if (!restored && (!restoringTask || _chat.value == null)) {
+                    initialChat(connection, owner, rejectedId = task?.getString(TASK_CHAT), clearScreens = !restoringTask)
                 }
+                restoringTask = false
                 pendingChat?.let { (server, id) ->
                     pendingChat = null
                     if ((server ?: container.servers.initialActiveId) == owner.profileId) openChat(id, connection, owner)

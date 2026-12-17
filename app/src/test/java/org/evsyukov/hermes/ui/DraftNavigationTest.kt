@@ -353,7 +353,10 @@ class DraftNavigationTest {
             val session = checkNotNull(model.connection.value).session
             val owner = session.owner()
             onMain {
-                while (session.savedHistory(owner, "s1") == null) delay(10)
+                val ticket = session.observations.capture(profile.id, session.observationServer, "s1")
+                val page = session.chatFor(owner).recentHistory("s1")
+                session.retainHistory(owner, ticket, "s1", page)
+                assertThat(session.savedHistory(owner, "s1")?.second?.rows?.map { it.text }).contains("saved transcript")
             }
             saved = activity.saveStoppedTask()
         }
