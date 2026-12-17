@@ -99,6 +99,7 @@ class DraftNavigationTest {
         var phasesClosed = false
         val steps = mutableListOf<suspend () -> Unit>(
             { ownedServers.forEach { it.releaseCreate() } },
+            { ownedServers.forEach { it.firstListGate?.countDown() } },
             { ownedServers.forEach { it.releaseDelete() } },
             { ownedServers.forEach { it.historyGate?.countDown() } },
             { writePhases.forEach { it.releaseAll() } },
@@ -298,6 +299,8 @@ class DraftNavigationTest {
     @Test
     fun `a pending first send keeps its new chat apart from the next one`() {
         val profile = profile("draft-sending")
+        // The initial list predates session creation and must not swallow its refresh.
+        server.firstListGate = java.util.concurrent.CountDownLatch(1)
         server.holdCreate()
         val model = start(profile)
         val sending = shown()
@@ -335,11 +338,13 @@ class DraftNavigationTest {
         assertThat(model.notice.value).isNotNull()
         model.noticeShown()
 
+        await { server.listCount > 0 }
         val listsBefore = server.listCount
         server.releaseCreate()
         await { checkNotNull(container.drafts.of(profile.id).obtain(DraftKey.Chat("s1"))).text == "a follow-up not sent yet" }
         idle()
         await { server.listCount > listsBefore }
+        server.firstListGate?.countDown()
 
         // The late first send still belongs to the chat that sent it. It may not take the visibility
         // or the notification owner away from the stored chat now on the screen.
