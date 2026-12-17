@@ -326,7 +326,7 @@ class ServerSession(
                     if (result.state != pkce.state) throw IOException(strings.get(R.string.error_sign_in_state))
                     val body = JsonObject(mapOf("code" to JsonPrimitive(result.code), "code_verifier" to JsonPrimitive(pkce.verifier)))
                     val request = Request.Builder().url(http.endpoint("auth/native/token").build()).post(body.toBody()).build()
-                    val tokens = client.newCall(request).await { enqueue -> publish(expected) { enqueue(); true } == true }.consume { response ->
+                    val tokens = client.awaitTokenExchange(request) { enqueue -> publish(expected) { enqueue(); true } == true }.consume { response ->
                         if (!response.isSuccessful) throw errorOf(response)
                         parseTokens(response.body.string())
                     }

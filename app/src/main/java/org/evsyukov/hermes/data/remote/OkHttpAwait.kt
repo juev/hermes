@@ -31,7 +31,8 @@ internal suspend fun Call.await(bufferBody: Boolean = false, admit: ((() -> Unit
                 cont.resumeWithException(e)
             }
         }
-    val accepted = admit?.invoke { enqueue(callback) } ?: run { enqueue(callback); true }
+    val enqueueIfActive = { if (cont.isActive) enqueue(callback) }
+    val accepted = admit?.invoke(enqueueIfActive) ?: run { enqueueIfActive(); true }
     if (!accepted) cont.resumeWithException(SignInRequiredException("Retired request origin"))
 }
 

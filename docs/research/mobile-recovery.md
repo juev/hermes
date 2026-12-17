@@ -115,6 +115,21 @@ under `HermesNetwork`; do not share raw logs. During a failure compare the
 same endpoint in the phone browser before changing networks. Record the
 screen, time, labels and whether authenticated access returns without login.
 
+## Browser return is not a completed sign-in (#243)
+
+On rc36 the browser could return a code while the Android resolver was
+unavailable. Two server traces showed a code issuance without a successful
+exchange, then a new authorization and successful exchange 3–5 seconds later.
+A DNS error on the sign-in screen is consistent with the first exchange
+failing before dispatch. The earlier provider refusal during refresh is a
+separate event. A missing server event alone is not proof of non-delivery.
+
+For a phone check, use a test account and break name resolution only after
+the browser authorizes. Restore it within a few seconds. Verify one browser
+visit and one token redemption, followed by authenticated access. Repeat
+with a profile switch or cancellation during the outage: no retired attempt
+may write credentials. Never record callback URLs, codes or verifiers.
+
 ## Device verification still required
 
 Use a disposable chat over direct Dashboard access, without a proxy or embedded
