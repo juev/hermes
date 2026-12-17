@@ -38,7 +38,9 @@ internal fun baseClient(dns: Dns, reportDnsFailure: (String) -> Unit): OkHttpCli
                 reportDnsFailure("DNS lookup failed operation=${request.dnsOperation()} hostname_role=$role")
             }
             // Even the error shown by callers (or logged by the socket) must not contain a host.
-            throw if (failure is TokenLookupFailure) TokenLookupFailure(role) else UnknownHostException("DNS lookup failed")
+            // OkHttp attaches later route failures to the first one. A mixed failure is not DNS-only.
+            if (failure is TokenLookupFailure && failure.suppressed.isEmpty()) throw TokenLookupFailure(role)
+            throw UnknownHostException("DNS lookup failed")
         }
     }
     .connectTimeout(15, TimeUnit.SECONDS)
@@ -59,7 +61,6 @@ internal suspend fun OkHttpClient.awaitTokenExchange(request: Request, admit: ((
         .followRedirects(false)
         .followSslRedirects(false)
         .retryOnConnectionFailure(false)
-        .fastFallback(false)
         .authenticator(Authenticator.NONE)
         .proxyAuthenticator(Authenticator.NONE)
         .dns { host ->
@@ -86,7 +87,7 @@ internal suspend fun OkHttpClient.awaitTokenExchange(request: Request, admit: ((
     val delays = longArrayOf(500, 1_000, 2_000, 2_500).iterator()
     while (true) {
         try {
-            return exchangeClient.newCall(exchange).await(admit = admit)
+            return exchangeClient.newCall(exchange).await(bufferBody = true, admit = admit)
         } catch (failure: TokenLookupFailure) {
             // Only the resolver can mark a failure. Never repeat a possibly transmitted code.
             if (transmissionPossible.get() || !delays.hasNext()) throw failure

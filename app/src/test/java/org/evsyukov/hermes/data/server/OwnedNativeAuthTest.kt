@@ -44,7 +44,6 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import java.io.IOException
-import java.net.InetAddress
 import java.net.Proxy
 import java.net.UnknownHostException
 import java.security.MessageDigest
@@ -186,7 +185,7 @@ class OwnedNativeAuthTest {
         val reports = CopyOnWriteArrayList<String>()
         val session = ServerSession(profile, dnsClient(Dns {
             if (lookups.incrementAndGet() == 1) throw UnknownHostException("synthetic lookup detail")
-            listOf(InetAddress.getByName("127.0.0.1"))
+            listOf(server.socketAddress.address)
         }, reports::add), store, strings)
         val authorizations = mutableListOf<String>()
 
@@ -247,7 +246,7 @@ class OwnedNativeAuthTest {
         val lookups = AtomicInteger()
         val session = ServerSession(profile, dnsClient(Dns {
             if (lookups.incrementAndGet() == 1) throw UnknownHostException()
-            listOf(InetAddress.getByName("127.0.0.1"))
+            listOf(server.socketAddress.address)
         }) {
             lookup.complete(Unit)
             waitGate(release, "DNS failure")
@@ -276,7 +275,7 @@ class OwnedNativeAuthTest {
         val lookups = AtomicInteger()
         val session = ServerSession(profile, dnsClient(Dns {
             if (lookups.incrementAndGet() == 1) throw UnknownHostException()
-            listOf(InetAddress.getByName("127.0.0.1"))
+            listOf(server.socketAddress.address)
         }) {
             lookup.complete(Unit)
             waitGate(release, "DNS cancellation")
@@ -293,6 +292,46 @@ class OwnedNativeAuthTest {
         assertThat(attempt.isCancelled).isTrue()
         assertThat(lookups.get()).isEqualTo(1)
         assertThat(tokenCalls.get()).isEqualTo(0)
+        assertThat(store.load().tokens[profile.id]?.accessToken).isEqualTo("old-access")
+    }
+
+    @Test
+    fun `a failed lookup with another route failure does not retry`() = runBlocking<Unit> {
+        val profile = dnsProfile("mixed-route")
+        val store = newStore()
+        seed(store, profile, "old-access")
+        val attempts = AtomicInteger()
+        val mixed = dnsClient(Dns { throw UnknownHostException() }).newBuilder().addInterceptor { chain ->
+            attempts.incrementAndGet()
+            try {
+                chain.proceed(chain.request())
+            } catch (e: UnknownHostException) {
+                e.addSuppressed(java.net.ConnectException())
+                throw e
+            }
+        }.build()
+        val error = runCatching { signIn(ServerSession(profile, mixed, store, strings)) }.exceptionOrNull()
+        assertThat(error).isInstanceOf(IOException::class.java)
+        assertThat(attempts.get()).isEqualTo(1)
+        assertThat(tokenCalls.get()).isEqualTo(0)
+    }
+
+    @Test
+    fun `cancelling while reading the token response cancels the HTTP call`() = runBlocking<Unit> {
+        val profile = profile("cancel-token-body", server)
+        val store = newStore()
+        seed(store, profile, "old-access")
+        firstTokenResponse = MockResponse.Builder().body("{}").throttleBody(1, 3, TimeUnit.SECONDS).build()
+        val reading = CompletableDeferred<okhttp3.Call>()
+        val observed = client.newBuilder().eventListener(object : okhttp3.EventListener() {
+            override fun responseBodyStart(call: okhttp3.Call) { reading.complete(call) }
+        }).build()
+        val attempt = async { runCatching { signIn(ServerSession(profile, observed, store, strings)) } }
+        val call = withTimeout(10_000) { reading.await() }
+        attempt.cancel()
+        attempt.join()
+        assertThat(call.isCanceled()).isTrue()
+        assertThat(tokenCalls.get()).isEqualTo(1)
         assertThat(store.load().tokens[profile.id]?.accessToken).isEqualTo("old-access")
     }
 
