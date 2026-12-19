@@ -31,14 +31,16 @@ internal fun reconnectWarning(
     active: Flow<Boolean> = flowOf(true),
 ): Flow<Boolean> =
     channelFlow {
+        var connectedOnce = false
         var background = false
         var resumeGrace: Job? = null
         var idleTimer: Job? = null
         var activeTimer: Job? = null
         combine(access, socket, foreground, active) { accessState, socketState, visible, busy ->
+            if (chatReady(accessState, socketState)) connectedOnce = true
             val phase = when {
                 accessState == Access.SIGN_IN || chatReady(accessState, socketState) -> WarningPhase.CLEAR
-                busy || accessState != Access.OK -> WarningPhase.ACTIVE
+                !connectedOnce || busy || accessState != Access.OK -> WarningPhase.ACTIVE
                 else -> WarningPhase.IDLE
             }
             visible to phase

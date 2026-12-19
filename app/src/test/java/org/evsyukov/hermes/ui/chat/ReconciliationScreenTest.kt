@@ -59,7 +59,7 @@ class ReconciliationScreenTest {
             try {
                 compose.onAllNodes(hasText("more")).assertCountEquals(2)
             } finally {
-                backend.ackRelease.countDown()
+                backend.ackRelease.complete(Unit)
             }
             compose.onNodeWithText("partial").assertIsDisplayed()
             assertThat(current.state.value.observations.single().reconciled).isFalse()
