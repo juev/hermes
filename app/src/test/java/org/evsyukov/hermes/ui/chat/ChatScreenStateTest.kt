@@ -231,13 +231,17 @@ class ChatScreenStateTest {
     }
 
     @Test
-    fun `excess pictures are refused before publishing a local turn or staging bytes`() {
+    fun `excess pictures are refused before publishing a local turn or staging bytes`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        gateway.connect()
         val chat = chat(null)
         val pictures = List(11) { LocalAttachment("$it.jpg", "image/jpeg", byteArrayOf(1)) }
         try {
             assertThat(chat.send("caption", pictures, fromComposer = true)).isFalse()
             assertThat(chat.state.value.error).isNotEmpty()
             assertThat(chat.state.value.observations).isEmpty()
+            assertThat(chat.submitCompletion).isNull()
+            assertThat(gateway.count("prompt.submit")).isEqualTo(0)
             assertThat(gateway.count("image.attach_bytes")).isEqualTo(0)
         } finally {
             chat.close()
@@ -620,13 +624,19 @@ class ChatScreenStateTest {
         gateway.sessionAuthority = true
         val chat = runningChat(fromComposer = true)
         try {
-            val pictures = List(9) { LocalAttachment("$it.png", "image/png", ByteArray(300_000) { 1 }) }
+            gateway.uploadPath = { "uploads/${it.string("filename")}" }
+            val pictures = List(9) { index -> LocalAttachment("$index.png", "image/png", ByteArray(300_000) { index.toByte() }) }
             assertThat(chat.send("caption", pictures, fromComposer = true)).isTrue()
             withTimeout(15_000) { checkNotNull(chat.submitCompletion).join() }
             val uploads = gateway.calls.filter { it.first == "image.attach_bytes" }
             assertThat(uploads.map { it.second.string("filename") }).isEqualTo(pictures.map { it.name })
             val sent = gateway.calls.filter { it.first == "prompt.submit" && it.second.string("text") == "caption" }.single()
-            assertThat((sent.second["attachments"] as kotlinx.serialization.json.JsonArray).size).isEqualTo(9)
+            uploads.forEachIndexed { i, upload ->
+                val bytes = java.util.Base64.getDecoder().decode(checkNotNull(upload.second.string("content_base64")))
+                assertThat(bytes.contentEquals(pictures[i].bytes)).isTrue()
+            }
+            val refs = sent.second["attachments"] as kotlinx.serialization.json.JsonArray
+            assertThat(refs.map { (it as JsonObject).string("path") }).isEqualTo(pictures.map { "uploads/${it.name}" })
             val files = chat.state.value.observations.flatMap { it.files }
             assertThat(files).hasSize(9)
             assertThat(files.sumOf { it.base64.length }).isLessThan(64 * 1024)

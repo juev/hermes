@@ -70,19 +70,28 @@ class ObservationCommitTest {
         )
         val repeated = image(2)
         val files = listOf(image(0), image(1), repeated, image(3), image(4), image(5), repeated, image(6), image(7))
-        val first = row().copy(files = files)
+        val user = ChatItem.User("image-user", "caption", files.map { Attachment(it.name, it.name, true) })
+        val first = row().copy(files = files, items = listOf(user))
         val second = first.copy(revision = 2, items = first.items + ChatItem.User("later", "second revision", emptyList()))
         val ticket = ticket()
         journal.put(owner, ticket, first)
         journal.put(owner, ticket, second)
         val committed = fault.committedRows()
         assertThat(committed).hasSize(1)
-        assertThat(committed.sumOf { entry -> entry.files.sumOf { it.base64.length } }).isLessThan(64 * 1024)
+        assertThat(committed.single().revision).isEqualTo(2L)
         val replacement = LocalObservationStore(context, store.authority, fault.data)
         val loaded = replacement.load(owner, first.lineage, first.session)
         assertThat(loaded).hasSize(1)
         assertThat(loaded.single().files.map { it.name }).isEqualTo(files.map { it.name })
+        assertThat(committed.single().files.sumOf { it.base64.length }).isLessThan(64 * 1024)
         assertThat(loaded.single().files.sumOf { it.base64.length }).isLessThan(64 * 1024)
+        val directory = context.filesDir.resolve("observation-images/${first.id}")
+        files.forEachIndexed { i, original ->
+            val bytes = directory.resolve(i.toString()).readBytes()
+            assertThat(java.util.Base64.getEncoder().encodeToString(bytes) == original.base64).isTrue()
+        }
+        store.authority.withOwner(owner) { journal.clearAdmitted(profile.id, first.lineage, first.session) }
+        assertThat(directory.exists()).isFalse()
     }
     @Test fun `ordinary staged work is pending without a failure warning`() = runBlocking {
         val row = row(); journal.stage(owner, ticket(), row)
