@@ -27,6 +27,7 @@
     <string name="notify_waiting_text">Откройте чат, чтобы ответить</string>
     <string name="chat_describe_image">Что на этом изображении?</string>
     <string name="chat_look_files">Посмотри файлы</string>
+    <string name="error_too_many_images">Можно отправить до 10 изображений за раз. Уберите лишние и повторите отправку.</string>
     <string name="error_picture_wait_start">Фото не отправлено. Повторите, когда начнутся ответы на предыдущие сообщения. Если это не поможет, откройте новый чат.</string>
     <string name="error_picture_unclaimed">Сервер не успел забрать предыдущее изображение. Оно откреплено, чтобы не отправить его с этим сообщением.</string>
     <string name="error_picture_unconfirmed">Загрузка изображения не подтверждена. Откройте новый чат, чтобы случайно не отправить изображение с другим сообщением.</string>
@@ -238,14 +239,14 @@
     <string name="chat_switch">Переключить</string>
     <string name="chat_edit_title">Изменить сообщение</string>
     <string name="chat_empty_title">Чем могу помочь?</string>
-    <string name="composer_file_too_big">Файлы больше 25 МБ не прикрепляются</string>
+    <string name="composer_file_too_big">Часть файлов не удалось прикрепить. Максимум 10 изображений и 25 МБ суммарно.</string>
     <string name="share_summarize">Пересказать</string>
     <string name="share_summarize_prompt">Перескажи кратко</string>
     <string name="share_related">Найти связанное</string>
     <string name="share_related_prompt">Найди связанное с этим в моих заметках, чатах и подключённых сервисах</string>
     <string name="share_task">Создать задачу</string>
     <string name="share_task_prompt">Создай по этому задачу в самом подходящем из подключённых сервисов и пришли ссылку</string>
-    <string name="share_skipped">Часть файлов не прикреплена: они больше 25 МБ или не читаются</string>
+    <string name="share_skipped">Часть файлов не удалось прикрепить. Максимум 10 изображений и 25 МБ суммарно.</string>
     <string name="draft_limit_reached">Нет места для нового черновика: в %1$d чатах уже есть неотправленный текст или файлы. Откройте один из них, отправьте или очистите черновик и попробуйте снова</string>
     <string name="draft_new_chat_pending">Первое сообщение этого чата ещё отправляется. Новый чат откроется, когда сервер его создаст; текст останется здесь</string>
     <string name="composer_hint">Спросите Hermes</string>

@@ -411,7 +411,9 @@ fun ChatScreen(
         val current = controller.state.value
         if (shared == null || current.storedId != null || current.items.isNotEmpty()) return@LaunchedEffect
         draft.text = listOf(draft.text.trim(), shared.text).filter { it.isNotEmpty() }.joinToString("\n")
-        draft.attachments = draft.attachments + shared.attachments
+        val combined = draft.attachments + shared.attachments
+        if (combined.fitsDraft()) draft.attachments = combined
+        else localError = context.getString(R.string.share_skipped)
         draft.fromShare = true
         onSharedTaken()
     }

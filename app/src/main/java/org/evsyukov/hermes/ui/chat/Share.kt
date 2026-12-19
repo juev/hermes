@@ -37,7 +37,7 @@ fun readShared(context: Context, intent: Intent): Shared? {
     // A browser puts the link in the text and the page title in the subject; the subject stands in only when there is no text.
     val text = (intent.getCharSequenceExtra(Intent.EXTRA_TEXT) ?: intent.getStringExtra(Intent.EXTRA_SUBJECT))?.toString()?.trim().orEmpty()
     // A file the sharing app no longer lets us read is left out like one too big.
-    val files = uris.mapNotNull { runCatching { readAttachment(context, it) }.getOrNull() }
+    val files = readAttachments(context, uris)
     if (text.isEmpty() && uris.isEmpty()) return null
     return Shared(text, files, skipped = uris.size - files.size)
 }

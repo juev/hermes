@@ -1,6 +1,8 @@
 package org.evsyukov.hermes.chat
 
 import android.app.Application
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.google.common.truth.Truth.assertThat
@@ -93,6 +95,47 @@ class ObservationCommitTest {
         store.authority.withOwner(owner) { journal.clearAdmitted(profile.id, first.lineage, first.session) }
         assertThat(directory.exists()).isFalse()
     }
+    @Test fun `opening a legacy image journal migrates only this chat and preserves the bytes`() = runBlocking {
+        val photo = ObservationFile("same.jpg", "image/jpeg", "AQID", "user")
+        val legacy = row().copy(files = List(10) { photo })
+        val other = row().copy(session = "other", files = listOf(photo))
+        fault.data.edit { prefs ->
+            for (item in listOf(legacy, other)) {
+                prefs[stringPreferencesKey("observation:${item.id}")] =
+                    kotlinx.serialization.json.Json.encodeToString(LocalObservation.serializer(), item)
+            }
+        }
+        repeat(2) {
+            val restored = journal.load(owner, legacy.lineage, legacy.session).single()
+            assertThat(restored.files).hasSize(10)
+            restored.files.forEach { file ->
+                assertThat((file.image?.model as java.io.File).readBytes()).isEqualTo(byteArrayOf(1, 2, 3))
+            }
+        }
+        val rows = fault.committedRows().associateBy { it.id }
+        assertThat(rows.getValue(legacy.id).files.all { it.base64.isEmpty() }).isTrue()
+        assertThat(rows.getValue(other.id).files).isEqualTo(other.files)
+    }
+
+    @Test fun `failed migration leaves legacy content readable and a later clear sweeps orphan photos`() = runBlocking {
+        val legacy = row().copy(files = listOf(ObservationFile("photo.jpg", "image/jpeg", "AQID", "user")))
+        fault.data.edit { prefs ->
+            prefs[stringPreferencesKey("observation:${legacy.id}")] =
+                kotlinx.serialization.json.Json.encodeToString(LocalObservation.serializer(), legacy)
+        }
+        fault.fail = true
+        val recovered = journal.load(owner, legacy.lineage, legacy.session).single()
+        assertThat(recovered.items).isEqualTo(legacy.items)
+        assertThat(fault.committedRows().single().files).isEqualTo(legacy.files)
+        val orphan = legacy.copy(id = java.util.UUID.randomUUID().toString())
+        assertThat(runCatching { journal.put(owner, ticket(), orphan) }.exceptionOrNull()).isInstanceOf(java.io.IOException::class.java)
+        val dir = context.filesDir.resolve("observation-images/${orphan.id}")
+        assertThat(dir.exists()).isTrue()
+        fault.fail = false
+        store.authority.withOwner(owner) { journal.clearAdmitted(profile.id) }
+        assertThat(dir.exists()).isFalse()
+    }
+
     @Test fun `ordinary staged work is pending without a failure warning`() = runBlocking {
         val row = row(); journal.stage(owner, ticket(), row)
         assertThat(journal.hasUnsaved(profile.id, row.lineage, "s")).isTrue()

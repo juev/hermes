@@ -9,7 +9,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -66,14 +65,19 @@ import androidx.core.content.FileProvider
 import coil3.compose.AsyncImage
 import org.evsyukov.hermes.R
 import java.io.File
+import okio.buffer
+import okio.source
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.evsyukov.hermes.chat.LocalAttachment
 import org.evsyukov.hermes.ui.theme.ChatTheme
 
-/** Attachments over this size are refused: the gateway takes at most 25 MiB per picture. */
+/** Also bound the whole in-memory selection, not just each individual upload. */
 private const val MAX_ATTACHMENT = 25L * 1024 * 1024
+
+internal fun List<LocalAttachment>.fitsDraft(): Boolean =
+    count { it.image } <= 10 && sumOf { it.bytes.size.toLong() } <= MAX_ATTACHMENT
 
 @Composable
 fun Composer(
@@ -96,7 +100,7 @@ fun Composer(
 
     fun add(uris: List<Uri>) {
         scope.launch {
-            val picked = withContext(Dispatchers.IO) { uris.mapNotNull { readAttachment(context, it) } }
+            val picked = withContext(Dispatchers.IO) { readAttachments(context, uris, attachments) }
             if (picked.size < uris.size) onError(resources.getString(R.string.composer_file_too_big))
             onAttachments(attachments + picked)
         }
@@ -106,7 +110,15 @@ fun Composer(
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { add(it) }
     val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val file = cameraFile
-        if (ok && file != null) onAttachments(attachments + LocalAttachment("photo_${System.currentTimeMillis()}.jpg", "image/jpeg", file.readBytes()))
+        if (ok && file != null) scope.launch {
+            val photo = withContext(Dispatchers.IO) {
+                if (attachments.count { it.image } >= 10) null else try {
+                    file.inputStream().use { it.readBounded(MAX_ATTACHMENT - attachments.sumOf { a -> a.bytes.size.toLong() }) }
+                } catch (_: java.io.IOException) { null }
+            }
+            if (photo == null) onError(resources.getString(R.string.composer_file_too_big))
+            else onAttachments(attachments + LocalAttachment("photo_${System.currentTimeMillis()}.jpg", "image/jpeg", photo))
+        }
     }
 
     Column(
@@ -119,8 +131,9 @@ fun Composer(
             .padding(horizontal = 6.dp, vertical = 6.dp),
     ) {
         if (attachments.isNotEmpty()) {
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                attachments.forEach { attachment ->
+            LazyRow(Modifier.padding(6.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(attachments.size) { index ->
+                    val attachment = attachments[index]
                     PendingAttachment(attachment, onOpen = { onOpen(attachment) }) { onAttachments(attachments - attachment) }
                 }
             }
@@ -247,8 +260,29 @@ private fun PendingAttachment(attachment: LocalAttachment, onOpen: () -> Unit, o
     }
 }
 
-/** Reads a picked or shared file whole; the gateway takes attachments as base64 inside one frame. */
-internal fun readAttachment(context: Context, uri: Uri): LocalAttachment? {
+internal fun readAttachments(context: Context, uris: List<Uri>, existing: List<LocalAttachment> = emptyList()): List<LocalAttachment> {
+    var remaining = MAX_ATTACHMENT - existing.sumOf { it.bytes.size.toLong() }
+    var photos = existing.count { it.image }
+    return uris.mapNotNull { uri ->
+        val file = try {
+            val mime = context.contentResolver.getType(uri)
+            if (remaining <= 0 || (photos >= 10 && mime?.startsWith("image/") == true)) return@mapNotNull null
+            readAttachment(context, uri, mime, remaining)
+        } catch (_: Exception) { null } ?: return@mapNotNull null
+        remaining -= file.bytes.size
+        if (file.image) photos++
+        file
+    }
+}
+
+// A provider may omit the size or report a stale one.
+internal fun java.io.InputStream.readBounded(remaining: Long): ByteArray? {
+    if (remaining <= 0) return null
+    val input = source().buffer()
+    return if (input.request(remaining + 1)) null else input.readByteArray()
+}
+
+private fun readAttachment(context: Context, uri: Uri, mime: String?, remaining: Long): LocalAttachment? {
     val resolver = context.contentResolver
     var name = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
     var size = -1L
@@ -258,8 +292,7 @@ internal fun readAttachment(context: Context, uri: Uri): LocalAttachment? {
             if (!cursor.isNull(1)) size = cursor.getLong(1)
         }
     }
-    if (size > MAX_ATTACHMENT) return null
-    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-    if (bytes.size > MAX_ATTACHMENT) return null
-    return LocalAttachment(name, resolver.getType(uri), bytes)
+    if (size > remaining) return null
+    val bytes = resolver.openInputStream(uri)?.use { it.readBounded(remaining) } ?: return null
+    return LocalAttachment(name, mime, bytes)
 }

@@ -9,7 +9,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.hasScrollToIndexAction
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isEnabled
@@ -249,6 +249,24 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `repeated shares must fit one draft budget`() {
+        val picture = LocalAttachment("same.png", "image/png", ByteArray(1))
+        val existing = List(9) { picture }
+        assertThat((existing + picture).fitsDraft()).isTrue()
+        assertThat((existing + existing).fitsDraft()).isFalse()
+        val large = LocalAttachment("large.png", "image/png", ByteArray(3 * 1024 * 1024))
+        assertThat(List(9) { large }.fitsDraft()).isFalse()
+    }
+
+    @Test
+    fun `unknown size streams cannot exceed the remaining attachment budget`() {
+        val data = byteArrayOf(1, 2, 3)
+        assertThat(data.inputStream().readBounded(3)).isEqualTo(data)
+        assertThat(data.inputStream().readBounded(2)).isNull()
+        assertThat(data.inputStream().readBounded(0)).isNull()
+    }
+
+    @Test
     fun `a sent image stays a preview while waiting for the server`() {
         val chat = chat(null)
         val draft = ChatDraft()
@@ -279,7 +297,7 @@ class ChatScreenStateTest {
 
         compose.onNode(hasSetTextAction()).performTextInput("half a thought")
         compose.onAllNodesWithContentDescription(app.getString(R.string.composer_remove))[0].performClick()
-        compose.onNode(hasScrollToIndexAction()).performScrollToIndex(40)
+        compose.onNodeWithTag("transcript").performScrollToIndex(40)
         compose.onNodeWithContentDescription(app.getString(R.string.chat_scroll_down)).assertExists()
 
         compose.runOnIdle { onScreen = false }
