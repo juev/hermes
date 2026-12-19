@@ -62,6 +62,28 @@ class ObservationCommitTest {
         store.authority.withOwner(owner) { journal.clearAdmitted(profile.id, row.lineage, "s") }
         assertThat(journal.load(owner, row.lineage, "s")).isEmpty()
     }
+    @Test fun `large image records stay out of committed metadata while preserving every occurrence on reload`() = runBlocking {
+        fun image(index: Int) = ObservationFile(
+            "image-$index.png", "image/png",
+            java.util.Base64.getEncoder().encodeToString(ByteArray(300_000) { ((it * 31 + index * 17) and 0xff).toByte() }),
+            "image-user",
+        )
+        val repeated = image(2)
+        val files = listOf(image(0), image(1), repeated, image(3), image(4), image(5), repeated, image(6), image(7))
+        val first = row().copy(files = files)
+        val second = first.copy(revision = 2, items = first.items + ChatItem.User("later", "second revision", emptyList()))
+        val ticket = ticket()
+        journal.put(owner, ticket, first)
+        journal.put(owner, ticket, second)
+        val committed = fault.committedRows()
+        assertThat(committed).hasSize(1)
+        assertThat(committed.sumOf { entry -> entry.files.sumOf { it.base64.length } }).isLessThan(64 * 1024)
+        val replacement = LocalObservationStore(context, store.authority, fault.data)
+        val loaded = replacement.load(owner, first.lineage, first.session)
+        assertThat(loaded).hasSize(1)
+        assertThat(loaded.single().files.map { it.name }).isEqualTo(files.map { it.name })
+        assertThat(loaded.single().files.sumOf { it.base64.length }).isLessThan(64 * 1024)
+    }
     @Test fun `ordinary staged work is pending without a failure warning`() = runBlocking {
         val row = row(); journal.stage(owner, ticket(), row)
         assertThat(journal.hasUnsaved(profile.id, row.lineage, "s")).isTrue()

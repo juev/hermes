@@ -616,6 +616,26 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `nine pictures use one submission without retaining a second base64 batch`() = runBlocking<Unit> {
+        gateway.sessionAuthority = true
+        val chat = runningChat(fromComposer = true)
+        try {
+            val pictures = List(9) { LocalAttachment("$it.png", "image/png", ByteArray(300_000) { 1 }) }
+            assertThat(chat.send("caption", pictures, fromComposer = true)).isTrue()
+            withTimeout(15_000) { checkNotNull(chat.submitCompletion).join() }
+            val uploads = gateway.calls.filter { it.first == "image.attach_bytes" }
+            assertThat(uploads.map { it.second.string("filename") }).isEqualTo(pictures.map { it.name })
+            val sent = gateway.calls.filter { it.first == "prompt.submit" && it.second.string("text") == "caption" }.single()
+            assertThat((sent.second["attachments"] as kotlinx.serialization.json.JsonArray).size).isEqualTo(9)
+            val files = chat.state.value.observations.flatMap { it.files }
+            assertThat(files).hasSize(9)
+            assertThat(files.sumOf { it.base64.length }).isLessThan(64 * 1024)
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
     fun `canonical files belong only to their submission and an unknown receipt is never retried`() = runBlocking<Unit> {
         gateway.sessionAuthority = true
         gateway.busyMode = "interrupt"
