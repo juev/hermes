@@ -168,7 +168,7 @@ internal class OfflineRecovery(
     suspend fun follow(wakeups: Flow<Unit>, canRetry: () -> Boolean = { true }) = coroutineScope {
         launch {
             access.collectLatest { state ->
-                var pause = 500L
+                var pause = 350L
                 if (state == Access.OFFLINE) while (access.value == Access.OFFLINE) {
                     delay(pause)
                     if (canRecover() && canRetry()) recheck()
@@ -190,7 +190,7 @@ internal suspend fun <T> retrySidebarDns(
     load: suspend () -> T,
 ): T = coroutineScope {
     var warning: Job? = null
-    var pause = 500L
+    var pause = 350L
     try {
         var result = runCatching { load() }
         while (true) {
@@ -739,9 +739,9 @@ class MainViewModel internal constructor(
                 try {
                     val chat = connection.session.chatFor(owner)
                     val list = suspend { chat.list(limit = PAGE, archived = mode.archived, sources = mode.sources, excludeSources = mode.excludeSources) }
-                    val page = if (automatic) retrySidebarDns(wanted, warn = { error ->
+                    val page = if (automatic) retrySidebarDns(wanted, warn = {
                         container.lifetime.publish(owner) {
-                            if (wanted()) _sidebar.update { it.copy(loading = false, error = error.message ?: container.strings.get(R.string.error_connection_failed)) }
+                            if (wanted()) _sidebar.update { it.copy(loading = false, error = container.strings.get(R.string.error_connection_failed)) }
                         }
                     }, load = list) else list()
                     val chats = withReads(connection, chat, withPins(connection, chat, mode.keep(page.chats), mode, forgetGone = true, owner = owner), wanted, owner)

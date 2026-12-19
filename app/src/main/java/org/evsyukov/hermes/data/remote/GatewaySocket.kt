@@ -68,7 +68,8 @@ class GatewaySocket(
     private val http: HermesHttp,
     private val scope: CoroutineScope,
     private val strings: AppStrings,
-    private val firstPause: Long = 1_000L,
+    // Spread reconnects across clients but leave three retries inside the active warning window.
+    private val firstPause: Long = kotlin.random.Random.nextLong(300L, 351L),
     private val probeMillis: Long = 5_000L,
 ) : GatewayChannel {
     private val _state = MutableStateFlow(SocketState.DISCONNECTED)

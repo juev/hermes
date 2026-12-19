@@ -125,7 +125,7 @@ class FirstHistoryReconciliationTest {
         backend.release.countDown()
         backend.resumeRelease?.countDown()
         backend.secondRelease.countDown()
-        backend.ackRelease.countDown()
+        backend.ackRelease.complete(Unit)
         backend.attachRelease.countDown()
         journal?.release?.countDown()
         var closing: Throwable? = null
@@ -223,7 +223,7 @@ class FirstHistoryReconciliationTest {
         val files = if (attachment) listOf(LocalAttachment("note.txt", "text/plain", byteArrayOf(1))) else emptyList()
         current.send(if (attachment) "" else "more", files)
         withTimeout(10_000) { current.state.first { (it.items.lastOrNull() as? ChatItem.Assistant)?.let { a -> a.text == "done" && !a.streaming } == true } }
-        backend.ackRelease.countDown()
+        backend.ackRelease.complete(Unit)
         withTimeout(10_000) { submitted.receive() }
         assertThat(backend.completed.get()).isEqualTo(before + 1)
         if (!after && identical) {
@@ -709,7 +709,7 @@ internal class HistoryBackend : mockwebserver3.Dispatcher() {
     val release = CountDownLatch(1)
     val secondEntered = CountDownLatch(1)
     val secondRelease = CountDownLatch(1)
-    val ackRelease = CountDownLatch(1)
+    val ackRelease = java.util.concurrent.CompletableFuture<Unit>()
     val attachEntered = CountDownLatch(1)
     val attachRelease = CountDownLatch(1)
     @Volatile var holdAttach = false
@@ -842,7 +842,8 @@ internal class HistoryBackend : mockwebserver3.Dispatcher() {
                                 }
                             }.toString())
                         } else event(webSocket, "message.delta", "live1", """{"text":"partial"}""")
-                        if (ackLast) { check(ackRelease.await(10, TimeUnit.SECONDS)) { "ACK gate not released" }; reply(webSocket, id, ack) }
+                        // Hold only the ACK: the history load can still need an RPC on this same socket.
+                        if (ackLast) ackRelease.thenRun { reply(webSocket, id, ack) }
                     }
                     else -> reply(webSocket, id, "{}")
                 }

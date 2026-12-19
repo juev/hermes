@@ -493,11 +493,13 @@ class ConnectionChatTest {
         }.build()
         val chat = chatFor("s1", client = client)
         try {
-            val warned = withTimeout(8_000) { chat.state.first { it.error == "test resolver failure" && !it.loading } }
+            val warned = withTimeout(8_000) { chat.state.first { it.error != null && !it.loading } }
+            val offline = strings.get(org.evsyukov.hermes.R.string.error_connection_failed)
+            assertThat(warned.error).isEqualTo(offline)
             assertThat(warned.items.filterIsInstance<ChatItem.User>()).isEmpty()
             val afterGrace = attempts.get()
             withTimeout(8_000) { while (attempts.get() <= afterGrace) delay(10) }
-            assertThat(chat.state.value.error).isEqualTo("test resolver failure")
+            assertThat(chat.state.value.error).isEqualTo(offline)
             allowHistory.set(true)
             val recovered = withTimeout(12_000) { chat.state.first { it.error == null && it.items.any { item -> item is ChatItem.User } } }
             assertThat(recovered.items.filterIsInstance<ChatItem.User>().map { it.text }).contains("send the report")

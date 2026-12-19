@@ -56,6 +56,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -108,6 +109,7 @@ fun HermesApp(vm: MainViewModel) {
     }
 }
 
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 @Composable
 private fun MainScreen(vm: MainViewModel) {
     val container = vm.container
@@ -143,6 +145,9 @@ private fun MainScreen(vm: MainViewModel) {
         val signal = remember(vm, connection, lifecycle) {
             reconnectWarning(vm.access, connection.socket.state, lifecycle.currentStateFlow.map {
                 it.isAtLeast(Lifecycle.State.STARTED)
+            }, active = vm.chat.flatMapLatest { controller ->
+                controller?.state?.map { it.running || it.connecting || it.loading || it.prompt != null || it.items.isEmpty() }
+                    ?.distinctUntilChanged() ?: flowOf(true)
             })
         }
         signal.collectAsState(initial = false).value && !ready

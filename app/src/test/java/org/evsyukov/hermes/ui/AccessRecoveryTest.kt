@@ -14,6 +14,25 @@ import java.net.UnknownHostException
 @OptIn(ExperimentalCoroutinesApi::class)
 class AccessRecoveryTest {
     @Test
+    fun `two second outage without a network event recovers before either warning`() = runTest {
+        val access = MutableStateFlow(Access.OFFLINE)
+        val recovery = OfflineRecovery(access) {
+            if (testScheduler.currentTime >= 2_000) access.value = Access.OK
+        }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { recovery.follow(MutableSharedFlow()) }
+        val warnings = mutableListOf<Long>()
+        val page = retrySidebarDns({ true }, { warnings += testScheduler.currentTime }) {
+            if (testScheduler.currentTime < 2_000) throw UnknownHostException("DNS")
+            "chat list"
+        }
+        testScheduler.advanceTimeBy(1)
+        assertThat(page).isEqualTo("chat list")
+        assertThat(warnings).isEmpty()
+        assertThat(testScheduler.currentTime).isLessThan(3_000L)
+        assertThat(access.value).isEqualTo(Access.OK)
+    }
+
+    @Test
     fun `persistent sidebar DNS warns at three seconds and retries with capped backoff`() = runTest {
         var online = false
         val calls = mutableListOf<Long>()
@@ -31,10 +50,10 @@ class AccessRecoveryTest {
         testScheduler.advanceTimeBy(1)
         testScheduler.runCurrent()
         assertThat(warnings).containsExactly(3_000L)
-        testScheduler.advanceTimeBy(14_500)
+        testScheduler.advanceTimeBy(12_250)
         online = true
         assertThat(result.await()).isEqualTo("chat list")
-        assertThat(calls).containsExactly(0L, 500L, 1_500L, 3_500L, 7_500L, 12_500L, 17_500L).inOrder()
+        assertThat(calls).containsExactly(0L, 350L, 1_050L, 2_450L, 5_250L, 10_250L, 15_250L).inOrder()
         assertThat(warnings).containsExactly(3_000L)
     }
 
@@ -58,8 +77,8 @@ class AccessRecoveryTest {
         val checks = mutableListOf<Long>()
         val recovery = OfflineRecovery(access) { checks += testScheduler.currentTime }
         backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { recovery.follow(MutableSharedFlow()) }
-        testScheduler.advanceTimeBy(17_501)
-        assertThat(checks).containsExactly(500L, 1_500L, 3_500L, 7_500L, 12_500L, 17_500L).inOrder()
+        testScheduler.advanceTimeBy(15_251)
+        assertThat(checks).containsExactly(350L, 1_050L, 2_450L, 5_250L, 10_250L, 15_250L).inOrder()
     }
 
     @Test

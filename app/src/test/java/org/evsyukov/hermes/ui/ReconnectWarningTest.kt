@@ -16,6 +16,48 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReconnectWarningTest {
     @Test
+    fun `a restored transcript does not hide a failed initial socket upgrade`() = runTest {
+        val access = MutableStateFlow(Access.OK)
+        val socket = MutableStateFlow(SocketState.CONNECTING)
+        val active = MutableStateFlow(true)
+        val warnings = mutableListOf<Boolean>()
+        backgroundScope.launch { reconnectWarning(access, socket, active = active).collect { warnings += it } }
+        advanceTimeBy(500)
+        socket.value = SocketState.DISCONNECTED
+        active.value = false
+        advanceTimeBy(2_500)
+        runCurrent()
+        assertEquals(listOf(false, true), warnings)
+    }
+
+    @Test
+    fun `idle chat waits five minutes but an active turn needs a warning sooner`() = runTest {
+        val access = MutableStateFlow(Access.OK)
+        val socket = MutableStateFlow(SocketState.READY)
+        val active = MutableStateFlow(false)
+        val warnings = mutableListOf<Boolean>()
+        backgroundScope.launch { reconnectWarning(access, socket, active = active).collect { warnings += it } }
+        runCurrent()
+        socket.value = SocketState.DISCONNECTED
+        advanceTimeBy(299_999)
+        runCurrent()
+        assertEquals(listOf(false), warnings)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(listOf(false, true), warnings)
+        socket.value = SocketState.READY
+        runCurrent()
+        socket.value = SocketState.DISCONNECTED
+        advanceTimeBy(10_000)
+        runCurrent()
+        assertEquals(listOf(false, true, false), warnings)
+        active.value = true
+        advanceTimeBy(3_000)
+        runCurrent()
+        assertEquals(listOf(false, true, false, true), warnings)
+    }
+
+    @Test
     fun `a routine liveness probe blocks actions but does not start a warning`() = runTest {
         val access = MutableStateFlow(Access.OK)
         val socket = MutableStateFlow(SocketState.READY)
@@ -84,7 +126,7 @@ class ReconnectWarningTest {
         foreground.value = true
         socket.value = SocketState.CONNECTING
         runCurrent()
-        advanceTimeBy(2_999)
+        advanceTimeBy(5_999)
         runCurrent()
         assertEquals("the app gets its grace period on return", listOf(false), warnings)
         advanceTimeBy(1)

@@ -971,10 +971,12 @@ class ChatController(
         }
     }
 
-    private fun ChatState.withLoadError(automatic: Boolean, message: String?, resume: Boolean = false): ChatState = when {
-        !automatic -> copy(error = message)
-        resume -> copy(resumeError = message)
-        else -> copy(historyError = message)
+    private fun ChatState.withLoadError(automatic: Boolean, failure: Throwable?, resume: Boolean = false): ChatState {
+        if (!automatic) return copy(error = failure?.message)
+        val message = if (failure is UnknownHostException || failure?.cause is UnknownHostException) {
+            strings.get(R.string.error_connection_failed)
+        } else failure?.message
+        return if (resume) copy(resumeError = message) else copy(historyError = message)
     }
 
     /** Retry only background reads and the wait before a socket RPC, never the RPC itself. */
@@ -1050,7 +1052,7 @@ class ChatController(
                     (read.exceptionOrNull() as? CancellationException)?.let { throw it }
                     if (read.isFailure) publish(owner) { edit { state ->
                         val warned = if (origin.automaticLoad && historyScope == session.historyScope(owner, id)) {
-                            state.withLoadError(true, read.exceptionOrNull()?.message)
+                            state.withLoadError(true, read.exceptionOrNull())
                         } else state
                         if (warned.hasEarlier) warned.copy(earlierError = strings.get(R.string.chat_earlier_failed)) else warned
                     } }
@@ -1192,7 +1194,7 @@ class ChatController(
                     if (historyScope == session.historyScope(owner, id)) displayedReadAt(initial)?.let { tellRead(id, it, owner) }
                 } else {
                     publish(owner) { edit {
-                        it.withLoadError(origin.automaticLoad, read.exceptionOrNull()?.message).copy(loading = false,
+                        it.withLoadError(origin.automaticLoad, read.exceptionOrNull()).copy(loading = false,
                             earlierError = if (it.hasEarlier) strings.get(R.string.chat_earlier_failed) else null)
                     } }
                 }
@@ -1206,7 +1208,7 @@ class ChatController(
                 currentCoroutineContext().ensureActive()
                 if (e !is TimeoutCancellationException) throw e
             }
-            publish(owner) { edit { it.withLoadError(origin.automaticLoad, e.message, resume = true).copy(loading = false) } }
+            publish(owner) { edit { it.withLoadError(origin.automaticLoad, e, resume = true).copy(loading = false) } }
         }
     }
 
