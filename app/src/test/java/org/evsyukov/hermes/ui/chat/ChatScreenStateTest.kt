@@ -231,6 +231,20 @@ class ChatScreenStateTest {
     }
 
     @Test
+    fun `excess pictures are refused before publishing a local turn or staging bytes`() {
+        val chat = chat(null)
+        val pictures = List(11) { LocalAttachment("$it.jpg", "image/jpeg", byteArrayOf(1)) }
+        try {
+            assertThat(chat.send("caption", pictures, fromComposer = true)).isFalse()
+            assertThat(chat.state.value.error).isNotEmpty()
+            assertThat(chat.state.value.observations).isEmpty()
+            assertThat(gateway.count("image.attach_bytes")).isEqualTo(0)
+        } finally {
+            chat.close()
+        }
+    }
+
+    @Test
     fun `a sent image stays a preview while waiting for the server`() {
         val chat = chat(null)
         val draft = ChatDraft()
