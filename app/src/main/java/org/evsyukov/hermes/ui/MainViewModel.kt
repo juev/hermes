@@ -168,7 +168,7 @@ internal class OfflineRecovery(
     suspend fun follow(wakeups: Flow<Unit>, canRetry: () -> Boolean = { true }) = coroutineScope {
         launch {
             access.collectLatest { state ->
-                var pause = 500L
+                var pause = 350L
                 if (state == Access.OFFLINE) while (access.value == Access.OFFLINE) {
                     delay(pause)
                     if (canRecover() && canRetry()) recheck()
@@ -190,7 +190,7 @@ internal suspend fun <T> retrySidebarDns(
     load: suspend () -> T,
 ): T = coroutineScope {
     var warning: Job? = null
-    var pause = 500L
+    var pause = 350L
     try {
         var result = runCatching { load() }
         while (true) {

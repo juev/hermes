@@ -26,6 +26,7 @@ internal fun reconnectWarning(
     access: Flow<Access>,
     socket: Flow<SocketState>,
     foreground: Flow<Boolean> = flowOf(true),
+    active: Flow<Boolean> = flowOf(true),
 ): Flow<Boolean> =
     combine(access, socket, foreground) { accessState, socketState, visible ->
         when {
