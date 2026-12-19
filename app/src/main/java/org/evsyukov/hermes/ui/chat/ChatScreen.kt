@@ -407,13 +407,14 @@ fun ChatScreen(
     }
 
     // A share fills the field of the empty new chat and offers quick actions until a message goes.
+    val shareSkipped = stringResource(R.string.share_skipped)
     LaunchedEffect(controller, shared) {
         val current = controller.state.value
         if (shared == null || current.storedId != null || current.items.isNotEmpty()) return@LaunchedEffect
         draft.text = listOf(draft.text.trim(), shared.text).filter { it.isNotEmpty() }.joinToString("\n")
         val combined = draft.attachments + shared.attachments
         if (combined.fitsDraft()) draft.attachments = combined
-        else localError = context.getString(R.string.share_skipped)
+        else localError = shareSkipped
         draft.fromShare = true
         onSharedTaken()
     }
