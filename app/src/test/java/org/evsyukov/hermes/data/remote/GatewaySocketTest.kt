@@ -91,6 +91,26 @@ class GatewaySocketTest {
 
     private fun upgrade() = MockResponse.Builder().webSocketUpgrade(gateway).build()
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `default socket retries after a two second outage before the banner deadline`() {
+        val clock = TestCoroutineScheduler()
+        val strings = AppStrings(ApplicationProvider.getApplicationContext<Application>().resources)
+        val attempts = mutableListOf<Long>()
+        val http = HermesHttp(server.url("/"), OkHttpClient(), tokens = {
+            attempts += clock.currentTime
+            throw java.net.UnknownHostException("DNS")
+        }, saveTokens = {}, strings = strings)
+        val client = GatewaySocket(http, CoroutineScope(scope.coroutineContext + StandardTestDispatcher(clock)), strings)
+        socket = client
+        client.start()
+        clock.advanceTimeBy(3_000)
+        assertThat(attempts.first()).isEqualTo(0L)
+        assertThat(attempts.last()).isAtLeast(2_000L)
+        client.stop()
+        clock.runCurrent()
+    }
+
     @Test
     fun `foreground replaces stalled setup and the new socket serves calls`() = runBlocking<Unit> {
         server.enqueue(upgrade())
