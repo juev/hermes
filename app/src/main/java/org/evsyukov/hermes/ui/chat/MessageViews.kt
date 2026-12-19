@@ -12,6 +12,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -123,8 +126,9 @@ fun UserBubble(item: ChatItem.User, last: Boolean, actions: MessageActions, file
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(start = 48.dp, end = 16.dp, top = 8.dp, bottom = 8.dp), horizontalAlignment = Alignment.End) {
         if (item.attachments.isNotEmpty()) {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                item.attachments.forEachIndexed { index, attachment ->
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(item.attachments.size) { index ->
+                    val attachment = item.attachments[index]
                     val local = files.getOrNull(index)
                     key(attachment.path, index, local) { AttachmentThumb(attachment, actions, local) }
                 }
@@ -259,18 +263,26 @@ fun CommandCard(item: ChatItem.Command) {
 private fun AttachmentThumb(attachment: Attachment, actions: MessageActions, local: ObservationFile?) {
     val colors = ChatTheme.colors
     if (attachment.image && local != null && local.name == attachment.name && local.mime?.startsWith("image/") == true) {
-        val image by produceState<LocalAttachment?>(null, local) {
-            value = withContext(Dispatchers.Default) {
-                try {
-                    LocalAttachment(local.name, local.mime, Base64.getDecoder().decode(local.base64))
-                } catch (_: IllegalArgumentException) {
-                    null
-                }
+        val scope = rememberCoroutineScope()
+        val model by produceState<Any?>(local.image?.model, local) {
+            if (value == null && !local.external) value = withContext(Dispatchers.Default) {
+                try { Base64.getDecoder().decode(local.base64) } catch (_: IllegalArgumentException) { null }
             }
         }
         AsyncImage(
-            image?.bytes, attachment.name, contentScale = ContentScale.Crop,
-            modifier = Modifier.size(96.dp).clip(RoundedCornerShape(14.dp)).clickable(enabled = image != null) { image?.let(actions.openLocal) },
+            model, attachment.name, contentScale = ContentScale.Crop,
+            modifier = Modifier.size(96.dp).clip(RoundedCornerShape(14.dp)).clickable(enabled = model != null) {
+                scope.launch {
+                    val bytes = when (val data = model) {
+                        is ByteArray -> data
+                        is File -> withContext(Dispatchers.IO) {
+                            try { data.readBytes() } catch (_: java.io.IOException) { null }
+                        }
+                        else -> null
+                    }
+                    if (bytes != null) actions.openLocal(LocalAttachment(local.name, local.mime, bytes))
+                }
+            },
         )
         return
     }

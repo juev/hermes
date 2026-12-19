@@ -27,6 +27,7 @@
     <string name="notify_waiting_text">Open the chat to answer</string>
     <string name="chat_describe_image">What is in this image?</string>
     <string name="chat_look_files">Take a look at the files</string>
+    <string name="error_too_many_images">Send up to 10 images at a time. Remove extra images and try again.</string>
     <string name="error_picture_wait_start">Photo not sent. Try again when earlier replies start. If it stays blocked, use a new chat.</string>
     <string name="error_picture_unclaimed">The server had not picked up a previous image. It was detached to keep it out of this message.</string>
     <string name="error_picture_unconfirmed">Image upload unconfirmed. Start a new chat to avoid sending the image with another message.</string>
@@ -236,14 +237,14 @@
     <string name="chat_switch">Switch</string>
     <string name="chat_edit_title">Edit message</string>
     <string name="chat_empty_title">How can I help?</string>
-    <string name="composer_file_too_big">Files over 25 MB are not attached</string>
+    <string name="composer_file_too_big">Some files could not be attached. Limit: 10 images and 25 MB total.</string>
     <string name="share_summarize">Summarize</string>
     <string name="share_summarize_prompt">Summarize this.</string>
     <string name="share_related">Find related</string>
     <string name="share_related_prompt">Find what relates to this in my notes, chats and connected services.</string>
     <string name="share_task">Create a task</string>
     <string name="share_task_prompt">Create a task from this in the service that fits best among those connected, and give me the link.</string>
-    <string name="share_skipped">Some files were not attached: they are over 25 MB or cannot be read</string>
+    <string name="share_skipped">Some files could not be attached. Limit: 10 images and 25 MB total.</string>
     <string name="draft_limit_reached">No room for another draft: %1$d chats already hold unsent text or files. Open one of them, send or clear its draft, and try again</string>
     <string name="draft_new_chat_pending">The first message of this chat is still being sent. New chat will open once the server has started it; your text stays here</string>
     <string name="composer_hint">Ask Hermes</string>

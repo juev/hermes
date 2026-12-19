@@ -1981,6 +1981,10 @@ class ChatController(
         val hasPhoto = attachments.any { it.image }
         withRoot(publicAction = "send") { origin ->
             if (text.isBlank() && attachments.isEmpty()) return@withRoot
+            if (attachments.count { it.image } > 10) {
+                edit { it.copy(error = strings.get(R.string.error_too_many_images)) }
+                return@withRoot
+            }
             if (!canonicalGateway && hasPhoto) {
                 val admission = liveId?.let { session.legacyAdmission(origin.owner, it) }
                 val submitting = lastSubmission?.let { it.first == origin.owner && !it.second.isCompleted } == true
@@ -1999,7 +2003,10 @@ class ChatController(
             if (!standalone) edit { it.copy(items = it.items + localUser, running = true, error = null) }
             observationBook.active?.let { id -> observationWrites[id]?.let { if (!session.observations.valid(it.ticket, _state.value.storedId.orEmpty())) observationBook.sealActive() } }
             val observationId = observationBook.begin(origin.owner.profileId, session.observationServer, _state.value.storedId.orEmpty(), origin.owner.generation, localUser,
-                attachments.map { ObservationFile(it.name, it.mime, Base64.getEncoder().encodeToString(it.bytes), key) },
+                attachments.map {
+                    if (it.image) ObservationFile(it.name, it.mime, "", key, external = true, image = ObservationImage(it.bytes))
+                    else ObservationFile(it.name, it.mime, Base64.getEncoder().encodeToString(it.bytes), key)
+                },
                 if (standalone) correctionPoint(current.items) else null)
             observationWrites.getOrPut(observationId) { ObservationWrite(origin.owner, checkNotNull(origin.observationTicket)) }
             stageObservations()
@@ -2509,7 +2516,10 @@ class ChatController(
         val sendId = sends.begin()
         val again = lastUser.rewritten(replacement, "local$localNamespace:${keys.incrementAndGet()}").copy(rowId = null, delivery = Delivery.SENDING, time = nowSeconds())
         val text = again.sent
-        val oldFiles = observationBook.snapshot().flatMap { it.files }.filter { it.userKey == lastUser.key }.map { it.copy(userKey = again.key) }
+        val oldFiles = observationBook.snapshot().filter { row ->
+            val writer = observationWrites[row.id]
+            writer != null && writer.owner == origin.owner && session.observations.valid(writer.ticket, row.session)
+        }.flatMap { it.files }.filter { it.userKey == lastUser.key }.map { it.copy(userKey = again.key) }
         observationBook.active?.let { id -> observationWrites[id]?.let { if (!session.observations.valid(it.ticket, _state.value.storedId.orEmpty())) observationBook.sealActive() } }
             val observationId = observationBook.begin(origin.owner.profileId, session.observationServer, _state.value.storedId.orEmpty(), origin.owner.generation, again, oldFiles)
         observationWrites[observationId] = ObservationWrite(origin.owner, checkNotNull(origin.observationTicket))

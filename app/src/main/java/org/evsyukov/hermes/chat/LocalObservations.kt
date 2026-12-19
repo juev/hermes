@@ -8,7 +8,14 @@ import java.util.UUID
 @Serializable
 data class ReceiptOrigin(val profile: String, val generation: Long, val live: String, val transport: Long, val remoteProfile: String?)
 @Serializable
-data class ObservationFile(val name: String, val mime: String?, val base64: String, val userKey: String = "")
+data class ObservationFile(
+    val name: String, val mime: String?, val base64: String, val userKey: String = "",
+    val external: Boolean = false,
+    @kotlinx.serialization.Transient val image: ObservationImage? = null,
+)
+
+/** Shared by successive revisions, so a committed photo no longer pins the picker buffer. */
+class ObservationImage(@Volatile var model: Any)
 @Serializable
 data class ObservedFrame(val origin: ReceiptOrigin, val type: String, val payload: JsonObject)
 @Serializable

@@ -522,6 +522,7 @@ internal class LiveGateway : GatewayChannel {
 
     @Volatile var beforeUpload: (suspend () -> Unit)? = null
     @Volatile var uploadFailure: IOException? = null
+    @Volatile var uploadPath: (JsonObject) -> String = { "uploads/test.png" }
     @Volatile var beforePrompt: (suspend (JsonObject) -> Unit)? = null
 
     /** The answer of the reviewed command path; null answers an empty object. */
@@ -542,7 +543,7 @@ internal class LiveGateway : GatewayChannel {
             "config.get" -> buildJsonObject { put("value", busyMode) }
             "subagent.list" -> subagentList?.invoke() ?: JsonObject(emptyMap())
             "session.redirect", "session.steer" -> correction
-            "image.attach_bytes" -> buildJsonObject { put("path", "uploads/test.png"); put("mime", "image/png") }
+            "image.attach_bytes" -> buildJsonObject { put("path", uploadPath(params)); put("mime", "image/png") }
             "prompt.submit" -> receipt
             "slash.exec" -> {
                 slashError?.let { throw it }
