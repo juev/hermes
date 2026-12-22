@@ -16,11 +16,15 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache@v6
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-${{ hashFiles('gradle/libs.versions.toml', 'app/build.gradle.kts') }}
       - name: Run only the rotation regression class
         run: |
           git rev-parse HEAD
           mkdir -p "$RUNNER_TEMP/refresh-red"
-          printf '%s\n' 'allprojects { tasks.withType(Test).configureEach { testLogging { events "started", "passed", "failed", "skipped"; exceptionFormat = "full" } } }' > "$RUNNER_TEMP/refresh-red.init.gradle"
+          printf '%s\n' 'allprojects { tasks.withType(Test).configureEach { systemProperty "robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2"; testLogging { events "started", "passed", "failed", "skipped"; exceptionFormat = "full" } } }' > "$RUNNER_TEMP/refresh-red.init.gradle"
           ./gradlew --console=plain --init-script "$RUNNER_TEMP/refresh-red.init.gradle" :app:testDebugUnitTest --tests '*ReviewHttpLifetimeTest' --tests '*LocalActionLifetimeTest.a late refresh*' --tests '*LocalActionLifetimeTest.an old rejection*' > >(tee "$RUNNER_TEMP/refresh-red/gradle.log") 2>&1 &
           gradle=$!
           quiet=0
