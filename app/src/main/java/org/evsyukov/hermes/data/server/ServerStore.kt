@@ -43,7 +43,7 @@ data class ServerState(
     val active: ServerProfile? get() = servers.firstOrNull { it.id == activeId } ?: servers.firstOrNull()
 }
 
-class ServerStore(private val context: Context, private val cipher: TokenCipher, scope: CoroutineScope, observationData: DataStore<Preferences>? = null, serverData: DataStore<Preferences>? = null) {
+class ServerStore(private val context: Context, private val cipher: TokenCipher, internal val scope: CoroutineScope, observationData: DataStore<Preferences>? = null, serverData: DataStore<Preferences>? = null) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     /** The actual backing store; the authority registry is keyed by this identity, not by a tag. */

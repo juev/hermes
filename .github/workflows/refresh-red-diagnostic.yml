@@ -1,4 +1,4 @@
-name: Refresh RED diagnostic
+name: Refresh regression diagnostic
 on: pull_request
 permissions:
   contents: read
@@ -10,7 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 92c18dfd89dc39b7cf4c560da550dffc1000ada3
+          ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -21,7 +21,7 @@ jobs:
           git rev-parse HEAD
           mkdir -p "$RUNNER_TEMP/refresh-red"
           printf '%s\n' 'allprojects { tasks.withType(Test).configureEach { testLogging { events "started", "passed", "failed", "skipped"; exceptionFormat = "full" } } }' > "$RUNNER_TEMP/refresh-red.init.gradle"
-          ./gradlew --console=plain --init-script "$RUNNER_TEMP/refresh-red.init.gradle" :app:testDebugUnitTest --tests '*ReviewHttpLifetimeTest' > >(tee "$RUNNER_TEMP/refresh-red/gradle.log") 2>&1 &
+          ./gradlew --console=plain --init-script "$RUNNER_TEMP/refresh-red.init.gradle" :app:testDebugUnitTest --tests '*ReviewHttpLifetimeTest' --tests '*LocalActionLifetimeTest.a late refresh*' --tests '*LocalActionLifetimeTest.an old rejection*' > >(tee "$RUNNER_TEMP/refresh-red/gradle.log") 2>&1 &
           gradle=$!
           quiet=0
           prior=0
