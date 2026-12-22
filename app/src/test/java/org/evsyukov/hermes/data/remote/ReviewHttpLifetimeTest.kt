@@ -100,6 +100,33 @@ class ReviewHttpLifetimeTest {
         } finally { release.countDown(); first.cancelAndJoin() }
     }
 
+    @Test fun `cancelling the caller after rotation preserves the successor`() = runBlocking<Unit> {
+        val (store, session) = session()
+        val other = ServerSession(session.profile, client, store, AppStrings(app.resources))
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.url.encodedPath == "/auth/native/refresh" && refreshes.incrementAndGet() == 1 -> {
+                    received.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    MockResponse.Builder().body("""{"access_token":"fresh","refresh_token":"successor","expires_at":4102444800}""").build()
+                }
+                request.headers["Authorization"] == "Bearer fresh" -> MockResponse.Builder().body("{}").build()
+                else -> MockResponse.Builder().code(401).body("unauthorized").build()
+            }
+        }
+        val first = scope.async { session.http.accessToken(force = true) }
+        try {
+            assertThat(received.await(10, TimeUnit.SECONDS)).isTrue()
+            first.cancel()
+            release.countDown()
+            withTimeout(10_000) { first.join() }
+            assertThat(first.isCancelled).isTrue()
+            assertThat(store.load().tokens[session.profile.id]?.refreshToken).isEqualTo("successor")
+            assertThat(other.http.getJson("api/test").toString()).isEqualTo("{}")
+            assertThat(refreshes.get()).isEqualTo(1)
+        } finally { release.countDown(); first.cancelAndJoin() }
+    }
+
     @Test fun `revocation before refresh does not retry anonymously`() = runBlocking<Unit> {
         val reads = AtomicInteger()
         val http = HermesHttp(server.url("/"), client, tokens = {
