@@ -1,5 +1,9 @@
 package org.evsyukov.hermes.data.remote
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
@@ -21,7 +25,9 @@ import org.evsyukov.hermes.data.auth.Tokens
 import org.evsyukov.hermes.data.server.NativeResult
 import org.evsyukov.hermes.data.server.ProfileLifetime
 import org.evsyukov.hermes.data.server.WorkOwner
+import org.evsyukov.hermes.data.server.oneShot
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /** The server answered with an error; [status] is the HTTP code and [detail] its message. */
 class HermesException(val status: Int, val detail: String, val error: String? = null) : IOException("HTTP $status: $detail")
@@ -65,6 +71,7 @@ class HermesHttp(
     private val credentialsAt: ((Long) -> Tokens?)? = null,
     /** Whether a generation is still the current authority; a stale chain sends nothing. */
     private val holdsAt: ((Long) -> Boolean)? = null,
+    private val refreshScope: CoroutineScope? = null,
 
 ) {
     fun owner(): WorkOwner? = lifetime?.owner(profileId)
@@ -83,7 +90,11 @@ class HermesHttp(
 
     suspend fun accessToken(owner: WorkOwner, force: Boolean = false): String? {
         if (!holds(owner)) throw SignInRequiredException("Retired request origin")
-        return accessToken(force, owner.generation)
+        val token = accessToken(force, owner.generation)
+        if (token == null && lifetime?.revoked(owner) == true) {
+            throw SignInRequiredException(strings.get(R.string.error_session_expired))
+        }
+        return token
     }
 
     private val localRefreshLock = Mutex()
@@ -97,12 +108,16 @@ class HermesHttp(
     private suspend fun accessToken(force: Boolean, at: Long): String? {
         val current = credentials(at) ?: return null
         if (!force && (current.expiresAt == 0L || now() < current.expiresAt - SKEW_SECONDS)) return current.accessToken
-        return refreshLock(at).withLock {
+        val caller = currentCoroutineContext()
+        suspend fun rotate(): String? = refreshLock(at).withLock {
+            caller.ensureActive()
             // Another request may have refreshed while this one waited.
-            val latest = credentials(at) ?: return@withLock null
+            val latest = credentials(at) ?: throw SignInRequiredException(strings.get(R.string.error_session_expired))
             if (latest.accessToken != current.accessToken && now() < latest.expiresAt - SKEW_SECONDS) return@withLock latest.accessToken
             refresh(latest, at).accessToken
         }
+        // A timed-out caller can stop waiting, but must not discard an accepted rotation.
+        return if (refreshScope == null) rotate() else refreshScope.async { rotate() }.await()
     }
 
     /**
@@ -150,8 +165,10 @@ class HermesHttp(
             throw SignInRequiredException(strings.get(R.string.error_session_expired))
         }
         val body = JsonObject(mapOf("refresh_token" to JsonPrimitive(current.refreshToken), "provider" to JsonPrimitive(current.provider)))
-        val request = Request.Builder().url(endpoint("auth/native/refresh").build()).post(body.toBody()).build()
-        return onceClient.newCall(request).await(bufferBody = true) { enqueue -> publishWork(lifetime?.let { WorkOwner(profileId, at) }) { enqueue(); true } == true }.consume { response ->
+        val request = Request.Builder().url(endpoint("auth/native/refresh").build()).post(body.toBody().oneShot()).build()
+        val call = onceClient.newCall(request)
+        call.timeout().timeout(120, TimeUnit.SECONDS)
+        return call.await(bufferBody = true) { enqueue -> publishWork(lifetime?.let { WorkOwner(profileId, at) }) { enqueue(); true } == true }.consume { response ->
             when {
                 response.isSuccessful -> {
                     val fresh = parseTokens(response.body.string(), current)

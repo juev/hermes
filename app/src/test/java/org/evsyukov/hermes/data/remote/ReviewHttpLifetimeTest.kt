@@ -100,6 +100,83 @@ class ReviewHttpLifetimeTest {
         } finally { release.countDown(); first.cancelAndJoin() }
     }
 
+    @Test fun `cancelling the caller after rotation preserves the successor`() = runBlocking<Unit> {
+        val (store, session) = session()
+        assertThat(store.setTokens(session.profile.id, Tokens("access", "refresh", 1, "native")))
+            .isInstanceOf(NativeResult.Applied::class.java)
+        val other = ServerSession(session.profile, client, store, AppStrings(app.resources))
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when {
+                request.url.encodedPath == "/auth/native/refresh" && refreshes.incrementAndGet() == 1 -> {
+                    received.countDown()
+                    check(release.await(10, TimeUnit.SECONDS))
+                    MockResponse.Builder().body("""{"access_token":"fresh","refresh_token":"successor","expires_at":4102444800}""").build()
+                }
+                request.headers["Authorization"] == "Bearer fresh" -> MockResponse.Builder().body("{}").build()
+                else -> MockResponse.Builder().code(401).body("unauthorized").build()
+            }
+        }
+        val first = scope.async { session.http.accessToken(force = true) }
+        try {
+            assertThat(received.await(10, TimeUnit.SECONDS)).isTrue()
+            first.cancel()
+            withTimeout(5_000) { first.join() }
+            assertThat(first.isCancelled).isTrue()
+            release.countDown()
+            val followup = runCatching { withTimeout(5_000) { other.http.getJson("api/test") } }
+            assertThat(store.load().tokens[session.profile.id]?.refreshToken).isEqualTo("successor")
+            assertThat(followup.getOrThrow().toString()).isEqualTo("{}")
+            assertThat(refreshes.get()).isEqualTo(1)
+        } finally { release.countDown(); first.cancelAndJoin() }
+    }
+
+    @Test fun `retry-after zero does not replay a rotating refresh`() = runBlocking<Unit> {
+        val (store, session) = session()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (refreshes.incrementAndGet() == 1) {
+                    MockResponse.Builder().code(503).addHeader("Retry-After", "0").body("unavailable").build()
+                } else MockResponse.Builder().code(401).body("expired").build()
+        }
+        val error = runCatching { session.http.accessToken(force = true) }.exceptionOrNull()
+        assertThat(error).isInstanceOf(HermesException::class.java)
+        assertThat((error as HermesException).status).isEqualTo(503)
+        assertThat(store.load().tokens[session.profile.id]?.refreshToken).isEqualTo("refresh")
+        assertThat(refreshes.get()).isEqualTo(1)
+    }
+
+    @Test fun `a waiting refresh cannot downgrade to anonymous after rejection`() = runBlocking<Unit> {
+        var current: Tokens? = Tokens("access", "refresh", 1)
+        val waiting = CompletableDeferred<Unit>()
+        val reads = AtomicInteger()
+        val http = HermesHttp(
+            base = server.url("/"), client = client,
+            tokens = {
+                if (reads.incrementAndGet() == 3) waiting.complete(Unit)
+                current
+            },
+            saveTokens = { current = it }, strings = AppStrings(app.resources), refreshScope = scope,
+        )
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                refreshes.incrementAndGet()
+                received.countDown()
+                check(release.await(10, TimeUnit.SECONDS))
+                return MockResponse.Builder().code(401).body("expired").build()
+            }
+        }
+        val first = scope.async { http.accessToken() }
+        try {
+            assertThat(received.await(10, TimeUnit.SECONDS)).isTrue()
+            first.cancelAndJoin()
+            val second = async(start = CoroutineStart.UNDISPATCHED) { runCatching { http.accessToken() } }
+            withTimeout(5_000) { waiting.await() }
+            release.countDown()
+            assertThat(withTimeout(5_000) { second.await() }.exceptionOrNull()).isInstanceOf(SignInRequiredException::class.java)
+            assertThat(refreshes.get()).isEqualTo(1)
+        } finally { release.countDown(); first.cancelAndJoin() }
+    }
+
     @Test fun `revocation before refresh does not retry anonymously`() = runBlocking<Unit> {
         val reads = AtomicInteger()
         val http = HermesHttp(server.url("/"), client, tokens = {
