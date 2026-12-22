@@ -25,6 +25,7 @@ import org.evsyukov.hermes.data.auth.Tokens
 import org.evsyukov.hermes.data.server.NativeResult
 import org.evsyukov.hermes.data.server.ProfileLifetime
 import org.evsyukov.hermes.data.server.WorkOwner
+import org.evsyukov.hermes.data.server.oneShot
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -89,7 +90,11 @@ class HermesHttp(
 
     suspend fun accessToken(owner: WorkOwner, force: Boolean = false): String? {
         if (!holds(owner)) throw SignInRequiredException("Retired request origin")
-        return accessToken(force, owner.generation)
+        val token = accessToken(force, owner.generation)
+        if (token == null && lifetime?.revoked(owner) == true) {
+            throw SignInRequiredException(strings.get(R.string.error_session_expired))
+        }
+        return token
     }
 
     private val localRefreshLock = Mutex()
@@ -107,7 +112,7 @@ class HermesHttp(
         suspend fun rotate(): String? = refreshLock(at).withLock {
             caller.ensureActive()
             // Another request may have refreshed while this one waited.
-            val latest = credentials(at) ?: return@withLock null
+            val latest = credentials(at) ?: throw SignInRequiredException(strings.get(R.string.error_session_expired))
             if (latest.accessToken != current.accessToken && now() < latest.expiresAt - SKEW_SECONDS) return@withLock latest.accessToken
             refresh(latest, at).accessToken
         }
@@ -160,7 +165,7 @@ class HermesHttp(
             throw SignInRequiredException(strings.get(R.string.error_session_expired))
         }
         val body = JsonObject(mapOf("refresh_token" to JsonPrimitive(current.refreshToken), "provider" to JsonPrimitive(current.provider)))
-        val request = Request.Builder().url(endpoint("auth/native/refresh").build()).post(body.toBody()).build()
+        val request = Request.Builder().url(endpoint("auth/native/refresh").build()).post(body.toBody().oneShot()).build()
         val call = onceClient.newCall(request)
         call.timeout().timeout(120, TimeUnit.SECONDS)
         return call.await(bufferBody = true) { enqueue -> publishWork(lifetime?.let { WorkOwner(profileId, at) }) { enqueue(); true } == true }.consume { response ->

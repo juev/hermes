@@ -75,15 +75,7 @@ internal suspend fun OkHttpClient.awaitTokenExchange(request: Request, admit: ((
             chain.proceed(chain.request())
         }
         .build()
-    val delegate = checkNotNull(request.body)
-    val body = object : RequestBody() {
-        override fun contentType() = delegate.contentType()
-        override fun contentLength() = delegate.contentLength()
-        override fun writeTo(sink: BufferedSink) = delegate.writeTo(sink)
-        // This also blocks OkHttp's remaining body-bearing follow-ups, such as HTTP 503 Retry-After: 0.
-        override fun isOneShot() = true
-    }
-    val exchange = request.newBuilder().post(body).build()
+    val exchange = request.newBuilder().post(checkNotNull(request.body).oneShot()).build()
     val delays = longArrayOf(500, 1_000, 2_000, 2_500).iterator()
     while (true) {
         try {
@@ -94,6 +86,14 @@ internal suspend fun OkHttpClient.awaitTokenExchange(request: Request, admit: ((
             delay(delays.nextLong())
         }
     }
+}
+
+internal fun RequestBody.oneShot(): RequestBody = object : RequestBody() {
+    override fun contentType() = this@oneShot.contentType()
+    override fun contentLength() = this@oneShot.contentLength()
+    override fun writeTo(sink: BufferedSink) = this@oneShot.writeTo(sink)
+    // This also blocks body-bearing follow-ups such as HTTP 503 Retry-After: 0.
+    override fun isOneShot() = true
 }
 
 private fun Request.dnsOperation(): String {
