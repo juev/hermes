@@ -1,0 +1,46 @@
+name: Refresh RED diagnostic
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  regression:
+    if: github.head_ref == 'hermes/refresh-cancellation'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 92c18dfd89dc39b7cf4c560da550dffc1000ada3
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Run only the rotation regression class
+        run: |
+          git rev-parse HEAD
+          mkdir -p "$RUNNER_TEMP/refresh-red"
+          printf '%s\n' 'allprojects { tasks.withType(Test).configureEach { testLogging { events "started", "passed", "failed", "skipped"; exceptionFormat = "full" } } }' > "$RUNNER_TEMP/refresh-red.init.gradle"
+          ./gradlew --console=plain --init-script "$RUNNER_TEMP/refresh-red.init.gradle" :app:testDebugUnitTest --tests '*ReviewHttpLifetimeTest' > >(tee "$RUNNER_TEMP/refresh-red/gradle.log") 2>&1 &
+          gradle=$!
+          quiet=0
+          prior=0
+          while kill -0 "$gradle" 2>/dev/null; do
+            sleep 20
+            size=$(wc -c < "$RUNNER_TEMP/refresh-red/gradle.log")
+            if [ "$size" -eq "$prior" ]; then quiet=$((quiet+20)); else quiet=0; prior=$size; fi
+            if [ "$quiet" -ge 100 ]; then
+              for pid in $(jcmd -l | awk '/GradleWorkerMain/ {print $1}'); do
+                timeout 15s jcmd "$pid" Thread.print -l > "$RUNNER_TEMP/refresh-red/stacks-$pid-$quiet.txt" || true
+              done
+            fi
+            if [ "$quiet" -ge 140 ]; then kill "$gradle" || true; exit 124; fi
+          done
+          wait "$gradle"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: refresh-red-evidence
+          path: |
+            ${{ runner.temp }}/refresh-red/
+            app/build/test-results/testDebugUnitTest/*.xml
