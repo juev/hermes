@@ -102,6 +102,8 @@ class ReviewHttpLifetimeTest {
 
     @Test fun `cancelling the caller after rotation preserves the successor`() = runBlocking<Unit> {
         val (store, session) = session()
+        assertThat(store.setTokens(session.profile.id, Tokens("access", "refresh", 1, "native")))
+            .isInstanceOf(NativeResult.Applied::class.java)
         val other = ServerSession(session.profile, client, store, AppStrings(app.resources))
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse = when {
@@ -118,11 +120,12 @@ class ReviewHttpLifetimeTest {
         try {
             assertThat(received.await(10, TimeUnit.SECONDS)).isTrue()
             first.cancel()
-            release.countDown()
-            withTimeout(10_000) { first.join() }
+            withTimeout(5_000) { first.join() }
             assertThat(first.isCancelled).isTrue()
+            release.countDown()
+            val followup = runCatching { withTimeout(5_000) { other.http.getJson("api/test") } }
             assertThat(store.load().tokens[session.profile.id]?.refreshToken).isEqualTo("successor")
-            assertThat(other.http.getJson("api/test").toString()).isEqualTo("{}")
+            assertThat(followup.getOrThrow().toString()).isEqualTo("{}")
             assertThat(refreshes.get()).isEqualTo(1)
         } finally { release.countDown(); first.cancelAndJoin() }
     }
