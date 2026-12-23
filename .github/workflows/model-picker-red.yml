@@ -1,4 +1,4 @@
-name: Model picker RED diagnostic
+name: Model picker focused diagnostic
 on: push
 permissions:
   contents: read
@@ -9,7 +9,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: 43cc5d6d919e61577584ef773ee16c053c281652
+          ref: ff19ad61b747c6cd68a3cf86a7610892550fe126
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -23,11 +23,11 @@ jobs:
         run: |
           set -o pipefail
           git rev-parse HEAD
-          timeout 12m ./gradlew --no-daemon --console=plain --no-build-cache :app:testDebugUnitTest --tests '*ModelFilterTest' --tests '*ModelPolicyTest' 2>&1 | tee model-picker-red.log
+          timeout 12m ./gradlew --no-daemon --console=plain --no-build-cache :app:testDebugUnitTest --tests '*ModelFilterTest' --tests '*ModelPolicyTest' 2>&1 | tee model-picker-focused.log
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: red-evidence
+          name: picker-evidence
           path: |
-            model-picker-red.log
+            model-picker-focused.log
             app/build/test-results/testDebugUnitTest/TEST-*.xml
