@@ -3,6 +3,7 @@ package org.evsyukov.hermes.ui.admin
 import android.app.Application
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -143,6 +144,25 @@ class ModelPolicyTest {
         assertThat(mock.setBodies().last()).contains("\"confirm_expensive_model\":true")
     }
 
+    @Test
+    fun `refresh discovers a new provider and its group starts collapsed`() {
+        mock.get("/api/model/info", OLD_INFO)
+        mock.get("/api/model/options", OPTIONS)
+        mock.get("/api/model/options?refresh=true", OPTIONS.replace(
+            "\"providers\":[",
+            """"providers":[{"slug":"custom:example","name":"Example Router","models":["vendor-model"]},""",
+        ))
+        show()
+        waitForText("OpenAI Codex")
+        assertNoText("Example Router")
+
+        compose.onNodeWithContentDescription(app.getString(R.string.admin_refresh)).performClick()
+        waitForText("Example Router")
+        assertNoText("vendor-model")
+        compose.onNodeWithText("Example Router").performClick()
+        waitForText("vendor-model")
+    }
+
     private companion object {
         const val OLD_INFO = """{"provider":"openai-codex","model":"gpt-5-codex","effective_context_length":"272000"}"""
         const val NEW_INFO = """{"provider":"openai-codex","model":"gpt-5","effective_context_length":"400000"}"""
@@ -173,7 +193,8 @@ class ModelPolicyTest {
                         infoAfterSet?.let { bodies["/api/model/info"] = it }
                         return setResponse
                     }
-                    val body = bodies[path] ?: return MockResponse.Builder().code(404).build()
+                    val body = (bodies[request.url.encodedPath + "?" + request.url.encodedQuery] ?: bodies[path])
+                        ?: return MockResponse.Builder().code(404).build()
                     return MockResponse.Builder().addHeader("Content-Type", "application/json").body(body).build()
                 }
             }

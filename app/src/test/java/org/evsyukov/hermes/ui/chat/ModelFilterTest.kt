@@ -86,8 +86,11 @@ class ModelFilterTest {
     @Test
     fun `typing a filter hides the other providers and clearing it brings them back`() {
         show()
+        compose.onNodeWithText("claude-opus").assertDoesNotExist()
+        compose.onNodeWithText("gpt-5-mini").assertIsDisplayed()
+        compose.onNodeWithText("Nous").performClick()
         compose.onNodeWithText("claude-opus").assertIsDisplayed()
-        compose.onNodeWithText("Nous").assertIsDisplayed()
+        compose.onNodeWithText("Nous").performClick()
         compose.onNodeWithText("DeepSeek").assertIsDisplayed()
 
         compose.onNodeWithTag("model-filter").performTextInput("gpt")
@@ -98,7 +101,11 @@ class ModelFilterTest {
         compose.onNodeWithText("gpt-5-mini").assertIsDisplayed()
 
         compose.onNodeWithTag("model-filter").performTextClearance()
+        compose.onNodeWithText("claude-opus").assertDoesNotExist()
+        compose.onNodeWithTag("model-filter").performTextInput("nous")
         compose.onNodeWithText("claude-opus").assertIsDisplayed()
+        compose.onNodeWithTag("model-filter").performTextClearance()
+        compose.onNodeWithText("claude-opus").assertDoesNotExist()
         compose.onNodeWithText("Nous").assertIsDisplayed()
         compose.onNodeWithText("DeepSeek").assertIsDisplayed()
     }
