@@ -265,6 +265,7 @@ fun ModelSheet(
     connected: Boolean = true,
     currentProvider: String? = null,
     refresh: suspend () -> ModelChoices = load,
+    canUseServerNow: () -> Boolean = { connected },
 ) {
     val colors = ChatTheme.colors
     var choices by remember { mutableStateOf<ModelChoices?>(null) }
@@ -276,7 +277,7 @@ fun ModelSheet(
     LaunchedEffect(connected, refreshRequest) {
         val force = refreshRequest != handledRequest
         handledRequest = refreshRequest
-        if (!connected || (!force && choices != null)) {
+        if (!connected || !canUseServerNow() || (!force && choices != null)) {
             loading = false
             return@LaunchedEffect
         }
@@ -284,13 +285,16 @@ fun ModelSheet(
         try {
             val next = if (force) refresh() else load()
             currentCoroutineContext().ensureActive()
-            choices = next
-            error = null
+            // Live readiness can change before the sheet receives the new Compose state.
+            if (canUseServerNow()) {
+                choices = next
+                error = null
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            error = e.message ?: e.javaClass.simpleName
+            if (canUseServerNow()) error = e.message ?: e.javaClass.simpleName
         } finally {
             if (currentCoroutineContext().isActive) loading = false
         }

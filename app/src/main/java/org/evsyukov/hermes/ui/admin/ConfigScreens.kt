@@ -74,8 +74,8 @@ fun ModelScreen(api: AdminApi, onBack: () -> Unit, onMainModelChanged: () -> Uni
     val infoProvider = info.value?.string("provider")
     val currentSlug = remember(ordered, infoProvider) {
         ordered?.let { choices ->
-            infoProvider?.takeIf { slug -> choices.providers.any { it.slug == slug } }
-                ?: choices.provider?.takeIf { slug -> choices.providers.any { it.slug == slug } }
+            if (!infoProvider.isNullOrBlank()) infoProvider.takeIf { slug -> choices.providers.any { it.slug == slug } }
+            else choices.provider?.takeIf { slug -> choices.providers.any { it.slug == slug } }
                 ?: choices.providers.firstOrNull { it.current }?.slug
         }
     }

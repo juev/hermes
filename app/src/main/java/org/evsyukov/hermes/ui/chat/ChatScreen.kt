@@ -747,11 +747,12 @@ fun ChatScreen(
     if (models) {
         ModelSheet(
             state.model,
-            load = { if (!canUseServerNow()) throw CancellationException(); loadModels() },
+            load = loadModels,
             onPick = { provider, model -> onServer { models = false; controller.chooseModel(provider, model) } },
             onDismiss = { models = false }, connected = connected,
             currentProvider = state.provider,
-            refresh = { if (!canUseServerNow()) throw CancellationException(); refreshModels() },
+            refresh = refreshModels,
+            canUseServerNow = canUseServerNow,
         )
     }
     state.modelConfirm?.let { (provider, model, message) ->

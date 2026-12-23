@@ -163,6 +163,18 @@ class ModelPolicyTest {
         waitForText("vendor-model")
     }
 
+    @Test
+    fun `an unavailable effective provider does not expand the catalog default`() {
+        mock.get("/api/model/info", """{"provider":"retired","model":"retired-model"}""")
+        mock.get("/api/model/options", OPTIONS)
+        show()
+        waitForText("retired-model")
+        waitForText("OpenAI Codex")
+        assertNoText("gpt-5-codex")
+        compose.onNodeWithText("OpenAI Codex").performClick()
+        waitForText("gpt-5-codex")
+    }
+
     private companion object {
         const val OLD_INFO = """{"provider":"openai-codex","model":"gpt-5-codex","effective_context_length":"272000"}"""
         const val NEW_INFO = """{"provider":"openai-codex","model":"gpt-5","effective_context_length":"400000"}"""
