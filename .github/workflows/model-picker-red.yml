@@ -1,0 +1,33 @@
+name: Model picker RED diagnostic
+on: push
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: 43cc5d6d919e61577584ef773ee16c053c281652
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v6
+      - uses: actions/cache/restore@v6
+        with:
+          path: ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-${{ hashFiles('gradle/libs.versions.toml', 'app/build.gradle.kts') }}
+      - name: Run model picker regression tests
+        run: |
+          set -o pipefail
+          git rev-parse HEAD
+          timeout 12m ./gradlew --no-daemon --console=plain --no-build-cache :app:testDebugUnitTest --tests '*ModelFilterTest' --tests '*ModelPolicyTest' 2>&1 | tee model-picker-red.log
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: red-evidence
+          path: |
+            model-picker-red.log
+            app/build/test-results/testDebugUnitTest/TEST-*.xml
