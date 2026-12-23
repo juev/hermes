@@ -282,6 +282,8 @@
     <string name="chat_models_scope">Applies to this chat. A change during a turn starts next turn. New chats use the server default.</string>
     <string name="chat_models_filter">Filter models</string>
     <string name="chat_models_no_match">No model matches “%1$s”</string>
+    <string name="chat_models_expanded">Expanded</string>
+    <string name="chat_models_collapsed">Collapsed</string>
     <string name="chat_edit">Edit</string>
     <string name="chat_cron_run">Cron run</string>
     <string name="chat_cron_report">Cron job</string>

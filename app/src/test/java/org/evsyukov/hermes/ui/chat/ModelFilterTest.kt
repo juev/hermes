@@ -79,6 +79,15 @@ class ModelFilterTest {
         assertThat(matchingProviders(choices, "zzz")).isEmpty()
     }
 
+    @Test
+    fun `the active provider is not guessed from a duplicate model or an absent provider`() {
+        val duplicated = choices.copy(providers = choices.providers.map { it.copy(models = listOf("shared")) })
+        assertThat(currentProviderSlug(duplicated, "shared", "deepseek")).isEqualTo("deepseek")
+        assertThat(currentProviderSlug(duplicated, "shared", null)).isNull()
+        assertThat(currentProviderSlug(choices, "gpt-5", "retired")).isNull()
+        assertThat(currentProviderSlug(choices, null, null)).isEqualTo("openai")
+    }
+
     private fun show(onPick: (String, String) -> Unit = { _, _ -> }) {
         compose.setContent { HermesTheme { ModelList(choices, current = "gpt-5", onPick = onPick) } }
     }
@@ -86,8 +95,11 @@ class ModelFilterTest {
     @Test
     fun `typing a filter hides the other providers and clearing it brings them back`() {
         show()
+        compose.onNodeWithText("claude-opus").assertDoesNotExist()
+        compose.onNodeWithText("gpt-5-mini").assertIsDisplayed()
+        compose.onNodeWithText("Nous").performClick()
         compose.onNodeWithText("claude-opus").assertIsDisplayed()
-        compose.onNodeWithText("Nous").assertIsDisplayed()
+        compose.onNodeWithText("Nous").performClick()
         compose.onNodeWithText("DeepSeek").assertIsDisplayed()
 
         compose.onNodeWithTag("model-filter").performTextInput("gpt")
@@ -98,9 +110,23 @@ class ModelFilterTest {
         compose.onNodeWithText("gpt-5-mini").assertIsDisplayed()
 
         compose.onNodeWithTag("model-filter").performTextClearance()
+        compose.onNodeWithText("claude-opus").assertDoesNotExist()
+        compose.onNodeWithTag("model-filter").performTextInput("nous")
         compose.onNodeWithText("claude-opus").assertIsDisplayed()
+        compose.onNodeWithTag("model-filter").performTextClearance()
+        compose.onNodeWithText("claude-opus").assertDoesNotExist()
         compose.onNodeWithText("Nous").assertIsDisplayed()
         compose.onNodeWithText("DeepSeek").assertIsDisplayed()
+    }
+
+    @Test
+    fun `clearing search restores a provider opened by the user`() {
+        show()
+        compose.onNodeWithText("Nous").performClick()
+        compose.onNodeWithTag("model-filter").performTextInput("gpt")
+        compose.onNodeWithText("Nous").assertDoesNotExist()
+        compose.onNodeWithTag("model-filter").performTextClearance()
+        compose.onNodeWithText("claude-opus").assertIsDisplayed()
     }
 
     @Test

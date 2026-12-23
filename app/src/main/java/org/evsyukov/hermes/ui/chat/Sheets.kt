@@ -19,7 +19,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -32,9 +35,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -42,6 +46,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -53,6 +60,10 @@ import org.evsyukov.hermes.chat.Prompt
 import org.evsyukov.hermes.data.remote.ModelChoices
 import org.evsyukov.hermes.data.remote.ModelProvider
 import org.evsyukov.hermes.ui.theme.ChatTheme
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 
 @Composable
 private fun choiceLabel(choice: String): String = when (choice) {
@@ -126,24 +137,68 @@ fun PromptSheet(
 }
 
 /**
- * The providers and models whose name contains [query], in the order the server gave. A provider
- * with no matching model is left out, so its heading never sits over an empty list; an empty query
- * gives the whole list back.
+ * The providers and models whose provider name/slug or model name contains [query], in the order
+ * the server gave. A provider with no matching model is left out, so its heading never sits over an
+ * empty list; an empty query gives the whole list back. A provider whose own name matches keeps all
+ * of its models so the search can show that provider's choices across collapsed groups.
  */
 internal fun matchingProviders(choices: ModelChoices, query: String): List<ModelProvider> {
     val needle = query.trim()
     if (needle.isEmpty()) return choices.providers
     return choices.providers.mapNotNull { provider ->
-        val models = provider.models.filter { it.contains(needle, ignoreCase = true) }
-        if (models.isEmpty()) null else provider.copy(models = models)
+        if (provider.name.contains(needle, ignoreCase = true) || provider.slug.contains(needle, ignoreCase = true)) {
+            provider
+        } else {
+            val models = provider.models.filter { it.contains(needle, ignoreCase = true) }
+            if (models.isEmpty()) null else provider.copy(models = models)
+        }
+    }
+}
+
+/** The provider that owns the chat's current model, or null when an older payload is ambiguous. */
+internal fun currentProviderSlug(choices: ModelChoices, current: String?, currentProvider: String?): String? {
+    if (!currentProvider.isNullOrBlank()) return currentProvider.takeIf { slug -> choices.providers.any { it.slug == slug } }
+    if (current != null) return choices.providers.singleOrNull { current in it.models }?.slug
+    choices.provider?.takeIf { slug -> choices.providers.any { it.slug == slug } }?.let { return it }
+    choices.providers.firstOrNull { it.current }?.let { return it.slug }
+    return null
+}
+
+@Composable
+internal fun ProviderGroupHeader(label: String, expanded: Boolean, toggle: (() -> Unit)?) {
+    val colors = ChatTheme.colors
+    val state = stringResource(if (expanded) R.string.chat_models_expanded else R.string.chat_models_collapsed)
+    val action = if (toggle == null) Modifier else Modifier
+        .clickable(role = Role.Button, onClick = toggle)
+        .semantics { stateDescription = state }
+    Row(
+        Modifier.fillMaxWidth().then(action).heightIn(min = 48.dp).padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(label, color = colors.secondaryText, fontSize = 13.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+        if (toggle != null) {
+            Icon(if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown, null, tint = colors.secondaryText)
+        }
     }
 }
 
 /** The providers, models and their filter; apart from the sheet so it can be tested on its own. */
 @Composable
-internal fun ModelList(choices: ModelChoices, current: String?, onPick: (String, String) -> Unit, connected: Boolean = true) {
+internal fun ModelList(
+    choices: ModelChoices,
+    current: String?,
+    onPick: (String, String) -> Unit,
+    connected: Boolean = true,
+    currentProvider: String? = null,
+) {
     val colors = ChatTheme.colors
     var query by remember { mutableStateOf("") }
+    val currentSlug = remember(choices, current, currentProvider) { currentProviderSlug(choices, current, currentProvider) }
+    val markedSlug = remember(choices, current, currentProvider) {
+        currentProvider?.takeIf { it.isNotBlank() }
+            ?: choices.providers.singleOrNull { current != null && current in it.models }?.slug
+    }
+    var expansion by remember { mutableStateOf(emptyMap<String, Boolean>()) }
     Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
         // A pick belongs to this chat, may wait for the next turn and does not change the default
         // a new chat starts from; the sheet says so before the list rather than only in settings.
@@ -164,7 +219,8 @@ internal fun ModelList(choices: ModelChoices, current: String?, onPick: (String,
             },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp).testTag("model-filter"),
         )
-        val shown = matchingProviders(choices, query)
+        val shown = remember(choices, query) { matchingProviders(choices, query) }
+        val searching = query.isNotBlank()
         if (shown.isEmpty()) {
             Text(
                 stringResource(R.string.chat_models_no_match, query.trim()),
@@ -173,20 +229,23 @@ internal fun ModelList(choices: ModelChoices, current: String?, onPick: (String,
         } else {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
                 shown.forEach { provider ->
+                    val open = expansion[provider.slug] ?: (provider.slug == currentSlug)
                     item(key = "p:${provider.slug}") {
-                        Text(
-                            provider.name,
-                            color = colors.faintText, fontSize = 13.sp, fontWeight = FontWeight.Medium,
-                            modifier = Modifier.padding(start = 20.dp, top = 16.dp, bottom = 4.dp),
-                        )
+                        ProviderGroupHeader(provider.name, searching || open, if (searching) null else {
+                            { expansion = expansion + (provider.slug to !open) }
+                        })
                     }
-                    items(provider.models, key = { "${provider.slug}/$it" }) { model ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable(enabled = connected) { onPick(provider.slug, model) }.padding(horizontal = 20.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(model, color = colors.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
-                            if (model == current) Icon(Icons.Outlined.Check, null, tint = colors.text, modifier = Modifier.size(20.dp))
+                    if (searching || open) {
+                        items(provider.models, key = { "${provider.slug}/$it" }) { model ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable(enabled = connected) { onPick(provider.slug, model) }.padding(horizontal = 20.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(model, color = colors.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                                if (provider.slug == markedSlug && model == current) {
+                                    Icon(Icons.Outlined.Check, null, tint = colors.text, modifier = Modifier.size(20.dp))
+                                }
+                            }
                         }
                     }
                 }
@@ -198,22 +257,78 @@ internal fun ModelList(choices: ModelChoices, current: String?, onPick: (String,
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ModelSheet(current: String?, load: suspend () -> ModelChoices, onPick: (String, String) -> Unit, onDismiss: () -> Unit, connected: Boolean = true) {
+fun ModelSheet(
+    current: String?,
+    load: suspend () -> ModelChoices,
+    onPick: (String, String) -> Unit,
+    onDismiss: () -> Unit,
+    connected: Boolean = true,
+    currentProvider: String? = null,
+    refresh: suspend () -> ModelChoices = load,
+    withModelAccess: (() -> Unit) -> Boolean = { action -> connected.also { if (it) action() } },
+) {
     val colors = ChatTheme.colors
-    val choices by produceState<Result<ModelChoices>?>(null, connected) {
-        if (connected && value == null) {
-            value = try { Result.success(load()) }
-            catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { Result.failure(e) }
+    var choices by remember { mutableStateOf<ModelChoices?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var refreshRequest by remember { mutableIntStateOf(0) }
+    var handledRequest by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(connected, refreshRequest) {
+        val force = refreshRequest != handledRequest
+        handledRequest = refreshRequest
+        if (!connected || (!force && choices != null) || !withModelAccess {}) {
+            loading = false
+            return@LaunchedEffect
+        }
+        loading = true
+        try {
+            val next = if (force) refresh() else load()
+            currentCoroutineContext().ensureActive()
+            // Live readiness can change before the sheet receives the new Compose state.
+            withModelAccess {
+                choices = next
+                error = null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            withModelAccess { error = e.message ?: e.javaClass.simpleName }
+        } finally {
+            if (currentCoroutineContext().isActive) loading = false
         }
     }
+
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.background) {
-        Text(stringResource(R.string.common_model), fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = colors.text, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                stringResource(R.string.common_model),
+                fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = colors.text,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = { refreshRequest++ }, enabled = connected && !loading) {
+                Icon(Icons.Outlined.Refresh, stringResource(R.string.admin_refresh))
+            }
+        }
         val result = choices
         when {
+            result == null && error != null ->
+                Text(stringResource(R.string.chat_models_failed, error.orEmpty()), color = colors.dangerText, modifier = Modifier.padding(20.dp))
             result == null -> CircularProgressIndicator(Modifier.padding(32.dp).align(Alignment.CenterHorizontally))
-            result.isFailure -> Text(stringResource(R.string.chat_models_failed, result.exceptionOrNull()?.message.orEmpty()), color = colors.dangerText, modifier = Modifier.padding(20.dp))
-            else -> ModelList(result.getOrThrow(), current, onPick, connected)
+            else -> {
+                error?.let {
+                    Text(
+                        stringResource(R.string.chat_models_failed, it),
+                        color = colors.dangerText,
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                    )
+                }
+                ModelList(result, current, onPick, connected, currentProvider)
+            }
         }
     }
 }

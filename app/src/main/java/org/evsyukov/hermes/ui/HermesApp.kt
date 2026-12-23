@@ -134,8 +134,8 @@ private fun MainScreen(vm: MainViewModel) {
         vm.connection.value === connection && container.servers.state.value.active == connection.session.profile &&
             !connection.session.revoked(owner) && vm.access.value != Access.SIGN_IN && check()
     } == true
-    fun canUseServer(): Boolean = connection != null && current {
-        serverActionsReady(vm.access.value, connection.socket.state.value, connection.socket.probingLiveness.value)
+    fun canUseServer(check: () -> Boolean): Boolean = connection != null && current {
+        serverActionsReady(vm.access.value, connection.socket.state.value, connection.socket.probingLiveness.value) && check()
     }
     fun canUseHttp(): Boolean = current { httpAvailable(vm.access.value) }
     val httpActionsEnabled = current() && httpAvailable(access)
@@ -293,7 +293,9 @@ private fun MainScreen(vm: MainViewModel) {
                 if (warning) ReconnectBanner(onRetry = retry)
             }
         } else {
-            fun canUseChat() = vm.chat.value === controller && canUseServer()
+            fun withChatAccess(action: () -> Unit): Boolean = canUseServer {
+                if (vm.chat.value !== controller) false else { action(); true }
+            }
             fun canUseChatHttp() = vm.chat.value === controller && canUseHttp()
             suspend fun loadRemote(path: String, chatId: String?) = withContext(Dispatchers.IO) {
                 if (!canUseChatHttp()) throw IOException(container.strings.get(R.string.error_connection_failed))
@@ -321,6 +323,7 @@ private fun MainScreen(vm: MainViewModel) {
                         catch (_: Exception) { null }
                     },
                     loadModels = { connection.session.admin.modelOptions() },
+                    refreshModels = { connection.session.admin.modelOptions(refresh = true) },
                     openLocal = { attachment -> if (current()) vm.openLocalFile(container.attachments.put(attachment.name, attachment.bytes), attachment.name, attachment.mime) },
                     onShown = vm::chatShown,
                     draft = chatDraft,
@@ -328,7 +331,8 @@ private fun MainScreen(vm: MainViewModel) {
                     onSharedTaken = vm::sharedTaken,
                     showReconnectWarning = warning,
                     retryAccess = retry,
-                    canUseServerNow = ::canUseChat,
+                    canUseServerNow = { withChatAccess {} },
+                    withModelAccess = ::withChatAccess,
                     remoteFilesEnabled = httpActionsEnabled,
                 )
             }
