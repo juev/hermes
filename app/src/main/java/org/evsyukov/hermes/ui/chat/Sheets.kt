@@ -40,7 +40,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,7 +61,9 @@ import org.evsyukov.hermes.data.remote.ModelChoices
 import org.evsyukov.hermes.data.remote.ModelProvider
 import org.evsyukov.hermes.ui.theme.ChatTheme
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 
 @Composable
 private fun choiceLabel(choice: String): String = when (choice) {
@@ -156,9 +157,8 @@ internal fun matchingProviders(choices: ModelChoices, query: String): List<Model
 
 /** The provider that owns the chat's current model, or null when an older payload is ambiguous. */
 internal fun currentProviderSlug(choices: ModelChoices, current: String?, currentProvider: String?): String? {
-    currentProvider?.takeIf { slug -> choices.providers.any { it.slug == slug } }?.let { return it }
-    val matching = current?.let { model -> choices.providers.filter { model in it.models } }.orEmpty()
-    if (matching.size == 1) return matching.single().slug
+    if (!currentProvider.isNullOrBlank()) return currentProvider.takeIf { slug -> choices.providers.any { it.slug == slug } }
+    if (current != null) return choices.providers.singleOrNull { current in it.models }?.slug
     choices.provider?.takeIf { slug -> choices.providers.any { it.slug == slug } }?.let { return it }
     choices.providers.firstOrNull { it.current }?.let { return it.slug }
     return null
@@ -198,7 +198,7 @@ internal fun ModelList(
         currentProvider?.takeIf { it.isNotBlank() }
             ?: choices.providers.singleOrNull { current != null && current in it.models }?.slug
     }
-    var expanded by remember(choices, currentSlug) { mutableStateOf(setOfNotNull(currentSlug)) }
+    var expansion by remember { mutableStateOf(emptyMap<String, Boolean>()) }
     Column(Modifier.fillMaxWidth().navigationBarsPadding()) {
         // A pick belongs to this chat, may wait for the next turn and does not change the default
         // a new chat starts from; the sheet says so before the list rather than only in settings.
@@ -229,10 +229,10 @@ internal fun ModelList(
         } else {
             LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
                 shown.forEach { provider ->
-                    val open = provider.slug in expanded
+                    val open = expansion[provider.slug] ?: (provider.slug == currentSlug)
                     item(key = "p:${provider.slug}") {
                         ProviderGroupHeader(provider.name, searching || open, if (searching) null else {
-                            { expanded = if (open) expanded - provider.slug else expanded + provider.slug }
+                            { expansion = expansion + (provider.slug to !open) }
                         })
                     }
                     if (searching || open) {
@@ -267,33 +267,33 @@ fun ModelSheet(
     refresh: suspend () -> ModelChoices = load,
 ) {
     val colors = ChatTheme.colors
-    val scope = rememberCoroutineScope()
     var choices by remember { mutableStateOf<ModelChoices?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
-    var generation by remember { mutableIntStateOf(0) }
+    var refreshRequest by remember { mutableIntStateOf(0) }
+    var handledRequest by remember { mutableIntStateOf(0) }
 
-    suspend fun read(useRefresh: Boolean) {
-        val id = ++generation
+    LaunchedEffect(connected, refreshRequest) {
+        val force = refreshRequest != handledRequest
+        handledRequest = refreshRequest
+        if (!connected || (!force && choices != null)) {
+            loading = false
+            return@LaunchedEffect
+        }
         loading = true
         try {
-            val next = if (useRefresh) refresh() else load()
-            if (id == generation) {
-                choices = next
-                error = null
-            }
+            val next = if (force) refresh() else load()
+            currentCoroutineContext().ensureActive()
+            choices = next
+            error = null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // A failed refresh keeps the list that is already on the screen.
-            if (id == generation) error = e.message ?: e.javaClass.simpleName
+            currentCoroutineContext().ensureActive()
+            error = e.message ?: e.javaClass.simpleName
         } finally {
-            if (id == generation) loading = false
+            if (currentCoroutineContext().isActive) loading = false
         }
-    }
-
-    LaunchedEffect(connected) {
-        if (connected && choices == null && !loading) read(useRefresh = false)
     }
 
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = colors.background) {
@@ -306,7 +306,7 @@ fun ModelSheet(
                 fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = colors.text,
                 modifier = Modifier.weight(1f),
             )
-            IconButton(onClick = { scope.launch { read(useRefresh = true) } }, enabled = connected && !loading) {
+            IconButton(onClick = { refreshRequest++ }, enabled = connected && !loading) {
                 Icon(Icons.Outlined.Refresh, stringResource(R.string.admin_refresh))
             }
         }

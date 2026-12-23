@@ -79,7 +79,7 @@ fun ModelScreen(api: AdminApi, onBack: () -> Unit, onMainModelChanged: () -> Uni
                 ?: choices.providers.firstOrNull { it.current }?.slug
         }
     }
-    var expanded by remember(ordered, infoProvider) { mutableStateOf(setOfNotNull(currentSlug)) }
+    var expansion by remember(api) { mutableStateOf(emptyMap<String, Boolean>()) }
     var confirm by remember { mutableStateOf<Triple<String, String, String>?>(null) }
     val resources = LocalResources.current
 
@@ -119,10 +119,10 @@ fun ModelScreen(api: AdminApi, onBack: () -> Unit, onMainModelChanged: () -> Uni
                 ErrorText(info.error ?: options.error)
             }
             ordered?.providers?.forEach { provider ->
-                val open = provider.slug in expanded
+                val open = expansion[provider.slug] ?: (provider.slug == currentSlug)
                 item(key = "p:${provider.slug}") {
                     ProviderGroupHeader(provider.name + if (provider.slug == currentSlug) stringResource(R.string.admin_model_current) else "", open) {
-                        expanded = if (open) expanded - provider.slug else expanded + provider.slug
+                        expansion = expansion + (provider.slug to !open)
                     }
                     provider.warning?.let { Text(it, color = colors.warningText, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp)) }
                 }

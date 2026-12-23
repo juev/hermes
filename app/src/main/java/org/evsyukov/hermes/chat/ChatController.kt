@@ -1763,6 +1763,15 @@ class ChatController(
         val running = answer.runningFlag() ?: (answer["info"] as? JsonObject)?.runningFlag()
     }
 
+    private fun ChatState.withModelInfo(info: JsonObject): ChatState {
+        val nextModel = info.string("model") ?: return this
+        val reportedProvider = info.string("provider")
+        val nextProvider = reportedProvider ?: provider.takeIf { nextModel == model }
+        // A queued pick remains pending until the server replaces it or starts a turn.
+        val pending = modelPending && nextModel == model && (reportedProvider == null || provider == null || reportedProvider == provider)
+        return copy(model = nextModel, provider = nextProvider, modelPending = pending)
+    }
+
     /** Seed the authoritative prefix before current-transport deltas can be consumed. */
     private fun bindLoad(answer: JoinAnswer) = publish(answer.owner) { synchronized(lock) {
         if (!sends.protects(answer.activity)) {
@@ -1811,6 +1820,8 @@ class ChatController(
                 admissionEvent(frame, answer.owner, null)
             } else if (frame.type == "session.info") {
                 updateAdmission(frame.payload, frame.payload.runningFlag())
+                // Only a sequenced event is known to be newer than the resume snapshot.
+                if (cursor != null && frame.seq != null) edit(flush = false) { it.withModelInfo(frame.payload) }
             } else if (!newerSend) {
                 val started = frame.type == "message.start"
                 if ((cursor != null && frame.seq != null) || (answer.running != null && started != _state.value.running)) {
@@ -3197,25 +3208,7 @@ class ChatController(
                     // Idle before the sent turn started is the state the session had before the prompt, not the end of the turn.
                     val running = event.payload.runningFlag()?.takeUnless { !it && awaitingStart }
                     if (running != null && running != state.running) currentEventRevision++
-                    val model = event.payload.string("model")
-                    val provider = event.payload.string("provider")
-                    // A pick the server dropped (an unconfirmed expensive model, a failed switch) reports
-                    // the old model; one still queued reports the pick. Only the former ends the pending state.
-                    val pending = state.modelPending && (model == null ||
-                        (model == state.model && (provider == null || state.provider == null || provider == state.provider)))
-                    // Older payloads omit the provider: keep it only when the same model is still named.
-                    val nextProvider = when {
-                        provider != null -> provider
-                        model != null && model == state.model -> state.provider
-                        model != null -> null
-                        else -> state.provider
-                    }
-                    state.copy(
-                        running = running ?: state.running,
-                        model = model ?: state.model,
-                        provider = nextProvider,
-                        modelPending = pending,
-                    )
+                    state.withModelInfo(event.payload).copy(running = running ?: state.running)
                 }
                 "status.update" -> edit(flush = false) { it.copy(status = event.payload.string("text")?.takeIf { t -> t.isNotBlank() }) }
                 "thinking.delta" -> strings.get(R.string.chat_thinking).let { thinking ->

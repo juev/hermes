@@ -107,6 +107,8 @@ private fun <T> loadable(keys: Array<out Any?>, cached: (suspend (Boolean) -> T)
         try {
             value = load(force)
             error = null
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             error = e.message ?: e.javaClass.simpleName
         }
