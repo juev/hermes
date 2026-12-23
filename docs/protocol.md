@@ -757,7 +757,16 @@ command surface and its transport feasibility is in
   — the client disables transport-level retries for it, and the server coalesces
   restarts; a server refusal is shown as a refusal.
 - `/stop` interrupts through `session.interrupt`; `/new` opens a fresh chat and
-  `/model` opens the chat's model picker, as the desktop surface does.
+  `/model` opens the chat's model picker, as the desktop surface does. The picker
+  expands only the chat's current provider at first, folds providers behind
+  accessible headers, keeps model rows keyed and lazy while open, and its filter
+  matches provider name/slug or model id across folded groups; clearing restores
+  the user's expansion. Its explicit refresh asks `api/model/options?refresh=true`
+  (ordinary opens and reads after a set stay unforced) and keeps the current list
+  if the refresh fails. Live `session.resume` `info` and `session.info` carry
+  `provider` beside `model`; older payloads without it fall back to the model name
+  only when unambiguous. The settings Model screen uses the same grouped folding
+  and its refresh button also sends `refresh=true`.
 - Every other recognized command goes to `slash.exec`
   (`{session_id, command}`), the reviewed local path: the server runs its reads
   and admission-fenced controls and refuses the rest with `unsupported_command`

@@ -284,6 +284,8 @@
     <string name="chat_models_scope">Относится к этому чату. Смена во время хода начнётся со следующего хода. Новые чаты используют модель по умолчанию с сервера.</string>
     <string name="chat_models_filter">Фильтр моделей</string>
     <string name="chat_models_no_match">Ни одна модель не подходит под «%1$s»</string>
+    <string name="chat_models_expanded">Развёрнут</string>
+    <string name="chat_models_collapsed">Свёрнут</string>
     <string name="chat_edit">Изменить</string>
     <string name="chat_cron_run">Запуск cron</string>
     <string name="chat_cron_report">Задача cron</string>

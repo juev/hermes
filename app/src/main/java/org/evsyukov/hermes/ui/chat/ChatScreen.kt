@@ -317,6 +317,7 @@ fun ChatScreen(
     retryAccess: (() -> Unit)? = null,
     canUseServerNow: () -> Boolean = { connected },
     remoteFilesEnabled: Boolean = connected,
+    refreshModels: suspend () -> ModelChoices = loadModels,
 ) {
     // Below STARTED — the app in the background — the screen takes no new state; it takes the
     // latest when it comes back, not every step in between.
@@ -749,6 +750,8 @@ fun ChatScreen(
             load = { if (!canUseServerNow()) throw CancellationException(); loadModels() },
             onPick = { provider, model -> onServer { models = false; controller.chooseModel(provider, model) } },
             onDismiss = { models = false }, connected = connected,
+            currentProvider = state.provider,
+            refresh = { if (!canUseServerNow()) throw CancellationException(); refreshModels() },
         )
     }
     state.modelConfirm?.let { (provider, model, message) ->

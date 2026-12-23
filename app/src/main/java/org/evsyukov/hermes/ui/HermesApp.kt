@@ -321,6 +321,7 @@ private fun MainScreen(vm: MainViewModel) {
                         catch (_: Exception) { null }
                     },
                     loadModels = { connection.session.admin.modelOptions() },
+                    refreshModels = { connection.session.admin.modelOptions(refresh = true) },
                     openLocal = { attachment -> if (current()) vm.openLocalFile(container.attachments.put(attachment.name, attachment.bytes), attachment.name, attachment.mime) },
                     onShown = vm::chatShown,
                     draft = chatDraft,

@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -59,6 +60,7 @@ import org.evsyukov.hermes.data.remote.ConfigField
 import org.evsyukov.hermes.data.remote.HermesJson
 import org.evsyukov.hermes.data.remote.bool
 import org.evsyukov.hermes.data.remote.string
+import org.evsyukov.hermes.ui.chat.ProviderGroupHeader
 import org.evsyukov.hermes.ui.theme.ChatTheme
 
 @Composable
@@ -67,8 +69,17 @@ fun ModelScreen(api: AdminApi, onBack: () -> Unit, onMainModelChanged: () -> Uni
     val snackbar = rememberSnackbar()
     val scope = rememberCoroutineScope()
     val info = rememberCached(api) { it.modelInfo() }
-    val options = rememberCached(api) { it.modelOptions() }
+    val options = rememberCachedRefresh(api) { client, force -> client.modelOptions(refresh = force) }
     val ordered = remember(options.value) { options.value?.stableOrder() }
+    val infoProvider = info.value?.string("provider")
+    val currentSlug = remember(ordered, infoProvider) {
+        ordered?.let { choices ->
+            infoProvider?.takeIf { slug -> choices.providers.any { it.slug == slug } }
+                ?: choices.provider?.takeIf { slug -> choices.providers.any { it.slug == slug } }
+                ?: choices.providers.firstOrNull { it.current }?.slug
+        }
+    }
+    var expanded by remember(ordered, infoProvider) { mutableStateOf(setOfNotNull(currentSlug)) }
     var confirm by remember { mutableStateOf<Triple<String, String, String>?>(null) }
     val resources = LocalResources.current
 
@@ -91,7 +102,7 @@ fun ModelScreen(api: AdminApi, onBack: () -> Unit, onMainModelChanged: () -> Uni
         }
     }
 
-    AdminScaffold(stringResource(R.string.admin_model), onBack, info.loading || options.loading, { info.reload(); options.reload() }, snackbar) {
+    AdminScaffold(stringResource(R.string.admin_model), onBack, info.loading || options.loading, { info.reload(); options.refresh() }, snackbar) {
         LazyColumn(Modifier.fillMaxSize()) {
             item {
                 info.value?.let { m ->
@@ -108,14 +119,19 @@ fun ModelScreen(api: AdminApi, onBack: () -> Unit, onMainModelChanged: () -> Uni
                 ErrorText(info.error ?: options.error)
             }
             ordered?.providers?.forEach { provider ->
+                val open = provider.slug in expanded
                 item(key = "p:${provider.slug}") {
-                    SectionTitle(provider.name + if (provider.current) stringResource(R.string.admin_model_current) else "")
+                    ProviderGroupHeader(provider.name + if (provider.slug == currentSlug) stringResource(R.string.admin_model_current) else "", open) {
+                        expanded = if (open) expanded - provider.slug else expanded + provider.slug
+                    }
                     provider.warning?.let { Text(it, color = colors.warningText, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 16.dp)) }
                 }
-                items(provider.models, key = { "${provider.slug}/$it" }) { model ->
-                    val current = model == info.value?.string("model") && provider.slug == info.value.string("provider")
-                    ClickRow(model, onClick = { pick(provider.slug, model) }) {
-                        if (current) Icon(Icons.Outlined.Check, null, tint = colors.text)
+                if (open) {
+                    items(provider.models, key = { "${provider.slug}/$it" }) { model ->
+                        val current = model == info.value?.string("model") && provider.slug == info.value.string("provider")
+                        ClickRow(model, onClick = { pick(provider.slug, model) }) {
+                            if (current) Icon(Icons.Outlined.Check, null, tint = colors.text)
+                        }
                     }
                 }
             }

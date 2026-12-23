@@ -64,11 +64,12 @@ import org.evsyukov.hermes.data.remote.HermesException
 import org.evsyukov.hermes.ui.theme.ChatTheme
 import java.io.IOException
 
-/** The data a section shows, loaded by [load] and reloaded with [reload]. */
-class Loadable<T>(val value: T?, val error: String?, val loading: Boolean, val reload: () -> Unit)
+/** The data a section shows, loaded by [load] and reloaded with [reload] or [refresh]. */
+class Loadable<T>(val value: T?, val error: String?, val loading: Boolean, val reload: () -> Unit, val refresh: () -> Unit = reload)
 
 @Composable
-fun <T> rememberLoadable(vararg keys: Any?, load: suspend () -> T): Loadable<T> = loadable(keys, cached = null, load = load)
+fun <T> rememberLoadable(vararg keys: Any?, load: suspend () -> T): Loadable<T> =
+    loadable(keys, cached = null, load = { _: Boolean -> load() })
 
 /**
  * Like [rememberLoadable], but while the server is asked the section shows the answer the
@@ -76,19 +77,27 @@ fun <T> rememberLoadable(vararg keys: Any?, load: suspend () -> T): Loadable<T> 
  */
 @Composable
 fun <T> rememberCached(api: AdminApi, vararg keys: Any?, read: suspend (AdminApi) -> T): Loadable<T> =
-    loadable(keys, cached = api.cached?.let { cached -> { read(cached) } }, load = { read(api) })
+    loadable(keys, cached = api.cached?.let { cached -> { _: Boolean -> read(cached) } }, load = { _: Boolean -> read(api) })
+
+/** Like [rememberCached], with a forced reload for explicit refresh; ordinary reads stay unforced. */
+@Composable
+fun <T> rememberCachedRefresh(api: AdminApi, vararg keys: Any?, read: suspend (AdminApi, Boolean) -> T): Loadable<T> =
+    loadable(keys, cached = api.cached?.let { cached -> { _: Boolean -> read(cached, false) } }, load = { force -> read(api, force) })
 
 @Composable
-private fun <T> loadable(keys: Array<out Any?>, cached: (suspend () -> T)?, load: suspend () -> T): Loadable<T> {
+private fun <T> loadable(keys: Array<out Any?>, cached: (suspend (Boolean) -> T)?, load: suspend (Boolean) -> T): Loadable<T> {
     var value by remember(*keys) { mutableStateOf<T?>(null) }
     var error by remember(*keys) { mutableStateOf<String?>(null) }
     var loading by remember(*keys) { mutableStateOf(true) }
     var tick by remember(*keys) { mutableIntStateOf(0) }
+    var forceNext by remember(*keys) { mutableStateOf(false) }
     LaunchedEffect(tick, *keys) {
+        val force = forceNext
+        forceNext = false
         loading = true
         if (value == null && cached != null) {
             try {
-                value = cached()
+                value = cached(force)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -96,14 +105,14 @@ private fun <T> loadable(keys: Array<out Any?>, cached: (suspend () -> T)?, load
             }
         }
         try {
-            value = load()
+            value = load(force)
             error = null
         } catch (e: Exception) {
             error = e.message ?: e.javaClass.simpleName
         }
         loading = false
     }
-    return Loadable(value, error, loading) { tick++ }
+    return Loadable(value, error, loading, reload = { forceNext = false; tick++ }, refresh = { forceNext = true; tick++ })
 }
 
 /** The frame of every section: a back arrow, a refresh button, a progress line and a snackbar. */

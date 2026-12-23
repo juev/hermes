@@ -114,6 +114,8 @@ data class ChatState(
     val prompt: Prompt? = null,
     val error: String? = null,
     val model: String? = null,
+    /** The exact provider of [model] when the live payload carries it; null for older payloads. */
+    val provider: String? = null,
     /**
      * The model was picked while a turn ran and the server applies it at the next turn; the turn
      * under way still runs on the previous one.
@@ -1081,6 +1083,7 @@ class ChatController(
                             // The live session knows its model better than the stored row: after a
                             // pick the row may still carry the previous one until the next turn.
                             model = if (liveId != null && state.model != null) state.model else read.model,
+                            provider = if (liveId != null && state.model != null) state.provider else null,
                             usage = read.usage,
                         )
                     } }
@@ -1445,7 +1448,7 @@ class ChatController(
         if (it.items.isEmpty()) {
             visiblePage = page
             historyShown = true
-            it.copy(items = transcriptOf(page.rows), title = summary.title, model = summary.model,
+            it.copy(items = transcriptOf(page.rows), title = summary.title, model = summary.model, provider = null,
                 usage = summary.usage, hasEarlier = page.hasEarlier)
         } else it
     }
@@ -1769,9 +1772,17 @@ class ChatController(
             syncObservations()
             val running = answer.running == true
             val prefix = (answer.answer["inflight"] as? JsonObject)?.string("assistant").orEmpty()
+            val info = answer.answer["info"] as? JsonObject
+            val liveModel = info?.string("model")
             edit { state ->
                 val base = if (state.items.lastOrNull() is ChatItem.Assistant && (state.items.last() as ChatItem.Assistant).streaming) state.items.dropLast(1) else state.items
-                state.copy(currentObservationId = null, running = running, model = (answer.answer["info"] as? JsonObject)?.string("model") ?: state.model, items = if (running) base + ChatItem.Assistant("live$localNamespace:${keys.incrementAndGet()}", listOf(Part.Text(prefix)), true, time = nowSeconds()) else base)
+                state.copy(
+                    currentObservationId = null,
+                    running = running,
+                    model = liveModel ?: state.model,
+                    provider = if (liveModel != null) info?.string("provider") else state.provider,
+                    items = if (running) base + ChatItem.Assistant("live$localNamespace:${keys.incrementAndGet()}", listOf(Part.Text(prefix)), true, time = nowSeconds()) else base,
+                )
             }
         }
         liveRemoteProfile = (answer.answer["info"] as? JsonObject)?.string("profile_name")
@@ -1866,11 +1877,14 @@ class ChatController(
         // without asserting that it is the same persisted turn as that copy or the canonical row.
         val archivedResume = resumed && observationBook.snapshot().any { it.id == observationBook.active && it.completed }
         if (archivedResume) observationBook.sealActive()
+        val adoptedModel = info?.string("model")
+        val adoptedProvider = if (adoptedModel != null) info?.string("provider") else null
         edit {
             it.copy(
                 storedId = storedId ?: it.storedId,
                 running = running,
-                model = if (bound) it.model else info?.string("model") ?: it.model,
+                model = if (bound) it.model else adoptedModel ?: it.model,
+                provider = if (bound) it.provider else if (adoptedModel != null) adoptedProvider else it.provider,
                 items = if (resumed) {
                     val opened = resumeTurn(it.items, streamed, keyOf = { "live$localNamespace:${keys.incrementAndGet()}" })
                     val tail = opened.lastOrNull() as? ChatItem.Assistant
@@ -2608,7 +2622,7 @@ class ChatController(
         edit { it.copy(modelConfirm = null) }
         if (liveId == null && _state.value.storedId == null) {
             draftModel = provider to model
-            edit { it.copy(model = model, modelPending = false) }
+            edit { it.copy(model = model, provider = provider, modelPending = false) }
             // The draft session was built for the model before; a new one is created with the pick.
             jobs += launchOwned(origin) { renewDraft() }
             return@withRoot
@@ -2634,6 +2648,7 @@ class ChatController(
                     edit {
                         it.copy(
                             model = model,
+                            provider = provider,
                             modelPending = result?.bool("deferred") == true,
                             error = result?.string("warning")?.takeIf { w -> w.isNotBlank() },
                         )
@@ -3183,10 +3198,24 @@ class ChatController(
                     val running = event.payload.runningFlag()?.takeUnless { !it && awaitingStart }
                     if (running != null && running != state.running) currentEventRevision++
                     val model = event.payload.string("model")
+                    val provider = event.payload.string("provider")
                     // A pick the server dropped (an unconfirmed expensive model, a failed switch) reports
                     // the old model; one still queued reports the pick. Only the former ends the pending state.
-                    val pending = state.modelPending && (model == null || model == state.model)
-                    state.copy(running = running ?: state.running, model = model ?: state.model, modelPending = pending)
+                    val pending = state.modelPending && (model == null ||
+                        (model == state.model && (provider == null || state.provider == null || provider == state.provider)))
+                    // Older payloads omit the provider: keep it only when the same model is still named.
+                    val nextProvider = when {
+                        provider != null -> provider
+                        model != null && model == state.model -> state.provider
+                        model != null -> null
+                        else -> state.provider
+                    }
+                    state.copy(
+                        running = running ?: state.running,
+                        model = model ?: state.model,
+                        provider = nextProvider,
+                        modelPending = pending,
+                    )
                 }
                 "status.update" -> edit(flush = false) { it.copy(status = event.payload.string("text")?.takeIf { t -> t.isNotBlank() }) }
                 "thinking.delta" -> strings.get(R.string.chat_thinking).let { thinking ->
